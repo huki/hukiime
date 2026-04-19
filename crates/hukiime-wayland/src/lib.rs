@@ -272,6 +272,9 @@ pub struct ImeState {
     pub serial: u32,
     pub ctrl_pressed: bool,
     pub shift_pressed: bool,
+    pub alt_pressed: bool,
+    pub composing: bool,  // 是否正在組字（有 buffer）
+    pub chinese_mode: bool, // 中文模式
     pub grab: Option<zwp_input_method_keyboard_grab_v2::ZwpInputMethodKeyboardGrabV2>,
     pub pending: Vec<(u32, ClientMessage)>,
     pub vk_manager: Option<ZwpVirtualKeyboardManagerV1>,
@@ -282,6 +285,11 @@ pub struct ImeState {
 }
 
 impl ImeState {
+    pub fn switching_chinese_mode(&self) -> bool {
+        // 從 socket 的 ModeChanged 更新，預設 true
+        self.chinese_mode
+    }
+
     pub fn new() -> Self {
         Self {
             socket: SocketClient::connect().ok(),
@@ -294,6 +302,9 @@ impl ImeState {
             serial: 0,
             ctrl_pressed: false,
             shift_pressed: false,
+            alt_pressed: false,
+            composing: false,
+            chinese_mode: true,
             grab: None,
             pending: Vec::new(),
             vk_manager: None,
@@ -424,6 +435,7 @@ impl Dispatch<zwp_input_method_keyboard_grab_v2::ZwpInputMethodKeyboardGrabV2, (
             } => {
                 state.ctrl_pressed = (mods_depressed & 0x4) != 0;
                 state.shift_pressed = (mods_depressed & 0x1) != 0;
+                state.alt_pressed   = (mods_depressed & 0x8) != 0;
                 if let Some(vk) = &state.vk {
                     vk.modifiers(mods_depressed, mods_latched, mods_locked, group);
                 }
@@ -437,19 +449,55 @@ impl Dispatch<zwp_input_method_keyboard_grab_v2::ZwpInputMethodKeyboardGrabV2, (
             } => {
                 let pressed = key_state == WEnum::Value(wl_keyboard::KeyState::Pressed);
 
-                if let Some(ch) = linux_keycode_to_char(key) {
+                let is_shift_key = key == 42 || key == 54;
+                let shift_active = is_shift_key || state.shift_pressed;
+                let effective_shift = shift_active && !state.ctrl_pressed && !state.alt_pressed;
+                if let Some(ch) = linux_keycode_to_char(key, effective_shift) {
                     if !pressed || !state.active {
                         return;
                     }
-                    let is_shift_key = key == 42 || key == 54;
-                    let modifiers = Modifiers {
-                        ctrl: state.ctrl_pressed,
-                        shift: is_shift_key || state.shift_pressed,
-                        alt: false,
-                    };
-                    state
-                        .pending
-                        .push((serial, ClientMessage::KeyEvent { key: ch, modifiers }));
+
+                    // 規則 1：Ctrl 或 Alt 組合鍵 → 直接穿透
+                    if state.ctrl_pressed || state.alt_pressed {
+                        state.pending_forward.push((time, key, 1u32));
+                        return;
+                    }
+
+                    // 規則 2：Shift 單獨按 → 送 daemon（切換中英文）
+                    if is_shift_key {
+                        state.pending.push((serial, ClientMessage::KeyEvent {
+                            key: '\x00',
+                            modifiers: Modifiers { ctrl: false, shift: true, alt: false },
+                        }));
+                        return;
+                    }
+
+                    // 規則 3：英文模式 → 直接穿透（讓系統處理大小寫、符號）
+                    if !state.switching_chinese_mode() {
+                        state.pending_forward.push((time, key, 1u32));
+                        return;
+                    }
+
+                    // 規則 4：中文模式 + 沒在組字 + 不是字根鍵/selkey/空白/backspace/ESC
+                    //          → 直接穿透
+                    // 字根鍵和控制鍵清單（送給 daemon 處理的）
+                    let send_to_daemon = matches!(ch,
+                        'a'..='z' | '0'..='9' |
+                        '=' | '\'' | '[' | ']' | '-' | '\\' | '"' | '{' | '}' | '_' |
+                        '.' | ',' | '/' | ';' | '`' |
+                        ' ' | '\x08' | '\x1b' | '\n' | '\x7f'
+                    ) || (ch == ' ' && state.composing);
+
+                    if !send_to_daemon && !state.composing {
+                        state.pending_forward.push((time, key, 1u32));
+                        return;
+                    }
+
+                    // 送給 daemon 處理
+                    state.pending.push((serial, ClientMessage::KeyEvent {
+                        key: ch,
+                        modifiers: Modifiers { ctrl: false, shift: false, alt: false },
+                    }));
                 } else {
                     // 未映射的鍵（方向鍵、Tab、Home/End 等）→ 轉發給 app
                     let key_state_u32 = if pressed { 1u32 } else { 0u32 };
@@ -472,62 +520,41 @@ delegate_noop!(ImeState: ignore wl_buffer::WlBuffer);
 delegate_noop!(ImeState: ignore wl_surface::WlSurface);
 delegate_noop!(ImeState: ignore zwp_input_popup_surface_v2::ZwpInputPopupSurfaceV2);
 
-fn linux_keycode_to_char(keycode: u32) -> Option<char> {
-    let ch = match keycode {
-        2 => '1',
-        3 => '2',
-        4 => '3',
-        5 => '4',
-        6 => '5',
-        7 => '6',
-        8 => '7',
-        9 => '8',
-        10 => '9',
-        11 => '0',
-        12 => '-',
-        13 => '=',
-        26 => '[',
-        27 => ']',
-        39 => ';',
-        40 => '\'',
-        41 => '`',
-        43 => '\\',
-        51 => ',',
-        52 => '.',
-        53 => '/',
-        16 => 'q',
-        17 => 'w',
-        18 => 'e',
-        19 => 'r',
-        20 => 't',
-        21 => 'y',
-        22 => 'u',
-        23 => 'i',
-        24 => 'o',
-        25 => 'p',
-        30 => 'a',
-        31 => 's',
-        32 => 'd',
-        33 => 'f',
-        34 => 'g',
-        35 => 'h',
-        36 => 'j',
-        37 => 'k',
-        38 => 'l',
-        44 => 'z',
-        45 => 'x',
-        46 => 'c',
-        47 => 'v',
-        48 => 'b',
-        49 => 'n',
-        50 => 'm',
-        57 => ' ',
-        14 => '\x08',      // Backspace
-        28 => '\n',        // Enter
-        111 => '\x7f',     // Delete
-        1 => '\x1b',       // ESC
-        42 | 54 => '\x00', // Shift
-        _ => return None,
+fn linux_keycode_to_char(keycode: u32, shift: bool) -> Option<char> {
+    let ch = if shift {
+        match keycode {
+            2  => '!', 3  => '@', 4  => '#', 5  => '$', 6  => '%',
+            7  => '^', 8  => '&', 9  => '*', 10 => '(', 11 => ')',
+            12 => '_', 13 => '+', 26 => '{', 27 => '}', 39 => ':',
+            40 => '"', 41 => '~', 43 => '|', 51 => '<', 52 => '>',
+            53 => '?',
+            16 => 'Q', 17 => 'W', 18 => 'E', 19 => 'R', 20 => 'T',
+            21 => 'Y', 22 => 'U', 23 => 'I', 24 => 'O', 25 => 'P',
+            30 => 'A', 31 => 'S', 32 => 'D', 33 => 'F', 34 => 'G',
+            35 => 'H', 36 => 'J', 37 => 'K', 38 => 'L',
+            44 => 'Z', 45 => 'X', 46 => 'C', 47 => 'V', 48 => 'B',
+            49 => 'N', 50 => 'M',
+            57 => ' ', 14 => '\x08', 28 => '\n', 111 => '\x7f',
+            1 => '\x1b', 42 | 54 => '\x00',
+            _ => return None,
+        }
+    } else {
+        match keycode {
+            2  => '1', 3  => '2', 4  => '3', 5  => '4', 6  => '5',
+            7  => '6', 8  => '7', 9  => '8', 10 => '9', 11 => '0',
+            12 => '-', 13 => '=', 26 => '[', 27 => ']', 39 => ';',
+            40 => '\'', 41 => '`', 43 => '\\', 51 => ',', 52 => '.',
+            53 => '/',
+            16 => 'q', 17 => 'w', 18 => 'e', 19 => 'r', 20 => 't',
+            21 => 'y', 22 => 'u', 23 => 'i', 24 => 'o', 25 => 'p',
+            30 => 'a', 31 => 's', 32 => 'd', 33 => 'f', 34 => 'g',
+            35 => 'h', 36 => 'j', 37 => 'k', 38 => 'l',
+            44 => 'z', 45 => 'x', 46 => 'c', 47 => 'v', 48 => 'b',
+            49 => 'n', 50 => 'm',
+            57 => ' ', 14 => '\x08', 28 => '\n', 111 => '\x7f',
+            1 => '\x1b', 42 | 54 => '\x00',
+            _ => return None,
+        }
     };
     Some(ch)
 }
@@ -592,8 +619,10 @@ pub fn run() -> anyhow::Result<()> {
                             im.commit_string(text);
                             im.commit(state.serial);
                             state.candidate_window.hide();
+                            state.composing = false;
                         }
                         ServerMessage::Preedit { text } => {
+                            state.composing = !text.is_empty();
                             let len = text.len() as i32;
                             im.set_preedit_string(text, len, len);
                             im.commit(state.serial);
@@ -602,6 +631,7 @@ pub fn run() -> anyhow::Result<()> {
                             im.set_preedit_string(String::new(), 0, 0);
                             im.commit(state.serial);
                             state.candidate_window.hide();
+                            state.composing = false;
                         }
                         ServerMessage::DeleteSurrounding { offset, nchars } => {
                             // 用 virtual keyboard 送真正的按鍵，比 delete_surrounding_text 更通用
@@ -615,7 +645,9 @@ pub fn run() -> anyhow::Result<()> {
                                 }
                             }
                         }
-                        ServerMessage::ModeChanged { .. } => {}
+                        ServerMessage::ModeChanged { chinese } => {
+                            state.chinese_mode = chinese;
+                        }
                         ServerMessage::ShowCandidates { candidates } => {
                             if !candidates.is_empty() {
                                 state.candidate_window.show(candidates, compositor_clone.as_ref(), shm_clone.as_ref(), im_clone.as_ref(), &qh);

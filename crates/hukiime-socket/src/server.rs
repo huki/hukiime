@@ -88,7 +88,7 @@ fn process_message(msg: ClientMessage, state: &Arc<Mutex<ServerState>>) -> Vec<S
 
     // 英文模式
     if !state.switching.chinese_mode {
-        if let ClientMessage::KeyEvent { key, .. } = msg {
+        if let ClientMessage::KeyEvent { key, modifiers } = msg {
             return match key {
                 '\x00' => vec![ServerMessage::None], // Shift 單獨按，已處理切換
                 '\x08' => vec![ServerMessage::DeleteSurrounding {
@@ -103,9 +103,15 @@ fn process_message(msg: ClientMessage, state: &Arc<Mutex<ServerState>>) -> Vec<S
                 '\n' => vec![ServerMessage::Commit {
                     text: "\n".to_string(),
                 }],
-                _ => vec![ServerMessage::Commit {
-                    text: key.to_string(),
-                }],
+                _ => {
+                    // Shift+字母 → 大寫，Shift+符號 → 對應符號
+                    let text = if modifiers.shift && key.is_ascii_lowercase() {
+                        key.to_ascii_uppercase().to_string()
+                    } else {
+                        key.to_string()
+                    };
+                    vec![ServerMessage::Commit { text }]
+                }
             };
         }
         return vec![ServerMessage::None];
