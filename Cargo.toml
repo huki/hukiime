@@ -1,0 +1,10 @@
+[workspace]
+members = [
+    "crates/cin-parser",
+    "crates/sidecar",
+    "crates/ime-core", 
+    "crates/hukiime-cli", 
+    "crates/hukiime-wayland", 
+    "crates/hukiime-socket", "crates/hukiime-test",
+]
+resolver = "2"
