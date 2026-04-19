@@ -9,6 +9,62 @@
 #include <stdlib.h>
 #include <fcntl.h>
 
+/* ── 全域候選字視窗 ──────────────────────────────────── */
+static GtkWidget *g_candidate_window = NULL;
+static GtkWidget *g_candidate_label  = NULL;
+
+static void
+candidate_window_ensure (void)
+{
+    if (g_candidate_window != NULL) return;
+
+    g_candidate_window = gtk_window_new (GTK_WINDOW_POPUP);
+    gtk_window_set_resizable (GTK_WINDOW (g_candidate_window), FALSE);
+    gtk_window_set_skip_taskbar_hint (GTK_WINDOW (g_candidate_window), TRUE);
+    gtk_window_set_skip_pager_hint   (GTK_WINDOW (g_candidate_window), TRUE);
+    gtk_window_set_keep_above        (GTK_WINDOW (g_candidate_window), TRUE);
+
+    /* 黑底 */
+    GtkCssProvider *css = gtk_css_provider_new ();
+    gtk_css_provider_load_from_data (css,
+        "window { background-color: rgba(0,0,0,0.85); border-radius: 4px; padding: 4px; }"
+        "label  { color: white; font-size: 16px; }",
+        -1, NULL);
+    gtk_style_context_add_provider_for_screen (
+        gdk_screen_get_default (),
+        GTK_STYLE_PROVIDER (css),
+        GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+    g_object_unref (css);
+
+    g_candidate_label = gtk_label_new ("");
+    gtk_container_add (GTK_CONTAINER (g_candidate_window), g_candidate_label);
+}
+
+static void
+candidate_window_show (const gchar *text)
+{
+    candidate_window_ensure ();
+    gtk_label_set_text (GTK_LABEL (g_candidate_label), text);
+    gtk_widget_show_all (g_candidate_window);
+
+    /* 放在螢幕右下角（之後可改成跟著游標） */
+    GdkScreen *screen = gdk_screen_get_default ();
+    gint sw = gdk_screen_get_width  (screen);
+    gint sh = gdk_screen_get_height (screen);
+    GtkRequisition req;
+    gtk_widget_get_preferred_size (g_candidate_window, NULL, &req);
+    gtk_window_move (GTK_WINDOW (g_candidate_window),
+                     (sw - req.width)  / 2,
+                     sh - req.height - 48);
+}
+
+static void
+candidate_window_hide (void)
+{
+    if (g_candidate_window != NULL)
+        gtk_widget_hide (g_candidate_window);
+}
+
 #define HUKIIME_TYPE_IM_CONTEXT (hukiime_im_context_get_type())
 #define HUKIIME_IM_CONTEXT(obj) (G_TYPE_CHECK_INSTANCE_CAST((obj), HUKIIME_TYPE_IM_CONTEXT, HukiimeIMContext))
 
@@ -262,7 +318,40 @@ static void handle_response(HukiimeIMContext *ctx, const gchar *json)
         /* 可以在這裡更新狀態列圖示 */
         g_printerr("hukiime: mode_changed\n");
     }
-    /* show_candidates, none 暫時忽略 */
+    else if (strstr(json, "\"type\":\"show_candidates\"")) {
+        /* 解析 candidates 陣列，組成顯示文字 */
+        const gchar *selkeys = "\'[]-\\\"{}_";
+        GString *text = g_string_new (NULL);
+        const gchar *p = strstr (json, "\"candidates\":[");
+        if (p) {
+            p += 14; /* 跳過 "candidates":[ */
+            int idx = 0;
+            while (*p && *p != ']' && idx < 10) {
+                if (*p == '"') {
+                    p++;
+                    const gchar *end = strchr (p, '"');
+                    if (!end) break;
+                    if (idx > 0) g_string_append_c (text, ' ');
+                    if (idx == 0) {
+                        g_string_append (text, "\xe2\x90\xa3"); /* ␣ UTF-8 */
+                    } else if (idx - 1 < (int)strlen (selkeys)) {
+                        g_string_append_c (text, selkeys[idx - 1]);
+                    }
+                    g_string_append_len (text, p, end - p);
+                    p = end + 1;
+                    idx++;
+                } else {
+                    p++;
+                }
+            }
+        }
+        if (text->len > 0)
+            candidate_window_show (text->str);
+        else
+            candidate_window_hide ();
+        g_string_free (text, TRUE);
+    /* show_candidates end */
+}
 }
 
 static void hukiime_im_context_init(HukiimeIMContext *ctx)
