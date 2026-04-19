@@ -6,10 +6,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientMessage {
-    KeyEvent {
-        key: char,
-        modifiers: Modifiers,
-    },
+    KeyEvent { key: char, modifiers: Modifiers },
     Activate,
     Deactivate,
     SetChineseMode(bool),

@@ -1,13 +1,17 @@
 use cin_parser::parse as parse_cin;
 use crossterm::{
+    cursor,
     event::{self, Event, KeyCode, KeyEvent, KeyModifiers},
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, Clear, ClearType},
-    cursor,
 };
 use ime_core::{ImeEngine, ImeOutput, TableEngine};
 use sidecar::parse as parse_sidecar;
-use std::{fs, io::{self, Write}, path::PathBuf};
+use std::{
+    fs,
+    io::{self, Write},
+    path::PathBuf,
+};
 
 fn main() -> anyhow::Result<()> {
     // 讀取 .cin 和 .toml 路徑（命令列參數）
@@ -20,15 +24,13 @@ fn main() -> anyhow::Result<()> {
     let cin_path = PathBuf::from(&args[1]);
     let toml_path = PathBuf::from(&args[2]);
 
-    let cin_str = fs::read_to_string(&cin_path)
-        .map_err(|e| anyhow::anyhow!("讀取 .cin 失敗：{e}"))?;
-    let toml_str = fs::read_to_string(&toml_path)
-        .map_err(|e| anyhow::anyhow!("讀取 .toml 失敗：{e}"))?;
+    let cin_str =
+        fs::read_to_string(&cin_path).map_err(|e| anyhow::anyhow!("讀取 .cin 失敗：{e}"))?;
+    let toml_str =
+        fs::read_to_string(&toml_path).map_err(|e| anyhow::anyhow!("讀取 .toml 失敗：{e}"))?;
 
-    let table = parse_cin(&cin_str)
-        .map_err(|e| anyhow::anyhow!("解析 .cin 失敗：{e}"))?;
-    let config = parse_sidecar(&toml_str)
-        .map_err(|e| anyhow::anyhow!("解析 .toml 失敗：{e}"))?;
+    let table = parse_cin(&cin_str).map_err(|e| anyhow::anyhow!("解析 .cin 失敗：{e}"))?;
+    let config = parse_sidecar(&toml_str).map_err(|e| anyhow::anyhow!("解析 .toml 失敗：{e}"))?;
 
     let mut engine = TableEngine::new(table, config);
     let mut committed = String::new();
@@ -48,9 +50,11 @@ fn main() -> anyhow::Result<()> {
         execute!(stdout, Clear(ClearType::UntilNewLine))?;
 
         execute!(stdout, cursor::MoveTo(0, 2))?;
-        let preedit: String = engine.buffer().iter().map(|c: &char| {
-            c.to_string()
-        }).collect();
+        let preedit: String = engine
+            .buffer()
+            .iter()
+            .map(|c: &char| c.to_string())
+            .collect();
         print!("組字區：{preedit}");
         execute!(stdout, Clear(ClearType::UntilNewLine))?;
 
@@ -59,7 +63,9 @@ fn main() -> anyhow::Result<()> {
         if cands.is_empty() {
             print!("候選字：");
         } else {
-            let listed: Vec<String> = cands.iter().enumerate()
+            let listed: Vec<String> = cands
+                .iter()
+                .enumerate()
                 .map(|(i, c)| format!("{i}:{c}"))
                 .collect();
             print!("候選字：{}", listed.join("  "));
@@ -68,17 +74,20 @@ fn main() -> anyhow::Result<()> {
         stdout.flush()?;
 
         // 讀取按鍵
-        if let Event::Key(KeyEvent { code, modifiers, .. }) = event::read()? {
+        if let Event::Key(KeyEvent {
+            code, modifiers, ..
+        }) = event::read()?
+        {
             // Ctrl+C 離開
             if code == KeyCode::Char('c') && modifiers.contains(KeyModifiers::CONTROL) {
                 break;
             }
 
             let key = match code {
-                KeyCode::Char(c)  => c,
+                KeyCode::Char(c) => c,
                 KeyCode::Backspace => '\x08',
-                KeyCode::Esc       => '\x1b',
-                KeyCode::Enter     => '\n',
+                KeyCode::Esc => '\x1b',
+                KeyCode::Enter => '\n',
                 _ => continue,
             };
 
@@ -95,15 +104,15 @@ fn main() -> anyhow::Result<()> {
                     committed.push_str(&word);
                 }
                 ImeOutput::CommitAndCompose(text, next) => {
-    committed.push_str(&text);
-    // 處理 next output
-    match *next {
-        ImeOutput::Commit(t) => committed.push_str(&t),
-        ImeOutput::UpdatePreedit(_) => {}
-        ImeOutput::ShowCandidates(_) => {}
-        _ => {}
-    }
-}
+                    committed.push_str(&text);
+                    // 處理 next output
+                    match *next {
+                        ImeOutput::Commit(t) => committed.push_str(&t),
+                        ImeOutput::UpdatePreedit(_) => {}
+                        ImeOutput::ShowCandidates(_) => {}
+                        _ => {}
+                    }
+                }
                 ImeOutput::Reset => {}
                 ImeOutput::None => {}
                 ImeOutput::UpdatePreedit(_) => {}

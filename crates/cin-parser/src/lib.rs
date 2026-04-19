@@ -94,7 +94,9 @@ impl std::fmt::Display for ParseError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ParseError::InvalidFormat(line, msg) => write!(f, "第 {} 行格式錯誤：{}", line, msg),
-            ParseError::InvalidChardef(line, msg) => write!(f, "第 {} 行 chardef 錯誤：{}", line, msg),
+            ParseError::InvalidChardef(line, msg) => {
+                write!(f, "第 {} 行 chardef 錯誤：{}", line, msg)
+            }
         }
     }
 }
@@ -236,10 +238,16 @@ fn parse_chardef_line(line: &str, lineno: usize, table: &mut CinTable) -> Result
     let candidate = line[sep_pos..].trim();
 
     if keys_str.is_empty() {
-        return Err(ParseError::InvalidChardef(lineno, "碼序列不可為空".to_string()));
+        return Err(ParseError::InvalidChardef(
+            lineno,
+            "碼序列不可為空".to_string(),
+        ));
     }
     if candidate.is_empty() {
-        return Err(ParseError::InvalidChardef(lineno, "候選字不可為空".to_string()));
+        return Err(ParseError::InvalidChardef(
+            lineno,
+            "候選字不可為空".to_string(),
+        ));
     }
 
     let keys: Vec<char> = keys_str.chars().collect();
@@ -283,7 +291,10 @@ z 心
         let table = parse(SAMPLE).unwrap();
         assert_eq!(table.ename.as_deref(), Some("dayi3"));
         assert_eq!(table.cname.as_deref(), Some("易(3)"));
-        assert_eq!(table.selkey, vec!['\'', '[', ']', '-', '\\', '"', '{', '}', '_']);
+        assert_eq!(
+            table.selkey,
+            vec!['\'', '[', ']', '-', '\\', '"', '{', '}', '_']
+        );
         assert_eq!(table.space_style, Some(1));
     }
 

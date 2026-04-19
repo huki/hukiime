@@ -18,7 +18,8 @@ pub enum ImeOutput {
 
 /// 所有輸入法引擎都實作這個 trait
 /// Wayland 層只認識這個介面，不需要知道底下是哪種引擎
-pub trait ImeEngine: Send {    /// 處理一個按鍵，回傳 UI 應該做的事
+pub trait ImeEngine: Send {
+    /// 處理一個按鍵，回傳 UI 應該做的事
     fn process_key(&mut self, key: char) -> ImeOutput;
     /// 目前的候選字列表
     fn candidates(&self) -> &[String];
@@ -60,6 +61,9 @@ impl TableEngine {
     fn handle_idle(&mut self, key: char) -> ImeOutput {
         if key == '\x1b' {
             return ImeOutput::None;
+        }
+        if key == '\x08' {
+            return ImeOutput::Reset;
         }
         if self.is_mode_key(key) || self.table.keyname.contains_key(&key) {
             self.buffer.push(key);
@@ -118,39 +122,39 @@ impl TableEngine {
     }
 
     fn handle_candidate_open(&mut self, key: char) -> ImeOutput {
-    if key == '\x1b' {
-        return self.do_reset();
-    }
-    if key == '\x08' {
-        self.candidates.clear();
-        self.state = State::Composing;
-        return self.handle_backspace();
-    }
-    // 空白 = 選 index 0
-    if key == ' ' && self.config.selection.space_is_index0 {
-        return self.select_candidate(0);
-    }
-    // selkey 選字
-    if let Some(idx) = self.selkey_index(key) {
-        let actual = if self.config.selection.space_is_index0 {
-            idx + 1
-        } else {
-            idx
-        };
-        return self.select_candidate(actual);
-    }
-    if self.table.keyname.contains_key(&key) || self.is_mode_key(key) {
-        if !self.candidates.is_empty() {
-            let word = self.candidates[0].clone();
-            self.reset_silent();
-            self.buffer.push(key);
-            self.state = State::Composing;
-            let next = self.evaluate();
-            return ImeOutput::CommitAndCompose(word, Box::new(next));
+        if key == '\x1b' {
+            return self.do_reset();
         }
+        if key == '\x08' {
+            self.candidates.clear();
+            self.state = State::Composing;
+            return self.handle_backspace();
+        }
+        // 空白 = 選 index 0
+        if key == ' ' && self.config.selection.space_is_index0 {
+            return self.select_candidate(0);
+        }
+        // selkey 選字
+        if let Some(idx) = self.selkey_index(key) {
+            let actual = if self.config.selection.space_is_index0 {
+                idx + 1
+            } else {
+                idx
+            };
+            return self.select_candidate(actual);
+        }
+        if self.table.keyname.contains_key(&key) || self.is_mode_key(key) {
+            if !self.candidates.is_empty() {
+                let word = self.candidates[0].clone();
+                self.reset_silent();
+                self.buffer.push(key);
+                self.state = State::Composing;
+                let next = self.evaluate();
+                return ImeOutput::CommitAndCompose(word, Box::new(next));
+            }
+        }
+        ImeOutput::None
     }
-    ImeOutput::None
-}
 
     fn evaluate(&mut self) -> ImeOutput {
         let candidates = self.lookup_candidates();
@@ -221,7 +225,9 @@ impl TableEngine {
     }
 
     fn in_extend_mode(&self) -> bool {
-        self.config.mode.mode_key
+        self.config
+            .mode
+            .mode_key
             .map(|mk| self.buffer.first() == Some(&mk))
             .unwrap_or(false)
     }
@@ -235,21 +241,23 @@ impl TableEngine {
     }
 
     fn preedit(&self) -> String {
-        self.buffer.iter().map(|ch| {
-            match self.table.keyname.get(ch) {
+        self.buffer
+            .iter()
+            .map(|ch| match self.table.keyname.get(ch) {
                 Some(name) => name.clone(),
                 None => ch.to_string(),
-            }
-        }).collect::<Vec<_>>().join("")
+            })
+            .collect::<Vec<_>>()
+            .join("")
     }
 }
 
 impl ImeEngine for TableEngine {
     fn process_key(&mut self, key: char) -> ImeOutput {
         match self.state {
-            State::Idle          => self.handle_idle(key),
-            State::Composing     => self.handle_composing(key),
-            State::Ambiguous     => self.handle_ambiguous(key),
+            State::Idle => self.handle_idle(key),
+            State::Composing => self.handle_composing(key),
+            State::Ambiguous => self.handle_ambiguous(key),
             State::CandidateOpen => self.handle_candidate_open(key),
         }
     }
@@ -276,9 +284,9 @@ mod tests {
     use sidecar::parse as parse_sidecar;
 
     fn make_engine() -> TableEngine {
-        let cin  = include_str!("../tests/data/dayi3.cin");
+        let cin = include_str!("../tests/data/dayi3.cin");
         let toml = include_str!("../tests/data/dayi3.toml");
-        let table  = parse_cin(cin).unwrap();
+        let table = parse_cin(cin).unwrap();
         let config = parse_sidecar(toml).unwrap();
         TableEngine::new(table, config)
     }

@@ -1,5 +1,5 @@
-use sidecar::{SwitchingStyle, SwitchingConfig, ToggleKey};
 use crate::ClientMessage;
+use sidecar::{SwitchingConfig, SwitchingStyle, ToggleKey};
 
 /// 管理中英文切換狀態
 pub struct SwitchingManager {
@@ -36,22 +36,24 @@ impl SwitchingManager {
                 if self.config.style == SwitchingStyle::Standalone {
                     let is_toggle = match self.config.toggle_key {
                         ToggleKey::Shift => {
-                            modifiers.shift && !modifiers.ctrl && !modifiers.alt
-                            && Self::is_shift_only(*key)
+                            modifiers.shift
+                                && !modifiers.ctrl
+                                && !modifiers.alt
+                                && Self::is_shift_only(*key)
                         }
-                        ToggleKey::CtrlSpace => {
-                            modifiers.ctrl && *key == ' '
-                        }
-                        ToggleKey::Alt => {
-                            modifiers.alt && !modifiers.ctrl && !modifiers.shift
-                        }
+                        ToggleKey::CtrlSpace => modifiers.ctrl && *key == ' ',
+                        ToggleKey::Alt => modifiers.alt && !modifiers.ctrl && !modifiers.shift,
                     };
 
                     if is_toggle {
                         self.chinese_mode = !self.chinese_mode;
                         eprintln!(
                             "切換到{}模式",
-                            if self.chinese_mode { "中文" } else { "英文" }
+                            if self.chinese_mode {
+                                "中文"
+                            } else {
+                                "英文"
+                            }
                         );
                         return SwitchResult::Switched;
                     }

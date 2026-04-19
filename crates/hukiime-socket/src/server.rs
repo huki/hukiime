@@ -1,5 +1,5 @@
-use crate::{ClientMessage, ServerMessage, socket_path};
-use crate::switching::{SwitchingManager, SwitchResult};
+use crate::switching::{SwitchResult, SwitchingManager};
+use crate::{socket_path, ClientMessage, ServerMessage};
 use ime_core::{ImeEngine, ImeOutput};
 use sidecar::SwitchingConfig;
 use std::sync::{Arc, Mutex};
@@ -12,10 +12,7 @@ pub struct ServerState {
 }
 
 impl ServerState {
-    pub fn new(
-        engine: Box<dyn ImeEngine + Send>,
-        switching_config: SwitchingConfig,
-    ) -> Self {
+    pub fn new(engine: Box<dyn ImeEngine + Send>, switching_config: SwitchingConfig) -> Self {
         Self {
             engine,
             switching: SwitchingManager::new(switching_config),
@@ -41,10 +38,7 @@ pub async fn run_server(state: Arc<Mutex<ServerState>>) -> anyhow::Result<()> {
     }
 }
 
-async fn handle_client(
-    stream: UnixStream,
-    state: Arc<Mutex<ServerState>>,
-) -> anyhow::Result<()> {
+async fn handle_client(stream: UnixStream, state: Arc<Mutex<ServerState>>) -> anyhow::Result<()> {
     let (reader, mut writer) = stream.into_split();
     let mut lines = BufReader::new(reader).lines();
     eprintln!("新的 client 連線");
@@ -67,16 +61,15 @@ async fn handle_client(
     Ok(())
 }
 
-fn process_message(
-    msg: ClientMessage,
-    state: &Arc<Mutex<ServerState>>,
-) -> Vec<ServerMessage> {
+fn process_message(msg: ClientMessage, state: &Arc<Mutex<ServerState>>) -> Vec<ServerMessage> {
     let mut state = state.lock().unwrap();
 
     let switch_result = state.switching.handle(&msg);
     if switch_result == SwitchResult::Switched {
         state.engine.reset();
-        return vec![ServerMessage::ModeChanged { chinese: state.switching.chinese_mode }];
+        return vec![ServerMessage::ModeChanged {
+            chinese: state.switching.chinese_mode,
+        }];
     }
 
     // Activate/Deactivate 不管中英文模式都要處理
@@ -98,10 +91,21 @@ fn process_message(
         if let ClientMessage::KeyEvent { key, .. } = msg {
             return match key {
                 '\x00' => vec![ServerMessage::None], // Shift 單獨按，已處理切換
-                '\x08' => vec![ServerMessage::DeleteSurrounding { offset: -1, nchars: 1 }],
+                '\x08' => vec![ServerMessage::DeleteSurrounding {
+                    offset: -1,
+                    nchars: 1,
+                }],
                 '\x1b' => vec![ServerMessage::None], // ESC 穿透
-                '\n'   => vec![ServerMessage::Commit { text: "\n".to_string() }],
-                _ => vec![ServerMessage::Commit { text: key.to_string() }],
+                '\x7f' => vec![ServerMessage::DeleteSurrounding {
+                    offset: 0,
+                    nchars: 1,
+                }],
+                '\n' => vec![ServerMessage::Commit {
+                    text: "\n".to_string(),
+                }],
+                _ => vec![ServerMessage::Commit {
+                    text: key.to_string(),
+                }],
             };
         }
         return vec![ServerMessage::None];
@@ -133,13 +137,21 @@ fn process_message(
                 ImeOutput::Commit(text) => vec![ServerMessage::Commit { text }],
                 ImeOutput::UpdatePreedit(text) => vec![ServerMessage::Preedit { text }],
                 ImeOutput::ShowCandidates(candidates) => {
-                    eprintln!("候選字：{}", candidates.iter().enumerate()
-                    .map(|(i, c)| format!("{}:{}", i, c))
-                    .collect::<Vec<_>>().join("  "));
+                    eprintln!(
+                        "候選字：{}",
+                        candidates
+                            .iter()
+                            .enumerate()
+                            .map(|(i, c)| format!("{}:{}", i, c))
+                            .collect::<Vec<_>>()
+                            .join("  ")
+                    );
                     if candidates.len() == 1 {
                         // 唯一候選直接送出，並重置引擎狀態
                         state.engine.reset();
-                        vec![ServerMessage::Commit { text: candidates[0].clone() }]
+                        vec![ServerMessage::Commit {
+                            text: candidates[0].clone(),
+                        }]
                     } else {
                         vec![ServerMessage::ShowCandidates { candidates }]
                     }
@@ -149,9 +161,14 @@ fn process_message(
                     let next_msg = match *next {
                         ImeOutput::UpdatePreedit(t) => ServerMessage::Preedit { text: t },
                         ImeOutput::ShowCandidates(c) => {
-                            eprintln!("候選字：{}", c.iter().enumerate()
-                            .map(|(i, s)| format!("{}:{}", i, s))
-                            .collect::<Vec<_>>().join("  "));
+                            eprintln!(
+                                "候選字：{}",
+                                c.iter()
+                                    .enumerate()
+                                    .map(|(i, s)| format!("{}:{}", i, s))
+                                    .collect::<Vec<_>>()
+                                    .join("  ")
+                            );
                             if c.len() == 1 {
                                 ServerMessage::Commit { text: c[0].clone() }
                             } else {
@@ -162,21 +179,30 @@ fn process_message(
                         ImeOutput::Reset => ServerMessage::Reset,
                         _ => ServerMessage::None,
                     };
-                    return vec![
-                        ServerMessage::Commit { text },
-                        next_msg,
-                    ];
+                    return vec![ServerMessage::Commit { text }, next_msg];
                 }
                 ImeOutput::Reset => {
                     // buffer 被清空
                     if key == '\x08' && !has_buffer {
                         // buffer 本來就空，backspace 應該刪前一個已送出的字
-                        vec![ServerMessage::DeleteSurrounding { offset: -1, nchars: 1 }]
+                        vec![ServerMessage::DeleteSurrounding {
+                            offset: -1,
+                            nchars: 1,
+                        }]
                     } else {
                         vec![ServerMessage::Reset]
                     }
                 }
-                ImeOutput::None => vec![ServerMessage::None],
+                ImeOutput::None => match key {
+                    '\n' => vec![ServerMessage::Commit {
+                        text: "\n".to_string(),
+                    }],
+                    '\x7f' => vec![ServerMessage::DeleteSurrounding {
+                        offset: 0,
+                        nchars: 1,
+                    }],
+                    _ => vec![ServerMessage::None],
+                },
             }
         }
         ClientMessage::SetChineseMode(_) => vec![ServerMessage::None],

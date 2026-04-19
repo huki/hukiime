@@ -3,12 +3,8 @@ use std::fs;
 
 #[test]
 fn test_load_dayi3_cin() {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/data/dayi3.cin"
-    );
-    let input = fs::read_to_string(path)
-        .expect("找不到 dayi3.cin，請確認放在 tests/data/ 底下");
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/dayi3.cin");
+    let input = fs::read_to_string(path).expect("找不到 dayi3.cin，請確認放在 tests/data/ 底下");
 
     let table = parse(&input).expect("解析失敗");
 
@@ -25,19 +21,21 @@ fn test_load_dayi3_cin() {
     assert!(extend_count >= 600, "= 開頭的碼應該有 600+ 筆");
 
     // 驗證幾個關鍵碼
-    assert!(!table.trie.get(&['=']).is_empty(),
-        "= 單碼應有候選字");
+    assert!(!table.trie.get(&['=']).is_empty(), "= 單碼應有候選字");
 
     // =' 歧義邏輯
     let ep_keys = &['=', '\''];
-    assert!(!table.trie.get(ep_keys).is_empty(),
-        "=' 應有候選字（′）");
-    assert!(table.trie.has_longer_prefix(ep_keys),
-        "=' 應有更長前綴（=''）→ 歧義狀態");
+    assert!(!table.trie.get(ep_keys).is_empty(), "=' 應有候選字（′）");
+    assert!(
+        table.trie.has_longer_prefix(ep_keys),
+        "=' 應有更長前綴（=''）→ 歧義狀態"
+    );
 
     // ='' 三碼
-    assert!(!table.trie.get(&['=', '\'', '\'']).is_empty(),
-        "='' 應有候選字");
+    assert!(
+        !table.trie.get(&['=', '\'', '\'']).is_empty(),
+        "='' 應有候選字"
+    );
 
     println!("全部通過!");
 }

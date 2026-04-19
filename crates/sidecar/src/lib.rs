@@ -7,10 +7,10 @@ pub struct SidecarConfig {
     pub mode: ModeConfig,
     pub selection: SelectionConfig,
     pub commit: CommitConfig,
-    pub switching: SwitchingConfig,  // 新增
+    pub switching: SwitchingConfig, // 新增
 }
 
-#[derive(Debug, Deserialize, Clone)]  // 加 Clone
+#[derive(Debug, Deserialize, Clone)] // 加 Clone
 #[serde(default)]
 
 pub struct SwitchingConfig {
@@ -27,8 +27,8 @@ pub struct SwitchingConfig {
 #[serde(rename_all = "snake_case")]
 pub enum SwitchingStyle {
     #[default]
-    Standalone,   // 預設，輸入法自己管
-    Framework,    // 由外部框架管
+    Standalone, // 預設，輸入法自己管
+    Framework, // 由外部框架管
 }
 
 #[derive(Debug, Deserialize, PartialEq, Clone)]
@@ -43,7 +43,7 @@ pub enum ToggleKey {
 #[derive(Debug, Deserialize)]
 #[serde(default)]
 pub struct ModeConfig {
-    /// 進入擴充模式的按鍵，例如 "=" 
+    /// 進入擴充模式的按鍵，例如 "="
     /// None 表示這個輸入法沒有擴充模式
     pub mode_key: Option<char>,
 }
@@ -89,7 +89,7 @@ impl Default for SidecarConfig {
             mode: ModeConfig::default(),
             selection: SelectionConfig::default(),
             commit: CommitConfig::default(),
-            switching: SwitchingConfig::default(),  // 新增
+            switching: SwitchingConfig::default(), // 新增
         }
     }
 }
@@ -128,7 +128,6 @@ impl Default for SwitchingConfig {
         }
     }
 }
-
 
 /// 從 TOML 字串解析 SidecarConfig
 pub fn parse(input: &str) -> Result<SidecarConfig, toml::de::Error> {
