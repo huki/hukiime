@@ -298,14 +298,12 @@ pub fn run() -> anyhow::Result<()> {
         event_queue.flush()?;
 
         let pending: Vec<(u32, ClientMessage)> = state.pending.drain(..).collect();
-        if !pending.is_empty() { eprintln!("處理 {} 個 pending", pending.len()); }
         for (serial, msg) in pending {
             let responses = if let Some(socket) = &mut state.socket {
                 socket.send(msg)
             } else {
                 vec![]
             };
-            eprintln!("responses: {:?}", responses);
             if let Some(im) = &state.im {
                 for response in responses {
                     match response {

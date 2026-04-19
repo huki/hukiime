@@ -11,7 +11,7 @@ impl TestClient {
     fn connect() -> Self {
         let path = socket_path();
         let stream = UnixStream::connect(&path)
-            .expect("無法連線到 hukiiimed");
+            .expect("無法連線到 hukiimed");
         stream.set_read_timeout(Some(std::time::Duration::from_millis(300))).unwrap();
         let reader = BufReader::new(stream.try_clone().unwrap());
         Self { writer: stream, reader }
