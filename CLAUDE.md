@@ -85,7 +85,7 @@ auto_full_up = true
 [switching]
 style = "standalone"
 toggle_key = "shift"
-default_chinese = true
+default_chinese = false
 ```
 
 ### Dayi 3-key Special Behaviors
@@ -107,15 +107,28 @@ Any state + ESC → Idle
 The adapter decides what to forward vs send to daemon **before** anything else:
 
 ```
-Has Ctrl or Alt            → forward directly (virtual keyboard)
-Shift key alone (42/54)    → send to daemon (mode switch)
-English mode               → forward directly (system handles case/symbols)
-Chinese mode + composing   → send to daemon
-Chinese mode + not composing + non-root key → forward directly
-Chinese mode + root/selkey/control keys → send to daemon
+Has Ctrl or Alt                         → forward (vk), press+repeat+release
+Shift key (tap = lone press+release)    → send to daemon (mode toggle)
+Shift key (held = repeat fires)         → modifier only, tap cancelled
+English mode                            → forward (vk), all keys
+Chinese mode + root/selkey keys         → daemon (initial press only, skip repeat)
+Chinese mode + control keys (BS/Enter/ESC/Del/Space) + composing → daemon
+Chinese mode + control keys + not composing → forward (vk)
+Other keys (arrows, Tab, Caps, etc.)   → forward (vk), press+repeat+release
 ```
 
-This means: uppercase letters, symbols, Ctrl/Alt combos never go through daemon.
+Key implementation notes:
+- `keys_down: HashSet<u32>` tracks physical key state for repeat detection
+- `forwarded_keys: HashSet<u32>` records routing decision at initial press; repeat/release
+  follow the same path regardless of current modifier state (sticky routing)
+  — fixes Ctrl+A 'a' flood when Ctrl is released before the letter key
+- Ctrl/Alt state updated immediately from Key events (keycodes 29/97/56/100),
+  not waiting for Modifiers event (which arrives after Key events)
+- Modifiers handler uses OR logic: `ctrl_pressed = mods_bit || keys_down.contains(ctrl_key)`
+  to prevent stale Modifiers events from clearing ctrl_pressed while Ctrl is physically held
+- Daemon receives only initial press, never repeat or release
+- vk (virtual keyboard) receives press+repeat+release for forwarded keys
+- `keys_down` and `forwarded_keys` are cleared on both Activate and Deactivate
 
 ### Wayland Notes
 
@@ -158,6 +171,20 @@ cd crates/gtk-immodule
 make && sudo install -m 755 im-hukiime.so \
   /usr/lib/x86_64-linux-gnu/gtk-3.0/3.0.0/immodules/
 sudo /usr/lib/x86_64-linux-gnu/libgtk-3-0/gtk-query-immodules-3.0 --update-cache
+
+# systemd（正式使用）
+systemctl --user start hukiimed hukiime-wayland    # 啟動
+systemctl --user stop hukiimed hukiime-wayland     # 停止
+systemctl --user restart hukiimed hukiime-wayland  # 重啟（開發時常用）
+systemctl --user status hukiimed hukiime-wayland   # 查狀態
+
+# Service 檔案位置
+~/.config/systemd/user/hukiimed.service
+~/.config/systemd/user/hukiime-wayland.service
+
+# 注意：service 指向 target/release/，開發後記得 rebuild
+cargo build --release -p hukiime-cli
+systemctl --user restart hukiimed hukiime-wayland
 ```
 
 ---
@@ -185,12 +212,22 @@ sudo /usr/lib/x86_64-linux-gnu/libgtk-3-0/gtk-query-immodules-3.0 --update-cache
 - [x] Shift+symbol correct mapping (linux_keycode_to_char with shift param)
 - [x] composing/chinese_mode state tracking in Wayland adapter
 - [x] English mode: all keys forward directly
+- [x] Key repeat detection (keys_down HashSet), daemon only gets initial press
+- [x] Ctrl/Alt immediate state update from Key events (fixes timing bug)
+- [x] Shift tap detection (lone tap = mode toggle, held = modifier passthrough)
+- [x] Enter with buffer → commit raw ASCII (fcitx5 compatible)
+- [x] Delete with buffer → absorb (no cursor in composition buffer)
+- [x] BS/Enter/ESC/Del/Space: only sent to daemon when composing
+- [x] Shift during composition → commit raw buffer + mode switch
+- [x] Candidate window hides on Preedit response (fixed residual after BS)
+- [x] Default mode: English (default_chinese = false in dayi3.toml)
+- [x] Sticky routing (forwarded_keys HashSet): repeat/release follow initial press routing decision
+- [x] Ctrl+A continuous 'a' flood fixed (root cause: Ctrl released before A, repeat lost protection)
+- [x] systemd user service auto-start (hukiimed + hukiime-wayland)
 
-### Short Term (needs verification after next test session)
-- [ ] Ctrl+V still sends `v` — needs investigation
-- [ ] Verify: Shift+letter uppercase works correctly
-- [ ] Verify: Shift+symbol (+, !, @ etc.) works in both modes
-- [ ] Verify: Enter in Chinese mode (with/without buffer)
+### Short Term
+- [ ] Ctrl+V/C passthrough still intermittent in rare cases (Ctrl+A resolved, but tight batch edge case theoretically possible without XKB)
+- [ ] BS stuck / key burst (socket 10ms timeout causing state desync — needs root cause analysis)
 - [ ] cursor rectangle (candidate window follows input cursor)
 - [ ] systemd user service auto-start
 - [ ] page up/down for candidates > 10
@@ -212,7 +249,8 @@ sudo /usr/lib/x86_64-linux-gnu/libgtk-3-0/gtk-query-immodules-3.0 --update-cache
 1. **Candidate window position**: fixed at screen bottom center, doesn't follow cursor
 2. **Edge instability**: `GTK_IM_MODULE=hukiime microsoft-edge` occasionally unstable
 3. **Keyboard layout**: hardcoded US keyboard evdev mapping
-4. **Ctrl+V**: sends `v` instead of pasting (under investigation)
+4. **Ctrl+V/C**: rare intermittent — sticky routing + OR-logic Modifiers handler greatly reduced this; remaining risk is tight batches without XKB
+5. **BS/key burst or stuck**: socket 10ms timeout causes state desync under rapid keypresses; composing flag may lag behind engine state
 
 ---
 

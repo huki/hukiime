@@ -80,6 +80,14 @@ impl TableEngine {
         if key == '\x08' {
             return self.handle_backspace();
         }
+        if key == '\n' {
+            let raw: String = self.buffer.iter().collect();
+            self.reset_silent();
+            return ImeOutput::Commit(raw);
+        }
+        if key == '\x7f' {
+            return ImeOutput::None; // Delete: absorb（buffer 沒有游標往後移的概念）
+        }
         if key == ' ' {
             return self.handle_space_in_composing();
         }
@@ -110,6 +118,14 @@ impl TableEngine {
         if key == '\x08' {
             return self.handle_backspace();
         }
+        if key == '\n' {
+            let raw: String = self.buffer.iter().collect();
+            self.reset_silent();
+            return ImeOutput::Commit(raw);
+        }
+        if key == '\x7f' {
+            return ImeOutput::None;
+        }
         if key == ' ' {
             let candidates = self.lookup_candidates();
             self.candidates = candidates;
@@ -129,6 +145,14 @@ impl TableEngine {
             self.candidates.clear();
             self.state = State::Composing;
             return self.handle_backspace();
+        }
+        if key == '\n' {
+            let raw: String = self.buffer.iter().collect();
+            self.reset_silent();
+            return ImeOutput::Commit(raw);
+        }
+        if key == '\x7f' {
+            return ImeOutput::None;
         }
         // 空白 = 選 index 0
         if key == ' ' && self.config.selection.space_is_index0 {
@@ -352,6 +376,97 @@ mod tests {
         let out = e.process_key('\x08');
         assert!(matches!(out, ImeOutput::UpdatePreedit(_)));
         assert_eq!(e.buffer(), &['=']);
+    }
+
+    // ── Enter 行為測試 ────────────────────────────────────────
+    // Enter 在有 buffer 時應把字根序列當 ASCII 直接輸出（像 fcitx5），
+    // 而不是嘗試組字或吃掉。這讓使用者可以「反悔」，把打到一半的字根當英文送出。
+
+    #[test]
+    fn test_enter_in_composing_commits_raw_buffer() {
+        // 驗證：Composing 狀態按 Enter → 輸出字根 ASCII，buffer 清空
+        let mut e = make_engine();
+        e.process_key('=');
+        e.process_key('a'); // 兩個字根，進入 Composing 或 Ambiguous
+        let out = e.process_key('\n');
+        assert_eq!(out, ImeOutput::Commit("=a".to_string()));
+        assert!(e.buffer().is_empty());
+    }
+
+    #[test]
+    fn test_enter_in_ambiguous_commits_raw_buffer() {
+        // 驗證：Ambiguous 狀態（候選字存在且有更長前綴）按 Enter → 輸出字根 ASCII
+        // 使用 ='（有候選但也有更長前綴）製造 Ambiguous
+        let mut e = make_engine();
+        e.process_key('=');
+        let out_ambiguous = e.process_key('\'');
+        assert!(matches!(out_ambiguous, ImeOutput::UpdatePreedit(_)), "應該進入 Ambiguous");
+        let out = e.process_key('\n');
+        assert_eq!(out, ImeOutput::Commit("='".to_string()));
+        assert!(e.buffer().is_empty());
+    }
+
+    #[test]
+    fn test_enter_in_candidate_open_commits_raw_buffer() {
+        // 驗證：CandidateOpen 狀態按 Enter → 輸出字根 ASCII（不選任何候選字）
+        // 用 ='' 觸發唯一候選以外的路徑，或用 Space 強制打開候選視窗
+        let mut e = make_engine();
+        e.process_key('=');
+        e.process_key('\'');
+        e.process_key(' '); // 強制開啟候選視窗
+        let out = e.process_key('\n');
+        assert_eq!(out, ImeOutput::Commit("='".to_string()));
+        assert!(e.buffer().is_empty());
+    }
+
+    #[test]
+    fn test_enter_in_idle_is_none() {
+        // 驗證：Idle 狀態（無 buffer）按 Enter → None（adapter 層直接穿透，不經 daemon）
+        // 這個 test 確認 engine 不會在 Idle 時做多餘的事
+        let mut e = make_engine();
+        let out = e.process_key('\n');
+        assert_eq!(out, ImeOutput::None);
+    }
+
+    // ── Delete 行為測試 ───────────────────────────────────────
+    // Delete 在有 buffer 時應吸掉（不做任何事），因為 buffer 沒有游標可以往後移。
+    // 無 buffer 時 adapter 直接穿透，不送 daemon，所以 engine 這邊的 Idle 不需要測。
+
+    #[test]
+    fn test_delete_in_composing_is_absorbed() {
+        // 驗證：Composing 狀態按 Delete → None（吸掉），buffer 不變
+        let mut e = make_engine();
+        e.process_key('=');
+        e.process_key('a');
+        let buf_before: Vec<char> = e.buffer().to_vec();
+        let out = e.process_key('\x7f');
+        assert_eq!(out, ImeOutput::None);
+        assert_eq!(e.buffer(), buf_before.as_slice(), "buffer 不應改變");
+    }
+
+    #[test]
+    fn test_delete_in_ambiguous_is_absorbed() {
+        // 驗證：Ambiguous 狀態按 Delete → None（吸掉），buffer 不變
+        let mut e = make_engine();
+        e.process_key('=');
+        e.process_key('\'');
+        let buf_before: Vec<char> = e.buffer().to_vec();
+        let out = e.process_key('\x7f');
+        assert_eq!(out, ImeOutput::None);
+        assert_eq!(e.buffer(), buf_before.as_slice());
+    }
+
+    #[test]
+    fn test_delete_in_candidate_open_is_absorbed() {
+        // 驗證：CandidateOpen 狀態按 Delete → None（吸掉），不選字也不清 buffer
+        let mut e = make_engine();
+        e.process_key('=');
+        e.process_key('\'');
+        e.process_key(' ');
+        let buf_before: Vec<char> = e.buffer().to_vec();
+        let out = e.process_key('\x7f');
+        assert_eq!(out, ImeOutput::None);
+        assert_eq!(e.buffer(), buf_before.as_slice());
     }
 
     /// trait object 測試：確認可以透過 &mut dyn ImeEngine 使用

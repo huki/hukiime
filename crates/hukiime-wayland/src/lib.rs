@@ -273,13 +273,16 @@ pub struct ImeState {
     pub ctrl_pressed: bool,
     pub shift_pressed: bool,
     pub alt_pressed: bool,
+    pub shift_pending: bool, // Shift 按下但尚未確認是 tap 還是 modifier
     pub composing: bool,  // 是否正在組字（有 buffer）
     pub chinese_mode: bool, // 中文模式
+    pub keys_down: std::collections::HashSet<u32>, // 偵測 key repeat 用
+    pub forwarded_keys: std::collections::HashSet<u32>, // 記錄哪些鍵在初始 press 時走 vk 路徑
     pub grab: Option<zwp_input_method_keyboard_grab_v2::ZwpInputMethodKeyboardGrabV2>,
     pub pending: Vec<(u32, ClientMessage)>,
     pub vk_manager: Option<ZwpVirtualKeyboardManagerV1>,
     pub vk: Option<ZwpVirtualKeyboardV1>,
-    pub pending_forward: Vec<(u32, u32, u32)>, // (time, key, state)
+    pub pending_forward: Vec<(u32, u32, u32, u32)>, // (time, key, state, mods_depressed)
     // === 新增（候選字視窗）===
     pub candidate_window: CandidateWindow,
 }
@@ -303,8 +306,11 @@ impl ImeState {
             ctrl_pressed: false,
             shift_pressed: false,
             alt_pressed: false,
+            shift_pending: false,
             composing: false,
-            chinese_mode: true,
+            keys_down: std::collections::HashSet::new(),
+            forwarded_keys: std::collections::HashSet::new(),
+            chinese_mode: false,
             grab: None,
             pending: Vec::new(),
             vk_manager: None,
@@ -376,11 +382,18 @@ impl Dispatch<zwp_input_method_v2::ZwpInputMethodV2, ()> for ImeState {
             zwp_input_method_v2::Event::Activate => {
                 eprintln!("=== Activate ===");
                 state.active = true;
+                state.composing = false; // composing 需要重置！
+                state.forwarded_keys.clear();
+                state.keys_down.clear();
+                state.shift_pending = false;
                 state.pending.push((0, ClientMessage::Activate));
             }
             zwp_input_method_v2::Event::Deactivate => {
                 eprintln!("=== Deactivate ===");
                 state.active = false;
+                state.keys_down.clear();
+                state.forwarded_keys.clear();
+                state.shift_pending = false;
                 state
                     .pending
                     .push((state.serial, ClientMessage::Deactivate));
@@ -433,9 +446,14 @@ impl Dispatch<zwp_input_method_keyboard_grab_v2::ZwpInputMethodKeyboardGrabV2, (
                 group,
                 ..
             } => {
-                state.ctrl_pressed = (mods_depressed & 0x4) != 0;
+                // 用 OR 邏輯：Modifiers 事件 OR keys_down 實體按鍵追蹤都可以設 true，
+                // 但只有兩者都同意「沒按」時才清 false。
+                // 防止 Modifiers 事件時序偏移把 ctrl_pressed 蓋掉。
+                let ctrl_keys  = state.keys_down.contains(&29) || state.keys_down.contains(&97);
+                let alt_keys   = state.keys_down.contains(&56) || state.keys_down.contains(&100);
+                state.ctrl_pressed  = (mods_depressed & 0x4) != 0 || ctrl_keys;
+                state.alt_pressed   = (mods_depressed & 0x8) != 0 || alt_keys;
                 state.shift_pressed = (mods_depressed & 0x1) != 0;
-                state.alt_pressed   = (mods_depressed & 0x8) != 0;
                 if let Some(vk) = &state.vk {
                     vk.modifiers(mods_depressed, mods_latched, mods_locked, group);
                 }
@@ -449,59 +467,132 @@ impl Dispatch<zwp_input_method_keyboard_grab_v2::ZwpInputMethodKeyboardGrabV2, (
             } => {
                 let pressed = key_state == WEnum::Value(wl_keyboard::KeyState::Pressed);
 
-                let is_shift_key = key == 42 || key == 54;
-                let shift_active = is_shift_key || state.shift_pressed;
-                let effective_shift = shift_active && !state.ctrl_pressed && !state.alt_pressed;
-                if let Some(ch) = linux_keycode_to_char(key, effective_shift) {
-                    if !pressed || !state.active {
-                        return;
-                    }
+                if !state.active {
+                    return;
+                }
 
-                    // 規則 1：Ctrl 或 Alt 組合鍵 → 直接穿透
-                    if state.ctrl_pressed || state.alt_pressed {
-                        state.pending_forward.push((time, key, 1u32));
-                        return;
-                    }
+                // 修正 1：Ctrl/Alt 狀態從 Key 事件立即更新，不等 Modifiers 事件。
+                // Modifiers 事件在 Key 事件之後才到，若兩者在同一個 blocking_dispatch 批次，
+                // ctrl_pressed 會是舊值，導致 Ctrl+V 等組合鍵被誤判。
+                match key {
+                    29 | 97  => state.ctrl_pressed = pressed, // Left/Right Ctrl
+                    56 | 100 => state.alt_pressed  = pressed, // Left/Right Alt
+                    _ => {}
+                }
 
-                    // 規則 2：Shift 單獨按 → 送 daemon（切換中英文）
-                    if is_shift_key {
-                        state.pending.push((serial, ClientMessage::KeyEvent {
-                            key: '\x00',
-                            modifiers: Modifiers { ctrl: false, shift: true, alt: false },
-                        }));
-                        return;
-                    }
-
-                    // 規則 3：英文模式 → 直接穿透（讓系統處理大小寫、符號）
-                    if !state.switching_chinese_mode() {
-                        state.pending_forward.push((time, key, 1u32));
-                        return;
-                    }
-
-                    // 規則 4：中文模式 + 沒在組字 + 不是字根鍵/selkey/空白/backspace/ESC
-                    //          → 直接穿透
-                    // 字根鍵和控制鍵清單（送給 daemon 處理的）
-                    let send_to_daemon = matches!(ch,
-                        'a'..='z' | '0'..='9' |
-                        '=' | '\'' | '[' | ']' | '-' | '\\' | '"' | '{' | '}' | '_' |
-                        '.' | ',' | '/' | ';' | '`' |
-                        ' ' | '\x08' | '\x1b' | '\n' | '\x7f'
-                    ) || (ch == ' ' && state.composing);
-
-                    if !send_to_daemon && !state.composing {
-                        state.pending_forward.push((time, key, 1u32));
-                        return;
-                    }
-
-                    // 送給 daemon 處理
-                    state.pending.push((serial, ClientMessage::KeyEvent {
-                        key: ch,
-                        modifiers: Modifiers { ctrl: false, shift: false, alt: false },
-                    }));
+                // 修正 2：Key repeat 偵測。
+                // 鍵盤連按產生大量 Pressed 事件，若每個都送 daemon 會造成 socket 堆積。
+                // 用 keys_down 記錄目前物理按下的鍵，insert 回傳 false 代表已存在 → repeat。
+                let is_repeat = if pressed {
+                    !state.keys_down.insert(key)
                 } else {
-                    // 未映射的鍵（方向鍵、Tab、Home/End 等）→ 轉發給 app
-                    let key_state_u32 = if pressed { 1u32 } else { 0u32 };
-                    state.pending_forward.push((time, key, key_state_u32));
+                    state.keys_down.remove(&key);
+                    false
+                };
+
+                // 修正 4：捕捉此刻的 modifier 狀態，存入 pending_forward。
+                // pending_forward 是延遲批次處理，處理時 Ctrl 可能已放開，
+                // 所以在 Key 事件當下把 mods snapshot 起來。
+                let cur_mods = (if state.ctrl_pressed { 0x4u32 } else { 0 })
+                    | (if state.alt_pressed  { 0x8u32 } else { 0 })
+                    | (if state.shift_pressed { 0x1u32 } else { 0 });
+
+                let is_shift_key = key == 42 || key == 54;
+
+                // Shift tap detection：其他鍵任何事件（含 repeat）都取消 pending
+                if pressed && !is_shift_key {
+                    state.shift_pending = false;
+                }
+
+                // ── 黏著路由（sticky routing）──────────────────────────────
+                // 按鍵在初始 press 時決定走 vk 還是 daemon；後續 repeat/release 沿用同一決定。
+                // 這樣就算 Ctrl 先放開，A 的 repeat 仍然走 vk，不會漏送 daemon。
+                // Shift 鍵排除在外（由下面的 tap detection 處理）。
+                if !is_shift_key {
+                    if !pressed || is_repeat {
+                        if state.forwarded_keys.contains(&key) {
+                            state.pending_forward.push((time, key, if pressed { 1 } else { 0 }, cur_mods));
+                        }
+                        // else: daemon-bound 或吸掉 → 靜默（daemon 不需要 repeat/release）
+                        if !pressed {
+                            state.forwarded_keys.remove(&key);
+                        }
+                        return;
+                    }
+                }
+                // ── 以下只有 initial press（且非 Shift 鍵的 repeat 已提前 return）──
+
+                let effective_shift = state.shift_pressed && !state.ctrl_pressed && !state.alt_pressed;
+
+                if let Some(ch) = linux_keycode_to_char(key, effective_shift) {
+                    // 規則 1：Ctrl 或 Alt 組合鍵 → 走 vk（含 repeat/release 由 forwarded_keys 處理）
+                    if pressed && !is_repeat {
+                        eprintln!("key={} ctrl={} alt={} shift={} cur_mods={:#x}",
+                        key, state.ctrl_pressed, state.alt_pressed, state.shift_pressed, cur_mods);
+                    }
+                    let ctrl_held = state.ctrl_pressed
+                        || state.keys_down.contains(&29)
+                        || state.keys_down.contains(&97);
+                    let alt_held = state.alt_pressed
+                        || state.keys_down.contains(&56)
+                        || state.keys_down.contains(&100);
+                    if ctrl_held || alt_held {
+                        state.forwarded_keys.insert(key);
+                        state.pending_forward.push((time, key, 1, cur_mods));
+                        return;
+                    }
+
+                    // 規則 2：Shift 鍵本身 → tap detection
+                    if is_shift_key {
+                        if pressed {
+                            if is_repeat {
+                                state.shift_pending = false;
+                            } else {
+                                state.shift_pending = true;
+                            }
+                        } else if state.shift_pending {
+                            state.pending.push((serial, ClientMessage::KeyEvent {
+                                key: '\x00',
+                                modifiers: Modifiers { ctrl: false, shift: true, alt: false },
+                            }));
+                            state.shift_pending = false;
+                        }
+                        return;
+                    }
+
+                    // 規則 3：英文模式 → 走 vk
+                    if !state.switching_chinese_mode() {
+                        state.forwarded_keys.insert(key);
+                        state.pending_forward.push((time, key, 1, cur_mods));
+                        return;
+                    }
+
+                    // 規則 4：中文模式
+                    let is_control_key = matches!(ch, '\x08' | '\n' | '\x1b' | '\x7f' | ' ');
+                    let send_to_daemon = if is_control_key {
+                        state.composing
+                    } else {
+                        matches!(ch,
+                            'a'..='z' | '0'..='9' |
+                            '=' | '\'' | '[' | ']' | '-' | '\\' | '"' | '{' | '}' | '_' |
+                            '.' | ',' | '/' | ';' | '`'
+                        )
+                    };
+
+                    if send_to_daemon {
+                        // 不加入 forwarded_keys → repeat/release 靜默
+                        state.pending.push((serial, ClientMessage::KeyEvent {
+                            key: ch,
+                            modifiers: Modifiers { ctrl: false, shift: false, alt: false },
+                        }));
+                    } else {
+                        state.forwarded_keys.insert(key);
+                        state.pending_forward.push((time, key, 1, cur_mods));
+                    }
+                } else {
+                    // 未映射的鍵（Ctrl/Alt/方向鍵/Tab/Home/End/Caps 等）→ 走 vk
+                    state.forwarded_keys.insert(key);
+                    state.pending_forward.push((time, key, if pressed { 1 } else { 0 }, cur_mods));
                 }
             }
             _ => {}
@@ -626,6 +717,9 @@ pub fn run() -> anyhow::Result<()> {
                             let len = text.len() as i32;
                             im.set_preedit_string(text, len, len);
                             im.commit(state.serial);
+                            // 修正 3：回到 preedit 狀態時隱藏候選視窗。
+                            // 原本只有 Reset 才藏，BS 後 daemon 回 UpdatePreedit 時視窗會殘留。
+                            state.candidate_window.hide();
                         }
                         ServerMessage::Reset => {
                             im.set_preedit_string(String::new(), 0, 0);
@@ -661,11 +755,22 @@ pub fn run() -> anyhow::Result<()> {
             }
         }
 
-        // 轉發未映射的按鍵（方向鍵、Tab、Home/End 等）
-        let pending_forward: Vec<(u32, u32, u32)> = state.pending_forward.drain(..).collect();
-        for (time, key, key_state) in pending_forward {
+        // 轉發按鍵，並在每個按鍵前先設定當時捕捉到的 modifier 狀態，
+        // 避免批次處理延遲導致 Ctrl 已放開但 key 還沒送出。
+        let pending_forward: Vec<(u32, u32, u32, u32)> = state.pending_forward.drain(..).collect();
+        for (time, key, key_state, mods) in &pending_forward {
             if let Some(vk) = &state.vk {
-                vk.key(time, key, key_state);
+                vk.modifiers(*mods, 0, 0, 0);
+                vk.key(*time, *key, *key_state);
+            }
+        }
+        // 批次結束後還原目前實際的 modifier 狀態
+        if !pending_forward.is_empty() {
+            if let Some(vk) = &state.vk {
+                let cur_mods = (if state.ctrl_pressed { 0x4u32 } else { 0 })
+                    | (if state.alt_pressed  { 0x8u32 } else { 0 })
+                    | (if state.shift_pressed { 0x1u32 } else { 0 });
+                vk.modifiers(cur_mods, 0, 0, 0);
             }
         }
 

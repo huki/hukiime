@@ -66,10 +66,14 @@ fn process_message(msg: ClientMessage, state: &Arc<Mutex<ServerState>>) -> Vec<S
 
     let switch_result = state.switching.handle(&msg);
     if switch_result == SwitchResult::Switched {
+        let raw_buffer: String = state.engine.buffer().iter().collect();
         state.engine.reset();
-        return vec![ServerMessage::ModeChanged {
-            chinese: state.switching.chinese_mode,
-        }];
+        let mode_changed = ServerMessage::ModeChanged { chinese: state.switching.chinese_mode };
+        if !raw_buffer.is_empty() {
+            // 有 buffer 時：先把字根 ASCII 送出，再切模式（同 fcitx5 行為）
+            return vec![ServerMessage::Commit { text: raw_buffer }, mode_changed];
+        }
+        return vec![mode_changed];
     }
 
     // Activate/Deactivate 不管中英文模式都要處理
@@ -77,7 +81,10 @@ fn process_message(msg: ClientMessage, state: &Arc<Mutex<ServerState>>) -> Vec<S
         ClientMessage::Activate => {
             state.engine.reset();
             state.switching.chinese_mode = state.switching.default_chinese_mode();
-            return vec![ServerMessage::Reset];
+            return vec![
+                ServerMessage::Reset,
+                ServerMessage::ModeChanged { chinese: state.switching.chinese_mode },
+            ];
         }
         ClientMessage::Deactivate => {
             state.engine.reset();
@@ -199,16 +206,7 @@ fn process_message(msg: ClientMessage, state: &Arc<Mutex<ServerState>>) -> Vec<S
                         vec![ServerMessage::Reset]
                     }
                 }
-                ImeOutput::None => match key {
-                    '\n' => vec![ServerMessage::Commit {
-                        text: "\n".to_string(),
-                    }],
-                    '\x7f' => vec![ServerMessage::DeleteSurrounding {
-                        offset: 0,
-                        nchars: 1,
-                    }],
-                    _ => vec![ServerMessage::None],
-                },
+                ImeOutput::None => vec![ServerMessage::None],
             }
         }
         ClientMessage::SetChineseMode(_) => vec![ServerMessage::None],

@@ -13,4 +13,4 @@ space_in_ambiguous = "show_candidates"
 [switching]
 style = "standalone"
 toggle_key = "shift"
-default_chinese = true
+default_chinese = false
