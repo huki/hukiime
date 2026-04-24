@@ -1,40 +1,41 @@
-/// 解析 .cin 輸入法碼表
+/// Parse .cin input method table files.
 ///
-/// .cin 格式由三個區塊組成：
-///   1. Header：% 開頭的指令（ename, cname, selkey, maxkey …）
-///   2. Keyname：按鍵 → 字根顯示名稱
-///   3. Chardef：按鍵序列 → 候選字（同一序列可出現多次，代表多個候選）
+/// The .cin format consists of three sections:
+///   1. Header: directives starting with % (ename, cname, selkey, maxkey, ...)
+///   2. Keyname: key character → display name mapping
+///   3. Chardef: key sequence → candidate characters (same sequence may appear
+///      multiple times to provide multiple candidates)
 
 #[derive(Debug, Default)]
 pub struct CinTable {
-    /// 英文名稱（%ename）
+    /// English name (%ename)
     pub ename: Option<String>,
-    /// 中文名稱（%cname）
+    /// Chinese name (%cname)
     pub cname: Option<String>,
-    /// 選字鍵順序，index 0 = 第一個選字鍵
-    /// 注意：空白鍵不在這裡，由 framework 的 sidecar 控制
+    /// Selection key order, index 0 = first selection key.
+    /// Note: space key is not here; it is controlled by the sidecar config.
     pub selkey: Vec<char>,
-    /// 最大碼長（%maxkey），預設 0 表示未設定
+    /// Maximum key length (%maxkey), 0 means not set
     pub maxkey: usize,
-    /// 空白鍵行為 hint（%space_style）
+    /// Space key behavior hint (%space_style)
     pub space_style: Option<u8>,
-    /// keyname：單一字元按鍵 → 顯示用字根名稱
+    /// keyname: single character key → display name for the root/component
     pub keyname: std::collections::HashMap<char, String>,
-    /// chardef trie 根節點
+    /// chardef trie root node
     pub trie: TrieNode,
 }
 
-/// Trie 節點，每個節點代表一個按鍵序列的前綴
+/// Trie node; each node represents the prefix of a key sequence.
 #[derive(Debug, Default)]
 pub struct TrieNode {
-    /// 子節點：下一個按鍵字元 → 子 TrieNode
+    /// Children: next key character → child TrieNode
     pub children: std::collections::HashMap<char, TrieNode>,
-    /// 這個前綴對應的候選字列表（按 .cin 中出現順序）
+    /// Candidate list for this prefix (in order of appearance in the .cin file)
     pub candidates: Vec<String>,
 }
 
 impl TrieNode {
-    /// 插入一筆 key sequence → 候選字
+    /// Insert a key sequence → candidate mapping.
     pub fn insert(&mut self, keys: &[char], candidate: &str) {
         if keys.is_empty() {
             self.candidates.push(candidate.to_string());
@@ -46,7 +47,7 @@ impl TrieNode {
             .insert(&keys[1..], candidate);
     }
 
-    /// 查詢某個 key sequence 的候選字（完整比對）
+    /// Look up candidates for a key sequence (exact match).
     pub fn get(&self, keys: &[char]) -> &[String] {
         if keys.is_empty() {
             return &self.candidates;
@@ -57,8 +58,9 @@ impl TrieNode {
         }
     }
 
-    /// 這個 key sequence 是否存在更長的前綴（即有子節點）
-    /// 用來判斷歧義：有候選字 AND 有更長前綴 → 等待使用者繼續輸入或按空白確認
+    /// Returns true if there is a longer prefix beyond this key sequence (i.e. has children).
+    /// Used for ambiguity detection: candidates exist AND longer prefix exists → wait for more
+    /// input or space to confirm.
     pub fn has_longer_prefix(&self, keys: &[char]) -> bool {
         if keys.is_empty() {
             return !self.children.is_empty();
@@ -69,7 +71,7 @@ impl TrieNode {
         }
     }
 
-    /// 查詢某個 key sequence 是否為有效前綴（不需要有候選字，只要有子節點就算）
+    /// Returns true if this key sequence is a valid prefix (has candidates or children).
     pub fn is_valid_prefix(&self, keys: &[char]) -> bool {
         if keys.is_empty() {
             return !self.candidates.is_empty() || !self.children.is_empty();
@@ -81,31 +83,30 @@ impl TrieNode {
     }
 }
 
-/// 解析錯誤
 #[derive(Debug)]
 pub enum ParseError {
-    /// 格式錯誤，附上行號和說明
+    /// Malformed line: line number and description
     InvalidFormat(usize, String),
-    /// chardef 區塊格式錯誤
+    /// Malformed chardef entry: line number and description
     InvalidChardef(usize, String),
 }
 
 impl std::fmt::Display for ParseError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ParseError::InvalidFormat(line, msg) => write!(f, "第 {} 行格式錯誤：{}", line, msg),
+            ParseError::InvalidFormat(line, msg) => write!(f, "line {}: format error: {}", line, msg),
             ParseError::InvalidChardef(line, msg) => {
-                write!(f, "第 {} 行 chardef 錯誤：{}", line, msg)
+                write!(f, "line {}: chardef error: {}", line, msg)
             }
         }
     }
 }
 
-/// 解析 .cin 文字內容，回傳 CinTable
+/// Parse a .cin file string and return a CinTable.
 pub fn parse(input: &str) -> Result<CinTable, ParseError> {
     let mut table = CinTable::default();
 
-    // 正規化換行（Windows CRLF → LF）
+    // Normalize line endings (Windows CRLF → LF)
     let normalized = input.replace("\r\n", "\n").replace('\r', "\n");
 
     #[derive(PartialEq)]
@@ -120,21 +121,18 @@ pub fn parse(input: &str) -> Result<CinTable, ParseError> {
     for (line_idx, raw_line) in normalized.lines().enumerate() {
         let lineno = line_idx + 1;
 
-        // 移除行尾空白
         let line = raw_line.trim_end();
 
-        // 空行跳過
         if line.is_empty() {
             continue;
         }
 
-        // chardef 區塊內不允許 # 註解（.cin 規範）
-        // header / keyname 區塊允許 # 開頭的行
+        // # comments are allowed in header and keyname sections but not in chardef
         if section != Section::Chardef && line.starts_with('#') {
             continue;
         }
 
-        // 區塊切換指令
+        // Section delimiters
         if line == "%keyname begin" {
             section = Section::Keyname;
             continue;
@@ -164,11 +162,11 @@ pub fn parse(input: &str) -> Result<CinTable, ParseError> {
 
 fn parse_header_line(line: &str, _lineno: usize, table: &mut CinTable) -> Result<(), ParseError> {
     if !line.starts_with('%') {
-        // header 區塊裡有非 % 開頭的非空行，忽略
+        // Non-% lines in the header section are ignored
         return Ok(());
     }
 
-    // 切出指令名稱和值（以第一個空白分隔）
+    // Split directive name and value on first whitespace
     let (directive, rest) = match line.find(char::is_whitespace) {
         Some(pos) => (&line[..pos], line[pos..].trim()),
         None => (line, ""),
@@ -177,7 +175,7 @@ fn parse_header_line(line: &str, _lineno: usize, table: &mut CinTable) -> Result
     match directive {
         "%ename" => table.ename = Some(rest.to_string()),
         "%cname" | "%tcname" => {
-            // %tcname 是繁體中文名稱，優先使用
+            // %tcname is the Traditional Chinese name and takes priority
             if table.cname.is_none() || directive == "%tcname" {
                 table.cname = Some(rest.to_string());
             }
@@ -191,7 +189,7 @@ fn parse_header_line(line: &str, _lineno: usize, table: &mut CinTable) -> Result
         "%space_style" => {
             table.space_style = rest.parse::<u8>().ok();
         }
-        // 其他指令（%gen_inp, %encoding, %keep_key_case…）暫時忽略
+        // Other directives (%gen_inp, %encoding, %keep_key_case, ...) are ignored
         _ => {}
     }
 
@@ -199,7 +197,7 @@ fn parse_header_line(line: &str, _lineno: usize, table: &mut CinTable) -> Result
 }
 
 fn parse_keyname_line(line: &str, lineno: usize, table: &mut CinTable) -> Result<(), ParseError> {
-    // 格式：<單一字元> <顯示名稱>
+    // Format: <single char> <display name>
     let mut parts = line.splitn(2, char::is_whitespace);
     let key_str = parts.next().unwrap_or("").trim();
     let name = parts.next().unwrap_or("").trim();
@@ -207,17 +205,17 @@ fn parse_keyname_line(line: &str, lineno: usize, table: &mut CinTable) -> Result
     if key_str.is_empty() || name.is_empty() {
         return Err(ParseError::InvalidFormat(
             lineno,
-            format!("keyname 格式應為 '<按鍵> <名稱>'，實際：'{}'", line),
+            format!("keyname expected '<key> <name>', got: '{}'", line),
         ));
     }
 
     let mut chars = key_str.chars();
     let key_char = chars.next().unwrap();
-    // key 應該是單一字元
+    // Key must be a single character
     if chars.next().is_some() {
         return Err(ParseError::InvalidFormat(
             lineno,
-            format!("keyname 的按鍵應為單一字元，實際：'{}'", key_str),
+            format!("keyname key must be a single character, got: '{}'", key_str),
         ));
     }
 
@@ -226,11 +224,11 @@ fn parse_keyname_line(line: &str, lineno: usize, table: &mut CinTable) -> Result
 }
 
 fn parse_chardef_line(line: &str, lineno: usize, table: &mut CinTable) -> Result<(), ParseError> {
-    // 格式：<按鍵序列> <候選字>（以第一個空白或 tab 分隔）
+    // Format: <key sequence> <candidate> (separated by first space or tab)
     let sep_pos = line.find(|c: char| c == ' ' || c == '\t').ok_or_else(|| {
         ParseError::InvalidChardef(
             lineno,
-            format!("chardef 格式應為 '<碼> <字>'，實際：'{}'", line),
+            format!("chardef expected '<keys> <char>', got: '{}'", line),
         )
     })?;
 
@@ -240,13 +238,13 @@ fn parse_chardef_line(line: &str, lineno: usize, table: &mut CinTable) -> Result
     if keys_str.is_empty() {
         return Err(ParseError::InvalidChardef(
             lineno,
-            "碼序列不可為空".to_string(),
+            "key sequence must not be empty".to_string(),
         ));
     }
     if candidate.is_empty() {
         return Err(ParseError::InvalidChardef(
             lineno,
-            "候選字不可為空".to_string(),
+            "candidate must not be empty".to_string(),
         ));
     }
 
@@ -256,7 +254,7 @@ fn parse_chardef_line(line: &str, lineno: usize, table: &mut CinTable) -> Result
     Ok(())
 }
 
-// ── 測試 ────────────────────────────────────────────────────
+// ── Tests ────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
@@ -309,7 +307,6 @@ z 心
     #[test]
     fn test_chardef_single() {
         let table = parse(SAMPLE).unwrap();
-        // = 單碼，一個候選
         let cands = table.trie.get(&['=']);
         assert_eq!(cands, &["區"]);
     }
@@ -317,7 +314,7 @@ z 心
     #[test]
     fn test_chardef_multiple() {
         let table = parse(SAMPLE).unwrap();
-        // =a 有兩個候選（ａ 和 Ａ）
+        // =a has two candidates (ａ and Ａ)
         let cands = table.trie.get(&['=', 'a']);
         assert_eq!(cands, &["ａ", "Ａ"]);
     }
@@ -325,19 +322,19 @@ z 心
     #[test]
     fn test_has_longer_prefix_ambiguous() {
         let table = parse(SAMPLE).unwrap();
-        // =' 有候選（′），且有更長前綴（=''）→ 歧義
+        // =' has a candidate (′) AND a longer prefix (='') → ambiguous
         let keys = &['=', '\''];
-        assert!(!table.trie.get(keys).is_empty(), "=' 應有候選字");
-        assert!(table.trie.has_longer_prefix(keys), "=' 應有更長前綴");
+        assert!(!table.trie.get(keys).is_empty(), "=' should have candidates");
+        assert!(table.trie.has_longer_prefix(keys), "=' should have a longer prefix");
     }
 
     #[test]
     fn test_has_longer_prefix_no_ambiguity() {
         let table = parse(SAMPLE).unwrap();
-        // =aa 有候選（ㄅ ㄆ），但沒有更長前綴 → 無歧義，直接顯示候選窗
+        // =aa has candidates (ㄅ ㄆ) and no longer prefix → unambiguous, show candidate window
         let keys = &['=', 'a', 'a'];
-        assert!(!table.trie.get(keys).is_empty(), "=aa 應有候選字");
-        assert!(!table.trie.has_longer_prefix(keys), "=aa 不應有更長前綴");
+        assert!(!table.trie.get(keys).is_empty(), "=aa should have candidates");
+        assert!(!table.trie.has_longer_prefix(keys), "=aa should not have a longer prefix");
     }
 
     #[test]
@@ -350,7 +347,7 @@ z 心
 
     #[test]
     fn test_comment_ignored_in_header() {
-        let input = "# 這是註解\n%ename test\n%chardef begin\na 字\n%chardef end\n";
+        let input = "# this is a comment\n%ename test\n%chardef begin\na 字\n%chardef end\n";
         let table = parse(input).unwrap();
         assert_eq!(table.ename.as_deref(), Some("test"));
     }

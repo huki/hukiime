@@ -22,6 +22,10 @@ pub enum ServerMessage {
     DeleteSurrounding { offset: i32, nchars: i32 },
     Reset,
     None,
+    Config {
+    selkeys: Vec<char>,
+    space_is_index0: bool,
+},
 }
 
 #[derive(Debug, Serialize, Deserialize, Default)]

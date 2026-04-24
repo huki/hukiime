@@ -1,25 +1,24 @@
 use serde::Deserialize;
 
-/// 輸入法行為設定（對應 .toml sidecar 檔案）
+/// IME behavior configuration (corresponds to a .toml sidecar file)
 #[derive(Debug, Deserialize)]
 #[serde(default)]
 pub struct SidecarConfig {
     pub mode: ModeConfig,
     pub selection: SelectionConfig,
     pub commit: CommitConfig,
-    pub switching: SwitchingConfig, // 新增
+    pub switching: SwitchingConfig,
 }
 
-#[derive(Debug, Deserialize, Clone)] // 加 Clone
+#[derive(Debug, Deserialize, Clone)]
 #[serde(default)]
-
 pub struct SwitchingConfig {
-    /// standalone = 輸入法自己管中英切換
-    /// framework  = 由外部框架管切換
+    /// standalone = IME manages zh/en switching itself
+    /// framework  = switching is managed by an external framework
     pub style: SwitchingStyle,
-    /// 切換鍵：shift / ctrl+space / alt
+    /// Toggle key: shift / ctrl+space / alt
     pub toggle_key: ToggleKey,
-    /// 預設是否中文模式
+    /// Whether to start in Chinese mode by default
     pub default_chinese: bool,
 }
 
@@ -27,8 +26,8 @@ pub struct SwitchingConfig {
 #[serde(rename_all = "snake_case")]
 pub enum SwitchingStyle {
     #[default]
-    Standalone, // 預設，輸入法自己管
-    Framework, // 由外部框架管
+    Standalone,
+    Framework,
 }
 
 #[derive(Debug, Deserialize, PartialEq, Clone)]
@@ -39,57 +38,55 @@ pub enum ToggleKey {
     Alt,
 }
 
-/// 模式鍵設定
+/// Mode key configuration
 #[derive(Debug, Deserialize)]
 #[serde(default)]
 pub struct ModeConfig {
-    /// 進入擴充模式的按鍵，例如 "="
-    /// None 表示這個輸入法沒有擴充模式
+    /// Key that enters extended mode, e.g. "=". None means no extended mode.
     pub mode_key: Option<char>,
 }
 
-/// 選字鍵設定
+/// Selection key configuration
 #[derive(Debug, Deserialize)]
 #[serde(default)]
 pub struct SelectionConfig {
-    /// 選字鍵列表，index 0 = 第一個選字鍵
-    /// 空白鍵永遠是 index 0（由 space_is_index0 控制）
+    /// Selection key list, index 0 = first selection key.
+    /// Space is always index 0 when space_is_index0 is true.
     pub selkeys: Vec<char>,
-    /// true = 空白鍵選 index 0，selkeys[0] 選 index 1
-    /// false = selkeys[0] 選 index 0（一般輸入法的做法）
+    /// true  = space selects index 0, selkeys[0] selects index 1
+    /// false = selkeys[0] selects index 0 (conventional IME behavior)
     pub space_is_index0: bool,
 }
 
-/// 送字行為設定
+/// Commit behavior configuration
 #[derive(Debug, Deserialize)]
 #[serde(default)]
 pub struct CommitConfig {
-    /// true = 唯一候選且無更長前綴時，直接送字不開候選窗
+    /// Auto-commit when there is only one candidate and no longer prefix
     pub auto_commit_single: bool,
-    /// true = 打滿 maxkey 碼自動送字
+    /// Auto-commit when the maximum key length is reached
     pub auto_full_up: bool,
-    /// 歧義狀態下空白鍵的行為
+    /// Space key behavior in the ambiguous state
     pub space_in_ambiguous: SpaceAmbiguousAction,
 }
 
 #[derive(Debug, Deserialize, Default, PartialEq, Clone)]
 #[serde(rename_all = "snake_case")]
 pub enum SpaceAmbiguousAction {
-    /// 空白鍵 = 確認碼序結束，顯示候選窗
+    /// Space confirms the key sequence and shows the candidate window
     #[default]
     ShowCandidates,
-    /// 空白鍵 = 直接送出第一候選（跳過候選窗）
+    /// Space commits the first candidate directly (skips candidate window)
     CommitFirst,
 }
 
-/// 各欄位的預設值
 impl Default for SidecarConfig {
     fn default() -> Self {
         Self {
             mode: ModeConfig::default(),
             selection: SelectionConfig::default(),
             commit: CommitConfig::default(),
-            switching: SwitchingConfig::default(), // 新增
+            switching: SwitchingConfig::default(),
         }
     }
 }
@@ -129,7 +126,7 @@ impl Default for SwitchingConfig {
     }
 }
 
-/// 從 TOML 字串解析 SidecarConfig
+/// Parse a TOML string into a SidecarConfig.
 pub fn parse(input: &str) -> Result<SidecarConfig, toml::de::Error> {
     toml::from_str(input)
 }
@@ -168,7 +165,6 @@ space_in_ambiguous = "show_candidates"
 
     #[test]
     fn test_default_config() {
-        // 空的 toml，全部用預設值
         let config = parse("").unwrap();
         assert!(config.mode.mode_key.is_none());
         assert!(!config.selection.space_is_index0);

@@ -226,6 +226,7 @@ systemctl --user restart hukiimed hukiime-wayland
 - [x] systemd user service auto-start (hukiimed + hukiime-wayland)
 
 ### Short Term
+- [ ] selkey should be referenced by cin, space_type,selkey
 - [ ] Ctrl+V/C passthrough still intermittent in rare cases (Ctrl+A resolved, but tight batch edge case theoretically possible without XKB)
 - [ ] BS stuck / key burst (socket 10ms timeout causing state desync — needs root cause analysis)
 - [ ] cursor rectangle (candidate window follows input cursor)

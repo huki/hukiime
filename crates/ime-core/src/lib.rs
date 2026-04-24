@@ -1,7 +1,7 @@
 use cin_parser::CinTable;
 use sidecar::SidecarConfig;
 
-// ── 狀態機輸出 ────────────────────────────────────────────
+// ── State machine output ──────────────────────────────────────
 
 #[derive(Debug, PartialEq)]
 pub enum ImeOutput {
@@ -10,26 +10,25 @@ pub enum ImeOutput {
     ShowCandidates(Vec<String>),
     Commit(String),
     Reset,
-    /// 隱含選字：先 commit 第一個候選，再用這個按鍵開始新組字
+    /// Implicit selection: commit the first candidate, then begin composing with this key
     CommitAndCompose(String, Box<ImeOutput>),
 }
 
-// ── ImeEngine trait ───────────────────────────────────────
+// ── ImeEngine trait ───────────────────────────────────────────
 
-/// 所有輸入法引擎都實作這個 trait
-/// Wayland 層只認識這個介面，不需要知道底下是哪種引擎
+/// All IME engines implement this trait.
+/// The Wayland layer only knows this interface and does not care about the underlying engine.
 pub trait ImeEngine: Send {
-    /// 處理一個按鍵，回傳 UI 應該做的事
+    /// Process one key press and return what the UI should do
     fn process_key(&mut self, key: char) -> ImeOutput;
-    /// 目前的候選字列表
     fn candidates(&self) -> &[String];
-    /// 目前的組字緩衝區
     fn buffer(&self) -> &[char];
-    /// 重置所有狀態
     fn reset(&mut self);
+    fn selkeys(&self) -> &[char];
+    fn space_is_index0(&self) -> bool;
 }
 
-// ── TableEngine：處理所有 .cin based 輸入法 ───────────────
+// ── TableEngine: handles all .cin-based input methods ────────
 
 #[derive(Debug, PartialEq)]
 enum State {
@@ -81,12 +80,13 @@ impl TableEngine {
             return self.handle_backspace();
         }
         if key == '\n' {
+            // Enter: commit raw key sequence as ASCII (fcitx5-compatible behavior)
             let raw: String = self.buffer.iter().collect();
             self.reset_silent();
             return ImeOutput::Commit(raw);
         }
         if key == '\x7f' {
-            return ImeOutput::None; // Delete: absorb（buffer 沒有游標往後移的概念）
+            return ImeOutput::None; // Delete: absorb (buffer has no cursor concept)
         }
         if key == ' ' {
             return self.handle_space_in_composing();
@@ -154,11 +154,11 @@ impl TableEngine {
         if key == '\x7f' {
             return ImeOutput::None;
         }
-        // 空白 = 選 index 0
+        // Space = select index 0
         if key == ' ' && self.config.selection.space_is_index0 {
             return self.select_candidate(0);
         }
-        // selkey 選字
+        // Selection key
         if let Some(idx) = self.selkey_index(key) {
             let actual = if self.config.selection.space_is_index0 {
                 idx + 1
@@ -294,12 +294,20 @@ impl ImeEngine for TableEngine {
         &self.buffer
     }
 
+    fn selkeys(&self) -> &[char] {
+        &self.config.selection.selkeys
+    }
+
+    fn space_is_index0(&self) -> bool {
+        self.config.selection.space_is_index0
+    }
+
     fn reset(&mut self) {
         self.reset_silent();
     }
 }
 
-// ── 測試 ─────────────────────────────────────────────────
+// ── Tests ─────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
@@ -378,16 +386,15 @@ mod tests {
         assert_eq!(e.buffer(), &['=']);
     }
 
-    // ── Enter 行為測試 ────────────────────────────────────────
-    // Enter 在有 buffer 時應把字根序列當 ASCII 直接輸出（像 fcitx5），
-    // 而不是嘗試組字或吃掉。這讓使用者可以「反悔」，把打到一半的字根當英文送出。
+    // ── Enter behavior tests ──────────────────────────────────────────
+    // Enter with a buffer commits the raw key sequence as ASCII (fcitx5-compatible).
+    // Enter without a buffer is forwarded by the adapter layer, not sent to the daemon.
 
     #[test]
     fn test_enter_in_composing_commits_raw_buffer() {
-        // 驗證：Composing 狀態按 Enter → 輸出字根 ASCII，buffer 清空
         let mut e = make_engine();
         e.process_key('=');
-        e.process_key('a'); // 兩個字根，進入 Composing 或 Ambiguous
+        e.process_key('a');
         let out = e.process_key('\n');
         assert_eq!(out, ImeOutput::Commit("=a".to_string()));
         assert!(e.buffer().is_empty());
@@ -395,12 +402,10 @@ mod tests {
 
     #[test]
     fn test_enter_in_ambiguous_commits_raw_buffer() {
-        // 驗證：Ambiguous 狀態（候選字存在且有更長前綴）按 Enter → 輸出字根 ASCII
-        // 使用 ='（有候選但也有更長前綴）製造 Ambiguous
         let mut e = make_engine();
         e.process_key('=');
         let out_ambiguous = e.process_key('\'');
-        assert!(matches!(out_ambiguous, ImeOutput::UpdatePreedit(_)), "應該進入 Ambiguous");
+        assert!(matches!(out_ambiguous, ImeOutput::UpdatePreedit(_)), "should enter Ambiguous state");
         let out = e.process_key('\n');
         assert_eq!(out, ImeOutput::Commit("='".to_string()));
         assert!(e.buffer().is_empty());
@@ -408,12 +413,10 @@ mod tests {
 
     #[test]
     fn test_enter_in_candidate_open_commits_raw_buffer() {
-        // 驗證：CandidateOpen 狀態按 Enter → 輸出字根 ASCII（不選任何候選字）
-        // 用 ='' 觸發唯一候選以外的路徑，或用 Space 強制打開候選視窗
         let mut e = make_engine();
         e.process_key('=');
         e.process_key('\'');
-        e.process_key(' '); // 強制開啟候選視窗
+        e.process_key(' '); // force candidate window open
         let out = e.process_key('\n');
         assert_eq!(out, ImeOutput::Commit("='".to_string()));
         assert!(e.buffer().is_empty());
@@ -421,32 +424,29 @@ mod tests {
 
     #[test]
     fn test_enter_in_idle_is_none() {
-        // 驗證：Idle 狀態（無 buffer）按 Enter → None（adapter 層直接穿透，不經 daemon）
-        // 這個 test 確認 engine 不會在 Idle 時做多餘的事
+        // In Idle (no buffer), Enter returns None; the adapter forwards it directly.
         let mut e = make_engine();
         let out = e.process_key('\n');
         assert_eq!(out, ImeOutput::None);
     }
 
-    // ── Delete 行為測試 ───────────────────────────────────────
-    // Delete 在有 buffer 時應吸掉（不做任何事），因為 buffer 沒有游標可以往後移。
-    // 無 buffer 時 adapter 直接穿透，不送 daemon，所以 engine 這邊的 Idle 不需要測。
+    // ── Delete behavior tests ─────────────────────────────────────────
+    // Delete with a buffer is absorbed (buffer has no cursor).
+    // Delete without a buffer is forwarded by the adapter layer.
 
     #[test]
     fn test_delete_in_composing_is_absorbed() {
-        // 驗證：Composing 狀態按 Delete → None（吸掉），buffer 不變
         let mut e = make_engine();
         e.process_key('=');
         e.process_key('a');
         let buf_before: Vec<char> = e.buffer().to_vec();
         let out = e.process_key('\x7f');
         assert_eq!(out, ImeOutput::None);
-        assert_eq!(e.buffer(), buf_before.as_slice(), "buffer 不應改變");
+        assert_eq!(e.buffer(), buf_before.as_slice(), "buffer should not change");
     }
 
     #[test]
     fn test_delete_in_ambiguous_is_absorbed() {
-        // 驗證：Ambiguous 狀態按 Delete → None（吸掉），buffer 不變
         let mut e = make_engine();
         e.process_key('=');
         e.process_key('\'');
@@ -458,7 +458,6 @@ mod tests {
 
     #[test]
     fn test_delete_in_candidate_open_is_absorbed() {
-        // 驗證：CandidateOpen 狀態按 Delete → None（吸掉），不選字也不清 buffer
         let mut e = make_engine();
         e.process_key('=');
         e.process_key('\'');
@@ -469,7 +468,7 @@ mod tests {
         assert_eq!(e.buffer(), buf_before.as_slice());
     }
 
-    /// trait object 測試：確認可以透過 &mut dyn ImeEngine 使用
+    /// Trait object test: verify the engine can be used via &mut dyn ImeEngine
     #[test]
     fn test_trait_object() {
         let mut e = make_engine();

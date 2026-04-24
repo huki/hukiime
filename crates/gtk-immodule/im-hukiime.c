@@ -71,12 +71,13 @@ candidate_window_hide (void)
 typedef struct _HukiimeIMContext HukiimeIMContext;
 typedef struct _HukiimeIMContextClass HukiimeIMContextClass;
 
-struct _HukiimeIMContext
-{
+struct _HukiimeIMContext {
     GtkIMContext parent;
     int sockfd;
     gboolean connected;
     gchar *preedit;
+    gchar selkeys[32];      /* 從 daemon 收到的 selkeys */
+    gboolean space_is_index0;
 };
 
 struct _HukiimeIMContextClass
@@ -318,9 +319,36 @@ static void handle_response(HukiimeIMContext *ctx, const gchar *json)
         /* 可以在這裡更新狀態列圖示 */
         g_printerr("hukiime: mode_changed\n");
     }
+    else if (strstr(json, "\"type\":\"config\"")) {
+        /* 解析 selkeys */
+        const gchar *p = strstr(json, "\"selkeys\":[");
+        if (p) {
+            p += 11;
+            int idx = 0;
+            ctx->selkeys[0] = '\0';
+            while (*p && *p != ']' && idx < 31) {
+                if (*p == '"') {
+                    p++;
+                    if (*p != '"') {
+                        ctx->selkeys[idx++] = *p;
+                        p++;
+                    }
+                } else {
+                    p++;
+                }
+            }
+            ctx->selkeys[idx] = '\0';
+        }
+        /* 解析 space_is_index0 */
+        if (strstr(json, "\"space_is_index0\":true")) {
+            ctx->space_is_index0 = TRUE;
+        } else if (strstr(json, "\"space_is_index0\":false")) {
+            ctx->space_is_index0 = FALSE;
+        }
+    }
     else if (strstr(json, "\"type\":\"show_candidates\"")) {
         /* 解析 candidates 陣列，組成顯示文字 */
-        const gchar *selkeys = "\'[]-\\\"{}_";
+        const gchar *selkeys = ctx->selkeys;  /* from cin file selkey */
         GString *text = g_string_new (NULL);
         const gchar *p = strstr (json, "\"candidates\":[");
         if (p) {
@@ -354,11 +382,12 @@ static void handle_response(HukiimeIMContext *ctx, const gchar *json)
 }
 }
 
-static void hukiime_im_context_init(HukiimeIMContext *ctx)
-{
+static void hukiime_im_context_init(HukiimeIMContext *ctx) {
     ctx->sockfd = -1;
     ctx->connected = FALSE;
     ctx->preedit = g_strdup("");
+    strncpy(ctx->selkeys, "'[]-\\\"{}_ ", sizeof(ctx->selkeys) - 1);
+    ctx->space_is_index0 = TRUE;
 }
 
 static void hukiime_im_context_finalize(GObject *obj)

@@ -20,8 +20,13 @@ async fn main() -> anyhow::Result<()> {
     let toml_str = fs::read_to_string(PathBuf::from(&args[2]))?;
 
     let table = parse_cin(&cin_str).map_err(|e| anyhow::anyhow!("{e}"))?;
-    let config = parse_sidecar(&toml_str)?;
-
+    let mut config = parse_sidecar(&toml_str)?;
+    if !table.selkey.is_empty() {
+        config.selection.selkeys = table.selkey.clone();
+    }
+    if let Some(space_style) = table.space_style {
+        config.selection.space_is_index0 = space_style == 1;
+    }
     let switching_config = config.switching.clone();
     let engine: Box<dyn ime_core::ImeEngine + Send> = Box::new(TableEngine::new(table, config));
 

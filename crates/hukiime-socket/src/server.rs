@@ -26,13 +26,13 @@ pub async fn run_server(state: Arc<Mutex<ServerState>>) -> anyhow::Result<()> {
         std::fs::remove_file(&path)?;
     }
     let listener = UnixListener::bind(&path)?;
-    eprintln!("hukiime socket 監聽：{}", path.display());
+    eprintln!("hukiime listening on: {}", path.display());
     loop {
         let (stream, _) = listener.accept().await?;
         let state = Arc::clone(&state);
         tokio::spawn(async move {
             if let Err(e) = handle_client(stream, state).await {
-                eprintln!("client 連線錯誤：{e}");
+                eprintln!("client connection error: {e}");
             }
         });
     }
@@ -41,12 +41,12 @@ pub async fn run_server(state: Arc<Mutex<ServerState>>) -> anyhow::Result<()> {
 async fn handle_client(stream: UnixStream, state: Arc<Mutex<ServerState>>) -> anyhow::Result<()> {
     let (reader, mut writer) = stream.into_split();
     let mut lines = BufReader::new(reader).lines();
-    eprintln!("新的 client 連線");
+    eprintln!("client connected");
     while let Some(line) = lines.next_line().await? {
         let msg: ClientMessage = match serde_json::from_str(&line) {
             Ok(m) => m,
             Err(e) => {
-                eprintln!("解析訊息失敗：{e}：{line}");
+                eprintln!("failed to parse message: {e}: {line}");
                 continue;
             }
         };
@@ -57,7 +57,7 @@ async fn handle_client(stream: UnixStream, state: Arc<Mutex<ServerState>>) -> an
             writer.write_all(b"\n").await?;
         }
     }
-    eprintln!("client 斷線");
+    eprintln!("client disconnected");
     Ok(())
 }
 
@@ -70,13 +70,14 @@ fn process_message(msg: ClientMessage, state: &Arc<Mutex<ServerState>>) -> Vec<S
         state.engine.reset();
         let mode_changed = ServerMessage::ModeChanged { chinese: state.switching.chinese_mode };
         if !raw_buffer.is_empty() {
-            // 有 buffer 時：先把字根 ASCII 送出，再切模式（同 fcitx5 行為）
+            // If there was a buffer, commit the raw key sequence first, then send the mode change
+            // (matches fcitx5 behavior)
             return vec![ServerMessage::Commit { text: raw_buffer }, mode_changed];
         }
         return vec![mode_changed];
     }
 
-    // Activate/Deactivate 不管中英文模式都要處理
+    // Activate/Deactivate are handled regardless of zh/en mode
     match &msg {
         ClientMessage::Activate => {
             state.engine.reset();
@@ -84,6 +85,10 @@ fn process_message(msg: ClientMessage, state: &Arc<Mutex<ServerState>>) -> Vec<S
             return vec![
                 ServerMessage::Reset,
                 ServerMessage::ModeChanged { chinese: state.switching.chinese_mode },
+                ServerMessage::Config {
+                    selkeys: state.engine.selkeys().to_vec(),
+                    space_is_index0: state.engine.space_is_index0(),
+                },
             ];
         }
         ClientMessage::Deactivate => {
@@ -93,16 +98,16 @@ fn process_message(msg: ClientMessage, state: &Arc<Mutex<ServerState>>) -> Vec<S
         _ => {}
     }
 
-    // 英文模式
+    // English mode
     if !state.switching.chinese_mode {
         if let ClientMessage::KeyEvent { key, modifiers } = msg {
             return match key {
-                '\x00' => vec![ServerMessage::None], // Shift 單獨按，已處理切換
+                '\x00' => vec![ServerMessage::None], // lone Shift tap, already handled as toggle
                 '\x08' => vec![ServerMessage::DeleteSurrounding {
                     offset: -1,
                     nchars: 1,
                 }],
-                '\x1b' => vec![ServerMessage::None], // ESC 穿透
+                '\x1b' => vec![ServerMessage::None], // ESC passthrough
                 '\x7f' => vec![ServerMessage::DeleteSurrounding {
                     offset: 0,
                     nchars: 1,
@@ -111,7 +116,7 @@ fn process_message(msg: ClientMessage, state: &Arc<Mutex<ServerState>>) -> Vec<S
                     text: "\n".to_string(),
                 }],
                 _ => {
-                    // Shift+字母 → 大寫，Shift+符號 → 對應符號
+                    // Shift+letter → uppercase; Shift+symbol → corresponding symbol
                     let text = if modifiers.shift && key.is_ascii_lowercase() {
                         key.to_ascii_uppercase().to_string()
                     } else {
@@ -124,20 +129,26 @@ fn process_message(msg: ClientMessage, state: &Arc<Mutex<ServerState>>) -> Vec<S
         return vec![ServerMessage::None];
     }
 
-    // 中文模式
+    // Chinese mode
     match msg {
         ClientMessage::Activate => {
             state.engine.reset();
-            // 每次 activate 恢復預設中英文模式
             state.switching.chinese_mode = state.switching.default_chinese_mode();
-            vec![ServerMessage::Reset]
+            vec![
+                ServerMessage::Reset,
+                ServerMessage::ModeChanged { chinese: state.switching.chinese_mode },
+                ServerMessage::Config {
+                    selkeys: state.engine.selkeys().to_vec(),
+                    space_is_index0: state.engine.space_is_index0(),
+                },
+            ]
         }
         ClientMessage::Deactivate => {
             state.engine.reset();
             vec![ServerMessage::Reset]
         }
         ClientMessage::KeyEvent { key, .. } => {
-            // ESC：不管三七二十一，清空 buffer
+            // ESC: always clear the buffer
             if key == '\x1b' {
                 state.engine.reset();
                 return vec![ServerMessage::Reset];
@@ -151,7 +162,7 @@ fn process_message(msg: ClientMessage, state: &Arc<Mutex<ServerState>>) -> Vec<S
                 ImeOutput::UpdatePreedit(text) => vec![ServerMessage::Preedit { text }],
                 ImeOutput::ShowCandidates(candidates) => {
                     eprintln!(
-                        "候選字：{}",
+                        "candidates: {}",
                         candidates
                             .iter()
                             .enumerate()
@@ -160,7 +171,7 @@ fn process_message(msg: ClientMessage, state: &Arc<Mutex<ServerState>>) -> Vec<S
                             .join("  ")
                     );
                     if candidates.len() == 1 {
-                        // 唯一候選直接送出，並重置引擎狀態
+                        // Single candidate: auto-commit and reset engine
                         state.engine.reset();
                         vec![ServerMessage::Commit {
                             text: candidates[0].clone(),
@@ -170,12 +181,12 @@ fn process_message(msg: ClientMessage, state: &Arc<Mutex<ServerState>>) -> Vec<S
                     }
                 }
                 ImeOutput::CommitAndCompose(text, next) => {
-                    // 先送出第一個字，再送出新組字的狀態
+                    // Commit first character, then send the state for the next composition
                     let next_msg = match *next {
                         ImeOutput::UpdatePreedit(t) => ServerMessage::Preedit { text: t },
                         ImeOutput::ShowCandidates(c) => {
                             eprintln!(
-                                "候選字：{}",
+                                "candidates: {}",
                                 c.iter()
                                     .enumerate()
                                     .map(|(i, s)| format!("{}:{}", i, s))
@@ -195,9 +206,8 @@ fn process_message(msg: ClientMessage, state: &Arc<Mutex<ServerState>>) -> Vec<S
                     return vec![ServerMessage::Commit { text }, next_msg];
                 }
                 ImeOutput::Reset => {
-                    // buffer 被清空
                     if key == '\x08' && !has_buffer {
-                        // buffer 本來就空，backspace 應該刪前一個已送出的字
+                        // Buffer was already empty: Backspace should delete the preceding committed character
                         vec![ServerMessage::DeleteSurrounding {
                             offset: -1,
                             nchars: 1,

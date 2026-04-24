@@ -11,7 +11,7 @@ impl TestClient {
     fn connect() -> Self {
         let path = socket_path();
         let stream = UnixStream::connect(&path)
-            .expect("無法連線到 hukiimed");
+            .expect("failed to connect to hukiimed");
         stream.set_read_timeout(Some(std::time::Duration::from_millis(300))).unwrap();
         let reader = BufReader::new(stream.try_clone().unwrap());
         Self { writer: stream, reader }
@@ -36,7 +36,7 @@ impl TestClient {
                             eprintln!("← {:?}", resp);
                             responses.push(resp);
                         }
-                        Err(e) => eprintln!("解析失敗：{e}：{trimmed}"),
+                        Err(e) => eprintln!("parse error: {e}: {trimmed}"),
                     }
                 }
                 Err(_) => break,
@@ -53,51 +53,49 @@ impl TestClient {
     }
 
     fn activate(&mut self) {
-    // 先清空可能殘留的回應
-    self.flush_pending();
-    self.send(ClientMessage::Activate);
-}
+        self.flush_pending();
+        self.send(ClientMessage::Activate);
+    }
 
-fn flush_pending(&mut self) {
-    // 設短 timeout 把殘留的都讀掉
-    self.writer.set_read_timeout(Some(std::time::Duration::from_millis(50))).unwrap();
-    loop {
-        let mut line = String::new();
-        match self.reader.read_line(&mut line) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {
-                let trimmed = line.trim();
-                if !trimmed.is_empty() {
-                    eprintln!("(flush) {}", trimmed);
+    fn flush_pending(&mut self) {
+        self.writer.set_read_timeout(Some(std::time::Duration::from_millis(50))).unwrap();
+        loop {
+            let mut line = String::new();
+            match self.reader.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        eprintln!("(flush) {}", trimmed);
+                    }
                 }
             }
         }
+        self.writer.set_read_timeout(Some(std::time::Duration::from_millis(300))).unwrap();
     }
-    self.writer.set_read_timeout(Some(std::time::Duration::from_millis(300))).unwrap();
-}
 }
 
 fn main() {
     let mut c = TestClient::connect();
-    println!("=== 連線成功 ===\n");
+    println!("=== connected ===\n");
 
     c.activate();
 
-    println!("--- 測試 1：= 單碼歧義 ---");
+    println!("--- test 1: = single key ambiguity ---");
     c.press('=');
 
-    println!("\n--- 測試 2：=a 兩個候選 ---");
+    println!("\n--- test 2: =a two candidates ---");
     c.activate();
     c.press('=');
     c.press('a');
 
-    println!("\n--- 測試 3：=aa 多候選 ---");
+    println!("\n--- test 3: =aa multiple candidates ---");
     c.activate();
     c.press('=');
     c.press('a');
     c.press('a');
 
-    println!("\n--- 測試 4：backspace 退碼 ---");
+    println!("\n--- test 4: backspace ---");
     c.activate();
     c.press('=');
     c.press('a');
@@ -106,26 +104,26 @@ fn main() {
     c.press('\x08');
     c.press('\x08');
 
-    println!("\n--- 測試 5：ESC 清空 ---");
+    println!("\n--- test 5: ESC clears buffer ---");
     c.activate();
     c.press('=');
     c.press('a');
     c.press('\x1b');
 
-    println!("\n--- 測試 6：=' 歧義 + 空白確認 ---");
+    println!("\n--- test 6: =' ambiguous + space confirm ---");
     c.activate();
     c.press('=');
     c.press('\'');
     c.press(' ');
     c.press(' ');
 
-    println!("\n--- 測試 7：='' 唯一候選 ---");
+    println!("\n--- test 7: ='' single candidate ---");
     c.activate();
     c.press('=');
     c.press('\'');
     c.press('\'');
 
-    println!("\n--- 測試 8：Shift 切換英文 ---");
+    println!("\n--- test 8: Shift toggle to English ---");
     c.activate();
     c.send(ClientMessage::KeyEvent {
         key: '\x00',
@@ -135,45 +133,46 @@ fn main() {
     c.press('i');
     c.press('\x08');
 
-    println!("\n--- 測試 9：隱含選字 pd空白+a ---");
+    println!("\n--- test 9: implicit selection pd+space+a ---");
     c.activate();
     c.press('p');
     c.press('d');
     c.press(' ');
     c.press('a');
 
-    println!("\n--- 測試 10：b. 歧義 + selkey ---");
+    println!("\n--- test 10: b. ambiguous + selkey ---");
     c.activate();
     c.press('b');
     c.press('.');
     c.press(' ');
     c.press('\'');
 
-    println!("\n--- 測試 11：0b. 三碼 + selkey ' ---");
+    println!("\n--- test 11: 0b. three keys + selkey ' ---");
     c.activate();
     c.press('0');
     c.press('b');
     c.press('.');
     c.press('\'');
 
-    println!("\n--- 測試 12：打「陳念鈞」---");
-c.activate();
+    println!("\n--- test 12: type 陳念鈞 ---");
+    c.activate();
 
-// 陳：pd + 空白選第一個
-c.press('p');
-c.press('d');
-c.press(' ');   // ShowCandidates ["陳","阳"]
-c.press(' ');   // 空白選 index 0 → Commit "陳"
+    // 陳: pd + space to select first candidate
+    c.press('p');
+    c.press('d');
+    c.press(' ');   // ShowCandidates ["陳","阳"]
+    c.press(' ');   // space selects index 0 → Commit "陳"
 
-// 念：abz，三碼滿直接看有幾個候選
-c.press('a');
-c.press('b');
-c.press('z');   // 應該是唯一候選或多候選
+    // 念: abz, three keys
+    c.press('a');
+    c.press('b');
+    c.press('z');
 
-// 鈞：0b. + ' 選 index 1
-c.press('0');
-c.press('b');
-c.press('.');   // ShowCandidates ["釣","鈞","钓","钧"]
-c.press('\'');  // 選 index 1 → Commit "鈞"
-    println!("\n=== 測試完成 ===");
+    // 鈞: 0b. + ' selects index 1
+    c.press('0');
+    c.press('b');
+    c.press('.');   // ShowCandidates ["釣","鈞","钓","钧"]
+    c.press('\'');  // select index 1 → Commit "鈞"
+
+    println!("\n=== tests done ===");
 }

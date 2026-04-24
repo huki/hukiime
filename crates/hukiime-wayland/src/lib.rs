@@ -70,7 +70,6 @@ use wayland_client::{
     Connection, Dispatch, QueueHandle, WEnum,
 };
 
-// === 新增：sctk 與 cairo ===
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -120,13 +119,13 @@ impl SocketClient {
     }
 }
 
-// === 候選字視窗（純 log 實驗版）===
-// 已修正大易三碼選字顯示：第0個是空白鍵，之後才是 selkeys
 pub(crate) struct CandidateWindow {
     current_candidates: Vec<String>,
     visible: bool,
     surface: Option<wl_surface::WlSurface>,
     popup: Option<zwp_input_popup_surface_v2::ZwpInputPopupSurfaceV2>,
+    selkeys: Vec<char>,
+    space_is_index0: bool,
 }
 
 impl CandidateWindow {
@@ -136,12 +135,16 @@ impl CandidateWindow {
             visible: false,
             surface: None,
             popup: None,
+            selkeys: vec!['\'', '[', ']', '-', '\\', '"', '{', '}', '_'],
+            space_is_index0: true,
         }
     }
-
+    pub fn update_selkeys(&mut self, selkeys: Vec<char>, space_is_index0: bool) {
+        self.selkeys = selkeys;
+        self.space_is_index0 = space_is_index0;
+    }
     const SELKEYS: [&'static str; 9] = ["'", "[", "]", "-", "\\", "\"", "{", "}", "_"];
 
-    /// 建立 popup（需要 compositor、shm、im、qh 都就緒）
     fn create_popup(
         &mut self,
         compositor: &wl_compositor::WlCompositor,
@@ -156,7 +159,6 @@ impl CandidateWindow {
         self.draw(shm, qh);
     }
 
-    /// 用 cairo 畫候選字
     fn draw(&mut self, shm: &wl_shm::WlShm, qh: &QueueHandle<ImeState>) {
         let surface = match &self.surface {
             Some(s) => s.clone(),
@@ -168,8 +170,8 @@ impl CandidateWindow {
             if i > 0 { text.push(' '); }
             if i == 0 {
                 text.push('\u{2423}');
-            } else if let Some(sel) = Self::SELKEYS.get(i - 1) {
-                text.push_str(sel);
+            } else if let Some(sel) = self.selkeys.get(i - 1) {
+                text.push(*sel);
             }
             text.push_str(cand);
         }
@@ -179,9 +181,9 @@ impl CandidateWindow {
         let size = (stride * height) as usize;
 
         let mut cairo_surface = ImageSurface::create(Format::ARgb32, width, height)
-            .expect("無法建立 cairo surface");
+            .expect("failed to create cairo surface");
         {
-            let cr = Context::new(&cairo_surface).expect("無法建立 cairo context");
+            let cr = Context::new(&cairo_surface).expect("failed to create cairo context");
             cr.set_source_rgba(0.0, 0.0, 0.0, 0.85);
             cr.paint().ok();
             cr.set_source_rgba(1.0, 1.0, 1.0, 1.0);
@@ -252,8 +254,8 @@ impl CandidateWindow {
             }
             if i == 0 {
                 text.push_str("\u{2423}");
-            } else if let Some(sel) = Self::SELKEYS.get(i - 1) {
-                text.push_str(sel);
+            } else if let Some(sel) = self.selkeys.get(i - 1) {
+                text.push(*sel);
             }
             text.push_str(cand);
         }
@@ -382,17 +384,20 @@ impl Dispatch<zwp_input_method_v2::ZwpInputMethodV2, ()> for ImeState {
             zwp_input_method_v2::Event::Activate => {
                 eprintln!("=== Activate ===");
                 state.active = true;
-                state.composing = false; // composing 需要重置！
-                state.forwarded_keys.clear();
+                state.composing = false;
                 state.keys_down.clear();
                 state.shift_pending = false;
+                // Do NOT clear forwarded_keys here: a key may be held across
+                // Deactivate/Activate cycles (e.g. Ctrl+F triggers focus switch),
+                // and we need the release event to be forwarded correctly.
                 state.pending.push((0, ClientMessage::Activate));
             }
             zwp_input_method_v2::Event::Deactivate => {
                 eprintln!("=== Deactivate ===");
                 state.active = false;
                 state.keys_down.clear();
-                state.forwarded_keys.clear();
+                // forwarded_keys is cleared on next Activate, not here
+                // (clearing here causes key repeats after focus switch to miss sticky routing)
                 state.shift_pending = false;
                 state
                     .pending
@@ -513,7 +518,6 @@ impl Dispatch<zwp_input_method_keyboard_grab_v2::ZwpInputMethodKeyboardGrabV2, (
                         if state.forwarded_keys.contains(&key) {
                             state.pending_forward.push((time, key, if pressed { 1 } else { 0 }, cur_mods));
                         }
-                        // else: daemon-bound 或吸掉 → 靜默（daemon 不需要 repeat/release）
                         if !pressed {
                             state.forwarded_keys.remove(&key);
                         }
@@ -526,16 +530,14 @@ impl Dispatch<zwp_input_method_keyboard_grab_v2::ZwpInputMethodKeyboardGrabV2, (
 
                 if let Some(ch) = linux_keycode_to_char(key, effective_shift) {
                     // 規則 1：Ctrl 或 Alt 組合鍵 → 走 vk（含 repeat/release 由 forwarded_keys 處理）
-                    if pressed && !is_repeat {
-                        eprintln!("key={} ctrl={} alt={} shift={} cur_mods={:#x}",
-                        key, state.ctrl_pressed, state.alt_pressed, state.shift_pressed, cur_mods);
-                    }
                     let ctrl_held = state.ctrl_pressed
                         || state.keys_down.contains(&29)
-                        || state.keys_down.contains(&97);
+                        || state.keys_down.contains(&97)
+                        || (cur_mods & 0x4) != 0;
                     let alt_held = state.alt_pressed
                         || state.keys_down.contains(&56)
-                        || state.keys_down.contains(&100);
+                        || state.keys_down.contains(&100)
+                        || (cur_mods & 0x8) != 0;
                     if ctrl_held || alt_held {
                         state.forwarded_keys.insert(key);
                         state.pending_forward.push((time, key, 1, cur_mods));
@@ -750,6 +752,9 @@ pub fn run() -> anyhow::Result<()> {
                             }
                         }
                         ServerMessage::None => {}
+                        ServerMessage::Config { selkeys, space_is_index0 } => {
+                            state.candidate_window.update_selkeys(selkeys, space_is_index0);
+                        }
                     }
                 }
             }

@@ -2,24 +2,7 @@
 %ename dayi3
 %cname 易(3)
 %selkey '[]-\"{}_
-%space_style 1
 %keep_key_case
-
-#============BEGIAN OXIM==================
-#%selkey '[]-\\"{}_
-#%setting begin
-#    AutoCompose "Yes"
-#    AutoUpChar "Yes"
-#    AutoFullUp "Yes"
-#    SpaceAutoUp "No"
-#    SelectKeyShift "Yes"
-#    SpaceIgnore "Yes"
-#    SpaceReset "Yes"
-#    WildEnable "Yes"
-#    EndKey "No"
-#    DisableSelectList "None"
-#%setting end
-#============END OXIM==================
 
 %keyname begin
 1 言

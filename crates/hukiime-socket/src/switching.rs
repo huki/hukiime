@@ -1,7 +1,7 @@
 use crate::ClientMessage;
 use sidecar::{SwitchingConfig, SwitchingStyle, ToggleKey};
 
-/// 管理中英文切換狀態
+/// Manages zh/en switching state
 pub struct SwitchingManager {
     pub chinese_mode: bool,
     config: SwitchingConfig,
@@ -19,12 +19,11 @@ impl SwitchingManager {
         self.config.default_chinese
     }
 
-    /// 處理 ClientMessage，判斷是否需要切換中英文
-    /// 回傳 (是否切換了, 是否應該繼續處理這個按鍵)
+    /// Process a ClientMessage and determine whether a zh/en switch should occur.
     pub fn handle(&mut self, msg: &ClientMessage) -> SwitchResult {
         match msg {
             ClientMessage::SetChineseMode(mode) => {
-                // Framework 模式：外部框架通知切換
+                // Framework mode: an external framework signals the switch
                 if self.config.style == SwitchingStyle::Framework {
                     self.chinese_mode = *mode;
                     return SwitchResult::Switched;
@@ -32,7 +31,7 @@ impl SwitchingManager {
                 SwitchResult::Passthrough
             }
             ClientMessage::KeyEvent { modifiers, key } => {
-                // Standalone 模式：自己偵測切換鍵
+                // Standalone mode: detect the toggle key ourselves
                 if self.config.style == SwitchingStyle::Standalone {
                     let is_toggle = match self.config.toggle_key {
                         ToggleKey::Shift => {
@@ -48,12 +47,8 @@ impl SwitchingManager {
                     if is_toggle {
                         self.chinese_mode = !self.chinese_mode;
                         eprintln!(
-                            "切換到{}模式",
-                            if self.chinese_mode {
-                                "中文"
-                            } else {
-                                "英文"
-                            }
+                            "switched to {} mode",
+                            if self.chinese_mode { "Chinese" } else { "English" }
                         );
                         return SwitchResult::Switched;
                     }
@@ -61,14 +56,14 @@ impl SwitchingManager {
                 SwitchResult::Passthrough
             }
             ClientMessage::Activate => {
-                // Framework 模式下 activate 代表進入中文模式
+                // Framework mode: Activate means entering Chinese mode
                 if self.config.style == SwitchingStyle::Framework {
                     self.chinese_mode = true;
                 }
                 SwitchResult::Passthrough
             }
             ClientMessage::Deactivate => {
-                // Framework 模式下 deactivate 代表離開中文模式
+                // Framework mode: Deactivate means leaving Chinese mode
                 if self.config.style == SwitchingStyle::Framework {
                     self.chinese_mode = false;
                 }
@@ -77,18 +72,17 @@ impl SwitchingManager {
         }
     }
 
-    /// Shift 單獨按下（沒有其他字元）才算切換
+    /// A lone Shift tap (no other character) counts as the toggle key.
     fn is_shift_only(key: char) -> bool {
-        // Shift 單獨按下時 key 通常是特殊值
-        // 實際 keycode 處理在 adapter 層，這裡用 sentinel
+        // The adapter sends '\x00' as sentinel for a lone Shift tap
         key == '\x00'
     }
 }
 
 #[derive(Debug, PartialEq)]
 pub enum SwitchResult {
-    /// 切換了中英文模式，不要繼續處理這個按鍵
+    /// Mode was toggled; do not process this key further
     Switched,
-    /// 不是切換鍵，繼續正常處理
+    /// Not a toggle key; continue normal processing
     Passthrough,
 }
