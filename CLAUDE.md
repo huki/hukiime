@@ -36,7 +36,7 @@ hukiime/
 ### Data Flow
 
 ```
-App (GTK3/Edge)              App (foot/ghostty/GTK4)
+App (GTK3/Edge)              App (foot/ghostty/terminator/GTK4)
     ↓ GTK_IM_MODULE=hukiime      ↓ GTK_IM_MODULE=wayland → zwp_text_input_v3
 im-hukiime.so               Hyprland Compositor
     ↓ Unix socket                ↓ zwp_input_method_v2
@@ -61,12 +61,25 @@ im-hukiime.so               Hyprland Compositor
 - `ShowCandidates { candidates }` — show candidate list
 - `ModeChanged { chinese }` — mode switch notification
 - `DeleteSurrounding { offset, nchars }` — delete surrounding text (offset<0=Backspace, offset=0=Delete)
+- `Config { selkeys, space_is_index0 }` — sent on Activate to sync adapter state
 - `Reset` — clear composition buffer
 - `None` — do nothing
 
 ---
 
 ## Key Design Decisions
+
+### .cin Format
+
+Standard .cin directives parsed by cin-parser:
+- `%selkey` — selection key list (read into `CinTable.selkey`)
+- `%space_style` — gcin extension: 1=space selects index 0 (Dayi/Boshiamy), 2=Cangjie
+
+Priority: **cin file > toml**. In `hukiimed.rs`, after parsing both files:
+```rust
+if !table.selkey.is_empty() { config.selection.selkeys = table.selkey.clone(); }
+if let Some(space_style) = table.space_style { config.selection.space_is_index0 = space_style == 1; }
+```
 
 ### Sidecar (dayi3.toml)
 
@@ -120,15 +133,16 @@ Other keys (arrows, Tab, Caps, etc.)   → forward (vk), press+repeat+release
 Key implementation notes:
 - `keys_down: HashSet<u32>` tracks physical key state for repeat detection
 - `forwarded_keys: HashSet<u32>` records routing decision at initial press; repeat/release
-  follow the same path regardless of current modifier state (sticky routing)
-  — fixes Ctrl+A 'a' flood when Ctrl is released before the letter key
+  follow the same path (sticky routing). **NOT cleared on Activate or Deactivate.**
+  Reason: a key may be held across Deactivate/Activate cycles (e.g. Ctrl+F triggers
+  focus switch in browser), and we need the release event to be forwarded correctly.
 - Ctrl/Alt state updated immediately from Key events (keycodes 29/97/56/100),
   not waiting for Modifiers event (which arrives after Key events)
-- Modifiers handler uses OR logic: `ctrl_pressed = mods_bit || keys_down.contains(ctrl_key)`
-  to prevent stale Modifiers events from clearing ctrl_pressed while Ctrl is physically held
+- `ctrl_held` also checks `cur_mods` bits (snapshot at event time) for reliable detection
+- `pending_forward` stores `(time, key, state, mods_snapshot)` — mods sent to vk before
+  each key to handle cases where Ctrl was released before the batch is processed
 - Daemon receives only initial press, never repeat or release
-- vk (virtual keyboard) receives press+repeat+release for forwarded keys
-- `keys_down` and `forwarded_keys` are cleared on both Activate and Deactivate
+- `keys_down` is cleared on Activate
 
 ### Wayland Notes
 
@@ -142,29 +156,31 @@ Key implementation notes:
   `/home/huki/Debian-Hyprland/build/src/Hyprland/protocols/input-method-unstable-v2.xml`
   Must also include `text-input-unstable-v3.xml`
 
-### ghostty Setup
+### App Setup
 
+**ghostty:**
 ```
 # ~/.local/share/applications/com.mitchellh.ghostty.desktop
 Exec=env GTK_IM_MODULE=wayland ghostty
 ```
 Filename must exactly match `/usr/share/applications/com.mitchellh.ghostty.desktop` to override.
 
+**terminator:** Set `GTK_IM_MODULE=wayland` in environment config.
+
+**firefox:** Works via `zwp_text_input_v3` through `hukiime-wayland`, no extra config needed.
+
+**Edge:** `GTK_IM_MODULE=hukiime microsoft-edge` (may be unstable occasionally).
+
 ---
 
 ## Running
 
 ```bash
-# Terminal 1
+# Development (two terminals)
 cargo run -p hukiime-cli --bin hukiimed -- \
   crates/cin-parser/tests/data/dayi3.cin \
   crates/sidecar/tests/data/dayi3.toml
-
-# Terminal 2
 cargo run -p hukiime-cli --bin hukiime-wayland
-
-# GTK3 apps
-GTK_IM_MODULE=hukiime microsoft-edge
 
 # Install GTK3 module
 cd crates/gtk-immodule
@@ -172,19 +188,20 @@ make && sudo install -m 755 im-hukiime.so \
   /usr/lib/x86_64-linux-gnu/gtk-3.0/3.0.0/immodules/
 sudo /usr/lib/x86_64-linux-gnu/libgtk-3-0/gtk-query-immodules-3.0 --update-cache
 
-# systemd（正式使用）
-systemctl --user start hukiimed hukiime-wayland    # 啟動
-systemctl --user stop hukiimed hukiime-wayland     # 停止
-systemctl --user restart hukiimed hukiime-wayland  # 重啟（開發時常用）
-systemctl --user status hukiimed hukiime-wayland   # 查狀態
+# systemd (production)
+systemctl --user start hukiimed hukiime-wayland
+systemctl --user stop hukiimed hukiime-wayland
+systemctl --user restart hukiimed hukiime-wayland   # use this for dev rebuilds
+systemctl --user status hukiimed hukiime-wayland
 
-# Service 檔案位置
-~/.config/systemd/user/hukiimed.service
-~/.config/systemd/user/hukiime-wayland.service
-
-# 注意：service 指向 target/release/，開發後記得 rebuild
+# After release rebuild
 cargo build --release -p hukiime-cli
 systemctl --user restart hukiimed hukiime-wayland
+
+# Service files
+~/.config/systemd/user/hukiimed.service
+~/.config/systemd/user/hukiime-wayland.service
+# hukiime-wayland.service has ExecStopPost=/bin/sleep 0.5 to let key events drain
 ```
 
 ---
@@ -206,8 +223,7 @@ systemctl --user restart hukiimed hukiime-wayland
 - [x] Enter key passthrough
 - [x] Candidate window Wayland (zwp_input_popup_surface_v2 + cairo)
 - [x] Candidate window GTK3 (GtkWindow popup)
-- [x] ghostty support
-- [x] Edge support
+- [x] ghostty / terminator / firefox / Edge support
 - [x] Ctrl/Alt combos passthrough
 - [x] Shift+symbol correct mapping (linux_keycode_to_char with shift param)
 - [x] composing/chinese_mode state tracking in Wayland adapter
@@ -215,29 +231,25 @@ systemctl --user restart hukiimed hukiime-wayland
 - [x] Key repeat detection (keys_down HashSet), daemon only gets initial press
 - [x] Ctrl/Alt immediate state update from Key events (fixes timing bug)
 - [x] Shift tap detection (lone tap = mode toggle, held = modifier passthrough)
-- [x] Enter with buffer → commit raw ASCII (fcitx5 compatible)
-- [x] Delete with buffer → absorb (no cursor in composition buffer)
-- [x] BS/Enter/ESC/Del/Space: only sent to daemon when composing
-- [x] Shift during composition → commit raw buffer + mode switch
-- [x] Candidate window hides on Preedit response (fixed residual after BS)
-- [x] Default mode: English (default_chinese = false in dayi3.toml)
-- [x] Sticky routing (forwarded_keys HashSet): repeat/release follow initial press routing decision
-- [x] Ctrl+A continuous 'a' flood fixed (root cause: Ctrl released before A, repeat lost protection)
+- [x] Sticky routing (forwarded_keys HashSet): repeat/release follow initial press routing
+- [x] Ctrl+A / Ctrl+F key flood fixed
+- [x] selkeys and space_is_index0 read from .cin file (fallback to toml)
+- [x] ServerMessage::Config sent on Activate to sync adapter selkeys/space_is_index0
+- [x] CandidateWindow: dynamic selkeys from daemon Config message
+- [x] im-hukiime.c: handle Config message for dynamic selkeys
 - [x] systemd user service auto-start (hukiimed + hukiime-wayland)
+- [x] Default mode: English (default_chinese = false)
 
 ### Short Term
-- [ ] selkey should be referenced by cin, space_type,selkey
-- [ ] Ctrl+V/C passthrough still intermittent in rare cases (Ctrl+A resolved, but tight batch edge case theoretically possible without XKB)
-- [ ] BS stuck / key burst (socket 10ms timeout causing state desync — needs root cause analysis)
-- [ ] cursor rectangle (candidate window follows input cursor)
-- [ ] systemd user service auto-start
 - [ ] page up/down for candidates > 10
+- [ ] cursor rectangle (candidate window follows input cursor)
 
 ### Medium Term
 - [ ] Qt IM module
 - [ ] User dictionary
 - [ ] xkbcommon integration (currently hardcoded US keyboard layout)
 - [ ] GTK3 candidate window follows cursor
+- [ ] Multiple IME engines (TableEngine + ChewingEngine switchable at runtime)
 
 ### Long Term
 - [ ] Chewing (注音) integration (`ChewingEngine: ImeEngine`)
@@ -248,10 +260,14 @@ systemctl --user restart hukiimed hukiime-wayland
 ## Known Issues
 
 1. **Candidate window position**: fixed at screen bottom center, doesn't follow cursor
-2. **Edge instability**: `GTK_IM_MODULE=hukiime microsoft-edge` occasionally unstable
-3. **Keyboard layout**: hardcoded US keyboard evdev mapping
-4. **Ctrl+V/C**: rare intermittent — sticky routing + OR-logic Modifiers handler greatly reduced this; remaining risk is tight batches without XKB
-5. **BS/key burst or stuck**: socket 10ms timeout causes state desync under rapid keypresses; composing flag may lag behind engine state
+2. **Keyboard layout**: hardcoded US keyboard evdev mapping
+3. **Restart key flood**: restarting `hukiime-wayland` while keys are physically held
+   causes Wayland compositor to replay buffered key events to the terminal.
+   Workaround: ensure no keys are held before restarting, or use
+   `stop && sleep 2 && start` instead of `restart`.
+   `ExecStopPost=/bin/sleep 0.5` in service file helps but doesn't fully prevent it.
+4. **Multiple IME engines**: current architecture supports only one engine at a time.
+   Future work: `ServerState` needs `Vec<Box<dyn ImeEngine>>` + switching mechanism.
 
 ---
 
@@ -260,7 +276,8 @@ systemctl --user restart hukiimed hukiime-wayland
 - OS: Debian GNU/Linux forky/sid
 - WM: Hyprland 0.54.3
 - Rust: 1.93.1 / GTK3: 3.24.52
-- ghostty: 1.1.3-dev (GTK4 + libadwaita)
+- Terminals: ghostty (GTK4), terminator, foot
+- Browser: firefox
 
 ---
 
@@ -277,6 +294,8 @@ systemctl --user restart hukiimed hukiime-wayland
 9. Avoid `sed -i 'Na\...'` inside macros — use Python replace instead
 10. `delete_surrounding_text` doesn't work for terminals — use virtual keyboard keycodes
 11. Key routing decision happens in Wayland adapter BEFORE sending to daemon
+12. `forwarded_keys` must NOT be cleared on Activate/Deactivate (sticky routing across focus switches)
+13. selkeys come from .cin file first, toml is fallback
 
 ---
 

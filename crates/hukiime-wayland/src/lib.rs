@@ -688,7 +688,11 @@ pub fn run() -> anyhow::Result<()> {
     event_queue.roundtrip(&mut state)?;
 
     eprintln!("hukiime wayland 啟動，等待輸入...");
-
+    // Clear any stale state from previous instance
+    state.pending.clear();
+    state.pending_forward.clear();
+    state.forwarded_keys.clear();
+    state.keys_down.clear();
     loop {
         event_queue.blocking_dispatch(&mut state)?;
         event_queue.flush()?;
@@ -765,6 +769,7 @@ pub fn run() -> anyhow::Result<()> {
         let pending_forward: Vec<(u32, u32, u32, u32)> = state.pending_forward.drain(..).collect();
         for (time, key, key_state, mods) in &pending_forward {
             if let Some(vk) = &state.vk {
+                eprintln!("vk.key: key={} state={} mods={:#x}", key, key_state, mods);
                 vk.modifiers(*mods, 0, 0, 0);
                 vk.key(*time, *key, *key_state);
             }
