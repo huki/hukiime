@@ -9,6 +9,8 @@ use tokio::net::{UnixListener, UnixStream};
 pub struct ServerState {
     pub engine: Box<dyn ImeEngine + Send>,
     pub switching: SwitchingManager,
+    pub candidate_page: usize,
+    pub all_candidates: Vec<String>,
 }
 
 impl ServerState {
@@ -16,6 +18,8 @@ impl ServerState {
         Self {
             engine,
             switching: SwitchingManager::new(switching_config),
+            candidate_page: 0,
+            all_candidates: Vec::new(),
         }
     }
 }
@@ -59,6 +63,13 @@ async fn handle_client(stream: UnixStream, state: Arc<Mutex<ServerState>>) -> an
     }
     eprintln!("client disconnected");
     Ok(())
+}
+
+const PAGE_SIZE: usize = 10;
+
+fn page_candidates(all: &[String], page: usize) -> Vec<String> {
+    let start = page * PAGE_SIZE;
+    all.iter().skip(start).take(PAGE_SIZE).cloned().collect()
 }
 
 fn process_message(msg: ClientMessage, state: &Arc<Mutex<ServerState>>) -> Vec<ServerMessage> {
@@ -148,6 +159,48 @@ fn process_message(msg: ClientMessage, state: &Arc<Mutex<ServerState>>) -> Vec<S
             vec![ServerMessage::Reset]
         }
         ClientMessage::KeyEvent { key, .. } => {
+            // PgUp / PgDn → page through candidates
+            // If on page > 0, intercept selkey/space and apply page offset
+            if state.candidate_page > 0 && !state.all_candidates.is_empty() {
+                let selkeys = state.engine.selkeys().to_vec();
+                let space_is_index0 = state.engine.space_is_index0();
+                let maybe_idx = if key == ' ' && space_is_index0 {
+                    Some(0usize)
+                } else if let Some(i) = selkeys.iter().position(|&k| k == key) {
+                    Some(if space_is_index0 { i + 1 } else { i })
+                } else {
+                    None
+                };
+                if let Some(rel_idx) = maybe_idx {
+                    let abs_idx = state.candidate_page * PAGE_SIZE + rel_idx;
+                    if abs_idx < state.all_candidates.len() {
+                        let text = state.all_candidates[abs_idx].clone();
+                        state.engine.reset();
+                        state.all_candidates.clear();
+                        state.candidate_page = 0;
+                        return vec![ServerMessage::Commit { text }];
+                    }
+                }
+            }
+            if key == '\x0b' {
+                if !state.all_candidates.is_empty() && state.candidate_page > 0 {
+                    state.candidate_page -= 1;
+                    let page = page_candidates(&state.all_candidates, state.candidate_page);
+                    return vec![ServerMessage::ShowCandidates { candidates: page }];
+                }
+                return vec![ServerMessage::None];
+            }
+            if key == '\x0c' {
+                    if !state.all_candidates.is_empty() {
+                    let next = state.candidate_page + 1;
+                    if next * PAGE_SIZE < state.all_candidates.len() {
+                        state.candidate_page = next;
+                        let page = page_candidates(&state.all_candidates, state.candidate_page);
+                        return vec![ServerMessage::ShowCandidates { candidates: page }];
+                    }
+                }
+                return vec![ServerMessage::None];
+            }
             // ESC: always clear the buffer
             if key == '\x1b' {
                 state.engine.reset();
@@ -158,7 +211,11 @@ fn process_message(msg: ClientMessage, state: &Arc<Mutex<ServerState>>) -> Vec<S
             let output = state.engine.process_key(key);
 
             match output {
-                ImeOutput::Commit(text) => vec![ServerMessage::Commit { text }],
+                ImeOutput::Commit(text) => {
+                    state.all_candidates.clear();
+                    state.candidate_page = 0;
+                    vec![ServerMessage::Commit { text }]
+                }
                 ImeOutput::UpdatePreedit(text) => vec![ServerMessage::Preedit { text }],
                 ImeOutput::ShowCandidates(candidates) => {
                     eprintln!(
@@ -173,11 +230,14 @@ fn process_message(msg: ClientMessage, state: &Arc<Mutex<ServerState>>) -> Vec<S
                     if candidates.len() == 1 {
                         // Single candidate: auto-commit and reset engine
                         state.engine.reset();
-                        vec![ServerMessage::Commit {
-                            text: candidates[0].clone(),
-                        }]
+                        state.all_candidates.clear();
+                        state.candidate_page = 0;
+                        vec![ServerMessage::Commit { text: candidates[0].clone() }]
                     } else {
-                        vec![ServerMessage::ShowCandidates { candidates }]
+                        state.all_candidates = candidates;
+                        state.candidate_page = 0;
+                        let page = page_candidates(&state.all_candidates, state.candidate_page);
+                        vec![ServerMessage::ShowCandidates { candidates: page }]
                     }
                 }
                 ImeOutput::CommitAndCompose(text, next) => {
@@ -206,6 +266,8 @@ fn process_message(msg: ClientMessage, state: &Arc<Mutex<ServerState>>) -> Vec<S
                     return vec![ServerMessage::Commit { text }, next_msg];
                 }
                 ImeOutput::Reset => {
+                    state.all_candidates.clear();
+                    state.candidate_page = 0;
                     if key == '\x08' && !has_buffer {
                         // Buffer was already empty: Backspace should delete the preceding committed character
                         vec![ServerMessage::DeleteSurrounding {
@@ -217,6 +279,29 @@ fn process_message(msg: ClientMessage, state: &Arc<Mutex<ServerState>>) -> Vec<S
                     }
                 }
                 ImeOutput::None => vec![ServerMessage::None],
+            }
+        }
+        ClientMessage::PageUp => {
+            if !state.all_candidates.is_empty() && state.candidate_page > 0 {
+                state.candidate_page -= 1;
+                let page = page_candidates(&state.all_candidates, state.candidate_page);
+                vec![ServerMessage::ShowCandidates { candidates: page }]
+            } else {
+                vec![ServerMessage::None]
+            }
+        }
+        ClientMessage::PageDown => {
+            if !state.all_candidates.is_empty() {
+                let next_page = state.candidate_page + 1;
+                if next_page * PAGE_SIZE < state.all_candidates.len() {
+                    state.candidate_page = next_page;
+                    let page = page_candidates(&state.all_candidates, state.candidate_page);
+                    vec![ServerMessage::ShowCandidates { candidates: page }]
+                } else {
+                    vec![ServerMessage::None]
+                }
+            } else {
+                vec![ServerMessage::None]
             }
         }
         ClientMessage::SetChineseMode(_) => vec![ServerMessage::None],

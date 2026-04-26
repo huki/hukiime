@@ -78,6 +78,7 @@ struct _HukiimeIMContext {
     gchar *preedit;
     gchar selkeys[32];      /* 從 daemon 收到的 selkeys */
     gboolean space_is_index0;
+    gboolean shift_pending;
 };
 
 struct _HukiimeIMContextClass
@@ -328,11 +329,18 @@ static void handle_response(HukiimeIMContext *ctx, const gchar *json)
             ctx->selkeys[0] = '\0';
             while (*p && *p != ']' && idx < 31) {
                 if (*p == '"') {
-                    p++;
-                    if (*p != '"') {
+                    p++; /* skip opening quote */
+                    if (*p == '\\') {
+                        p++; /* skip backslash */
+                        ctx->selkeys[idx++] = *p; /* take escaped char */
+                        p++;
+                    } else if (*p != '"') {
                         ctx->selkeys[idx++] = *p;
                         p++;
                     }
+                    /* skip to closing quote */
+                    while (*p && *p != '"') p++;
+                    if (*p == '"') p++; /* skip closing quote */
                 } else {
                     p++;
                 }
@@ -388,6 +396,7 @@ static void hukiime_im_context_init(HukiimeIMContext *ctx) {
     ctx->preedit = g_strdup("");
     strncpy(ctx->selkeys, "'[]-\\\"{}_ ", sizeof(ctx->selkeys) - 1);
     ctx->space_is_index0 = TRUE;
+    ctx->shift_pending = FALSE;
 }
 
 static void hukiime_im_context_finalize(GObject *obj)
@@ -453,6 +462,22 @@ static gboolean hukiime_im_context_filter_keypress(
     GdkEventKey *event)
 {
     HukiimeIMContext *ctx = HUKIIME_IM_CONTEXT(im_ctx);
+    gboolean is_shift_key = (event->keyval == GDK_KEY_Shift_L || event->keyval == GDK_KEY_Shift_R);
+
+    if (event->type == GDK_KEY_RELEASE) {
+        if (is_shift_key && ctx->shift_pending) {
+            /* Lone Shift tap: toggle mode */
+            ctx->shift_pending = FALSE;
+            gchar *resp = send_message(ctx,
+                "{\"type\":\"key_event\",\"key\":\"\\u0000\","
+                "\"modifiers\":{\"ctrl\":false,\"shift\":true,\"alt\":false}}");
+            if (resp) { handle_response(ctx, resp); g_free(resp); }
+            return TRUE;
+        }
+        ctx->shift_pending = FALSE;
+        return FALSE;
+    }
+
     if (event->type != GDK_KEY_PRESS)
         return FALSE;
 
@@ -466,10 +491,22 @@ static gboolean hukiime_im_context_filter_keypress(
         key_char = '\x08';
     else if (keyval == GDK_KEY_Escape)
         key_char = '\x1b';
+    else if (keyval == GDK_KEY_Page_Up) {
+        gchar *resp = send_message(ctx, "{\"type\":\"page_up\"}");
+        if (resp) { handle_response(ctx, resp); g_free(resp); }
+        return TRUE;
+    }
+    else if (keyval == GDK_KEY_Page_Down) {
+        gchar *resp = send_message(ctx, "{\"type\":\"page_down\"}");
+        if (resp) { handle_response(ctx, resp); g_free(resp); }
+        return TRUE;
+    }
     else if (keyval == GDK_KEY_Return || keyval == GDK_KEY_KP_Enter)
         key_char = '\n';
-    else if (keyval == GDK_KEY_Shift_L || keyval == GDK_KEY_Shift_R)
-        key_char = '\x00';
+    else if (is_shift_key) {
+        ctx->shift_pending = TRUE;
+        return FALSE;  /* Don't consume, let app see Shift */
+    }
     else if (keyval >= GDK_KEY_space && keyval <= GDK_KEY_asciitilde)
         key_char = (gchar)keyval;
     else
@@ -480,6 +517,8 @@ static gboolean hukiime_im_context_filter_keypress(
     if (!should_handle)
         return FALSE;
 
+    /* Non-shift key cancels shift tap */
+    if (!is_shift_key) ctx->shift_pending = FALSE;
     gboolean ctrl = (event->state & GDK_CONTROL_MASK) != 0;
     gboolean shift = (event->state & GDK_SHIFT_MASK) != 0;
     gboolean alt = (event->state & GDK_MOD1_MASK) != 0;

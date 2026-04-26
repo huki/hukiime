@@ -62,6 +62,9 @@ impl SwitchingManager {
                 }
                 SwitchResult::Passthrough
             }
+            ClientMessage::PageUp | ClientMessage::PageDown => {
+                SwitchResult::Passthrough
+            }
             ClientMessage::Deactivate => {
                 // Framework mode: Deactivate means leaving Chinese mode
                 if self.config.style == SwitchingStyle::Framework {

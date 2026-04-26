@@ -36,7 +36,7 @@ hukiime/
 ### Data Flow
 
 ```
-App (GTK3/Edge)              App (foot/ghostty/terminator/GTK4)
+App (GTK3/firefox)           App (foot/terminator/GTK4)
     ↓ GTK_IM_MODULE=hukiime      ↓ GTK_IM_MODULE=wayland → zwp_text_input_v3
 im-hukiime.so               Hyprland Compositor
     ↓ Unix socket                ↓ zwp_input_method_v2
@@ -54,11 +54,13 @@ im-hukiime.so               Hyprland Compositor
 - `Activate` — input field focused
 - `Deactivate` — input field lost focus
 - `SetChineseMode(bool)` — framework mode switch
+- `PageUp` — page through candidates (previous page)
+- `PageDown` — page through candidates (next page)
 
 **Daemon → Client (ServerMessage):**
 - `Commit { text }` — send text to app
 - `Preedit { text }` — update composition area
-- `ShowCandidates { candidates }` — show candidate list
+- `ShowCandidates { candidates }` — show candidate list (current page only, max 10)
 - `ModeChanged { chinese }` — mode switch notification
 - `DeleteSurrounding { offset, nchars }` — delete surrounding text (offset<0=Backspace, offset=0=Delete)
 - `Config { selkeys, space_is_index0 }` — sent on Activate to sync adapter state
@@ -115,6 +117,15 @@ Idle → Composing → Ambiguous ⇄ CandidateOpen → Idle
 Any state + ESC → Idle
 ```
 
+### Pagination
+
+- `ServerState` holds `all_candidates: Vec<String>` and `candidate_page: usize`
+- `PAGE_SIZE = 10`; `ShowCandidates` always sends current page slice only
+- On selkey press with `candidate_page > 0`, server intercepts and applies page offset:
+  `abs_idx = candidate_page * PAGE_SIZE + rel_idx`
+- `all_candidates` cleared on Commit, Reset, and Activate
+- PgUp = evdev 104, PgDn = evdev 109 (X11 keycode = evdev + 8)
+
 ### Wayland Adapter Key Routing Rules
 
 The adapter decides what to forward vs send to daemon **before** anything else:
@@ -124,6 +135,7 @@ Has Ctrl or Alt                         → forward (vk), press+repeat+release
 Shift key (tap = lone press+release)    → send to daemon (mode toggle)
 Shift key (held = repeat fires)         → modifier only, tap cancelled
 English mode                            → forward (vk), all keys
+PgUp / PgDn                            → ClientMessage::PageUp/PageDown to daemon
 Chinese mode + root/selkey keys         → daemon (initial press only, skip repeat)
 Chinese mode + control keys (BS/Enter/ESC/Del/Space) + composing → daemon
 Chinese mode + control keys + not composing → forward (vk)
@@ -144,6 +156,12 @@ Key implementation notes:
 - Daemon receives only initial press, never repeat or release
 - `keys_down` is cleared on Activate
 
+### Cursor Rectangle
+
+`zwp_input_popup_surface_v2` position is managed automatically by the compositor.
+Apps send `set_cursor_rectangle` to compositor via `zwp_text_input_v3`, and compositor
+positions the popup accordingly. No additional implementation needed in hukiime.
+
 ### Wayland Notes
 
 - **Keycode**: `zwp_input_method_keyboard_grab_v2` gives **evdev code** (NOT X11 keycode!)
@@ -158,18 +176,9 @@ Key implementation notes:
 
 ### App Setup
 
-**ghostty:**
-```
-# ~/.local/share/applications/com.mitchellh.ghostty.desktop
-Exec=env GTK_IM_MODULE=wayland ghostty
-```
-Filename must exactly match `/usr/share/applications/com.mitchellh.ghostty.desktop` to override.
-
-**terminator:** Set `GTK_IM_MODULE=wayland` in environment config.
+**terminator:** Set `GTK_IM_MODULE=wayland` in Preferences → Profiles → Command → environment.
 
 **firefox:** Works via `zwp_text_input_v3` through `hukiime-wayland`, no extra config needed.
-
-**Edge:** `GTK_IM_MODULE=hukiime microsoft-edge` (may be unstable occasionally).
 
 ---
 
@@ -215,7 +224,7 @@ systemctl --user restart hukiimed hukiime-wayland
 - [x] hukiime-test integration test tool
 - [x] Unix socket server + SwitchingManager
 - [x] GTK3 IM module (im-hukiime.so)
-- [x] zwp_input_method_v2 (foot/ghostty native Wayland)
+- [x] zwp_input_method_v2 (foot/terminator native Wayland)
 - [x] Implicit selection (CommitAndCompose)
 - [x] Shift toggle zh/en mode
 - [x] Backspace/Delete (via zwp_virtual_keyboard_v1)
@@ -223,7 +232,7 @@ systemctl --user restart hukiimed hukiime-wayland
 - [x] Enter key passthrough
 - [x] Candidate window Wayland (zwp_input_popup_surface_v2 + cairo)
 - [x] Candidate window GTK3 (GtkWindow popup)
-- [x] ghostty / terminator / firefox / Edge support
+- [x] terminator / firefox support
 - [x] Ctrl/Alt combos passthrough
 - [x] Shift+symbol correct mapping (linux_keycode_to_char with shift param)
 - [x] composing/chinese_mode state tracking in Wayland adapter
@@ -237,16 +246,15 @@ systemctl --user restart hukiimed hukiime-wayland
 - [x] ServerMessage::Config sent on Activate to sync adapter selkeys/space_is_index0
 - [x] CandidateWindow: dynamic selkeys from daemon Config message
 - [x] im-hukiime.c: handle Config message for dynamic selkeys
+- [x] im-hukiime.c: shift tap detection (fixes Shift+symbol triggering mode switch)
+- [x] im-hukiime.c: PgUp/PgDn support
 - [x] systemd user service auto-start (hukiimed + hukiime-wayland)
 - [x] Default mode: English (default_chinese = false)
-
-### Short Term
-- [ ] page up/down for candidates > 10
-- [ ] cursor rectangle (candidate window follows input cursor)
+- [x] Page up/down for candidates > 10 (PgUp/PgDn, page offset on selkey)
+- [x] Cursor rectangle: works automatically via zwp_input_popup_surface_v2
 
 ### Medium Term
 - [ ] Qt IM module
-- [ ] User dictionary
 - [ ] xkbcommon integration (currently hardcoded US keyboard layout)
 - [ ] GTK3 candidate window follows cursor
 - [ ] Multiple IME engines (TableEngine + ChewingEngine switchable at runtime)
@@ -259,14 +267,13 @@ systemctl --user restart hukiimed hukiime-wayland
 
 ## Known Issues
 
-1. **Candidate window position**: fixed at screen bottom center, doesn't follow cursor
-2. **Keyboard layout**: hardcoded US keyboard evdev mapping
-3. **Restart key flood**: restarting `hukiime-wayland` while keys are physically held
+1. **Keyboard layout**: hardcoded US keyboard evdev mapping
+2. **Restart key flood**: restarting `hukiime-wayland` while keys are physically held
    causes Wayland compositor to replay buffered key events to the terminal.
    Workaround: ensure no keys are held before restarting, or use
    `stop && sleep 2 && start` instead of `restart`.
    `ExecStopPost=/bin/sleep 0.5` in service file helps but doesn't fully prevent it.
-4. **Multiple IME engines**: current architecture supports only one engine at a time.
+3. **Multiple IME engines**: current architecture supports only one engine at a time.
    Future work: `ServerState` needs `Vec<Box<dyn ImeEngine>>` + switching mechanism.
 
 ---
@@ -276,7 +283,7 @@ systemctl --user restart hukiimed hukiime-wayland
 - OS: Debian GNU/Linux forky/sid
 - WM: Hyprland 0.54.3
 - Rust: 1.93.1 / GTK3: 3.24.52
-- Terminals: ghostty (GTK4), terminator, foot
+- Terminals: terminator, foot
 - Browser: firefox
 
 ---
@@ -296,6 +303,7 @@ systemctl --user restart hukiimed hukiime-wayland
 11. Key routing decision happens in Wayland adapter BEFORE sending to daemon
 12. `forwarded_keys` must NOT be cleared on Activate/Deactivate (sticky routing across focus switches)
 13. selkeys come from .cin file first, toml is fallback
+14. PgUp=evdev 104, PgDn=evdev 109; routed as ClientMessage::PageUp/PageDown (not KeyEvent)
 
 ---
 

@@ -10,6 +10,8 @@ pub enum ClientMessage {
     Activate,
     Deactivate,
     SetChineseMode(bool),
+    PageUp,
+    PageDown,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

@@ -225,10 +225,15 @@ impl CandidateWindow {
         self.visible = true;
         self.print_log();
 
-        // 只有第一次顯示才建 popup
         if self.popup.is_none() {
+            // 第一次：建 popup + 畫
             if let (Some(c), Some(s), Some(i)) = (compositor, shm, im) {
                 self.create_popup(c, s, i, qh);
+            }
+        } else {
+            // 已存在：重畫
+            if let Some(s) = shm {
+                self.draw(s, qh);
             }
         }
     }
@@ -471,6 +476,7 @@ impl Dispatch<zwp_input_method_keyboard_grab_v2::ZwpInputMethodKeyboardGrabV2, (
                 ..
             } => {
                 let pressed = key_state == WEnum::Value(wl_keyboard::KeyState::Pressed);
+                if pressed { eprintln!("raw key={}", key); }
 
                 if !state.active {
                     return;
@@ -570,6 +576,15 @@ impl Dispatch<zwp_input_method_keyboard_grab_v2::ZwpInputMethodKeyboardGrabV2, (
                     }
 
                     // 規則 4：中文模式
+                    // PgUp/PgDn only sent to daemon when candidates are showing
+                    if ch == '\x0b' {
+                        state.pending.push((serial, ClientMessage::PageUp));
+                        return;
+                    }
+                    if ch == '\x0c' {
+                        state.pending.push((serial, ClientMessage::PageDown));
+                        return;
+                    }
                     let is_control_key = matches!(ch, '\x08' | '\n' | '\x1b' | '\x7f' | ' ');
                     let send_to_daemon = if is_control_key {
                         state.composing
@@ -627,8 +642,12 @@ fn linux_keycode_to_char(keycode: u32, shift: bool) -> Option<char> {
             35 => 'H', 36 => 'J', 37 => 'K', 38 => 'L',
             44 => 'Z', 45 => 'X', 46 => 'C', 47 => 'V', 48 => 'B',
             49 => 'N', 50 => 'M',
-            57 => ' ', 14 => '\x08', 28 => '\n', 111 => '\x7f',
-            1 => '\x1b', 42 | 54 => '\x00',
+            57 => ' ', 14 => '\x08',   // Backspace
+            28 => '\n',      // Enter
+            111 => '\x7f',  // Delete
+            104 => '\x0b',  // PgUp
+            109 => '\x0c',  // PgDn
+            1  => '\x1b', 42 | 54 => '\x00',
             _ => return None,
         }
     } else {
@@ -644,8 +663,12 @@ fn linux_keycode_to_char(keycode: u32, shift: bool) -> Option<char> {
             35 => 'h', 36 => 'j', 37 => 'k', 38 => 'l',
             44 => 'z', 45 => 'x', 46 => 'c', 47 => 'v', 48 => 'b',
             49 => 'n', 50 => 'm',
-            57 => ' ', 14 => '\x08', 28 => '\n', 111 => '\x7f',
-            1 => '\x1b', 42 | 54 => '\x00',
+            57 => ' ', 14 => '\x08',   // Backspace
+            28 => '\n',      // Enter
+            111 => '\x7f',  // Delete
+            104 => '\x0b',  // PgUp
+            109 => '\x0c',  // PgDn
+            1  => '\x1b', 42 | 54 => '\x00',
             _ => return None,
         }
     };
