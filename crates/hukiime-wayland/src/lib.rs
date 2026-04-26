@@ -280,6 +280,9 @@ pub struct ImeState {
     pub ctrl_pressed: bool,
     pub shift_pressed: bool,
     pub alt_pressed: bool,
+    pub mods_locked: u32,   // caps lock etc.
+    pub mods_latched: u32,
+    pub mods_group: u32,
     pub shift_pending: bool, // Shift 按下但尚未確認是 tap 還是 modifier
     pub composing: bool,  // 是否正在組字（有 buffer）
     pub chinese_mode: bool, // 中文模式
@@ -313,6 +316,9 @@ impl ImeState {
             ctrl_pressed: false,
             shift_pressed: false,
             alt_pressed: false,
+            mods_locked: 0,
+            mods_latched: 0,
+            mods_group: 0,
             shift_pending: false,
             composing: false,
             keys_down: std::collections::HashSet::new(),
@@ -464,6 +470,9 @@ impl Dispatch<zwp_input_method_keyboard_grab_v2::ZwpInputMethodKeyboardGrabV2, (
                 state.ctrl_pressed  = (mods_depressed & 0x4) != 0 || ctrl_keys;
                 state.alt_pressed   = (mods_depressed & 0x8) != 0 || alt_keys;
                 state.shift_pressed = (mods_depressed & 0x1) != 0;
+                state.mods_locked   = mods_locked;
+                state.mods_latched  = mods_latched;
+                state.mods_group    = group;
                 if let Some(vk) = &state.vk {
                     vk.modifiers(mods_depressed, mods_latched, mods_locked, group);
                 }
@@ -506,8 +515,8 @@ impl Dispatch<zwp_input_method_keyboard_grab_v2::ZwpInputMethodKeyboardGrabV2, (
                 // 所以在 Key 事件當下把 mods snapshot 起來。
                 let cur_mods = (if state.ctrl_pressed { 0x4u32 } else { 0 })
                     | (if state.alt_pressed  { 0x8u32 } else { 0 })
-                    | (if state.shift_pressed { 0x1u32 } else { 0 });
-
+                    | (if state.shift_pressed { 0x1u32 } else { 0 })
+                    | state.mods_locked;
                 let is_shift_key = key == 42 || key == 54;
 
                 // Shift tap detection：其他鍵任何事件（含 repeat）都取消 pending
@@ -803,7 +812,7 @@ pub fn run() -> anyhow::Result<()> {
                 let cur_mods = (if state.ctrl_pressed { 0x4u32 } else { 0 })
                     | (if state.alt_pressed  { 0x8u32 } else { 0 })
                     | (if state.shift_pressed { 0x1u32 } else { 0 });
-                vk.modifiers(cur_mods, 0, 0, 0);
+                vk.modifiers(cur_mods, state.mods_latched, state.mods_locked, state.mods_group);
             }
         }
 
