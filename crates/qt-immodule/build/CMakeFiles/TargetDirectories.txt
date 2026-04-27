@@ -1,9 +1,0 @@
-/home/huki/Projects/hukiime/crates/qt-immodule/build/CMakeFiles/hukiime-qt-immodule.dir
-/home/huki/Projects/hukiime/crates/qt-immodule/build/CMakeFiles/edit_cache.dir
-/home/huki/Projects/hukiime/crates/qt-immodule/build/CMakeFiles/rebuild_cache.dir
-/home/huki/Projects/hukiime/crates/qt-immodule/build/CMakeFiles/list_install_components.dir
-/home/huki/Projects/hukiime/crates/qt-immodule/build/CMakeFiles/install.dir
-/home/huki/Projects/hukiime/crates/qt-immodule/build/CMakeFiles/install/local.dir
-/home/huki/Projects/hukiime/crates/qt-immodule/build/CMakeFiles/install/strip.dir
-/home/huki/Projects/hukiime/crates/qt-immodule/build/CMakeFiles/hukiime-qt-immodule_autogen_timestamp_deps.dir
-/home/huki/Projects/hukiime/crates/qt-immodule/build/CMakeFiles/hukiime-qt-immodule_autogen.dir

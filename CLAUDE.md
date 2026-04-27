@@ -24,10 +24,25 @@ hukiime/
 │   ├── hukiime-socket/      # Unix socket protocol (daemon ↔ adapter)
 │   ├── hukiime-wayland/     # zwp_input_method_v2 implementation
 │   ├── hukiime-test/        # Integration test tool
-│   └── gtk-immodule/        # GTK3 IM module (C)
-│       ├── im-hukiime.c
-│       └── Makefile
+│   ├── gtk-immodule/        # GTK3 IM module (C)
+│   │   ├── im-hukiime.c
+│   │   └── Makefile
+│   └── qt-immodule/         # Qt6 IM module (C++)
+│       ├── hukiime_input_context.h
+│       ├── hukiime_input_context.cpp
+│       ├── hukiime_plugin.cpp
+│       ├── hukiime.json
+│       └── CMakeLists.txt
 ```
+
+---
+
+## Branch Strategy
+
+- `main` — clean history, ready for GitHub release
+- `master` — daily development
+
+When features are stable, squash commits and merge to `main`.
 
 ---
 
@@ -36,15 +51,15 @@ hukiime/
 ### Data Flow
 
 ```
-App (GTK3/firefox)           App (foot/terminator/GTK4)
-    ↓ GTK_IM_MODULE=hukiime      ↓ GTK_IM_MODULE=wayland → zwp_text_input_v3
-im-hukiime.so               Hyprland Compositor
-    ↓ Unix socket                ↓ zwp_input_method_v2
-           hukiimed (daemon)
-                 ↓
-           ImeEngine trait
-                 ↓
-           TableEngine (Dayi) / ChewingEngine (future)
+App (GTK3)                   App (Qt6)                    App (foot/terminator/GTK4)
+    ↓ GTK_IM_MODULE=hukiime      ↓ QT_IM_MODULE=hukiime       ↓ GTK_IM_MODULE=wayland
+im-hukiime.so               libhukiime-qt-immodule.so    Hyprland Compositor
+    ↓ Unix socket                ↓ Unix socket                ↓ zwp_input_method_v2
+                    hukiimed (daemon)
+                          ↓
+                    ImeEngine trait
+                          ↓
+                    TableEngine (Dayi) / ChewingEngine (future)
 ```
 
 ### Socket Protocol
@@ -146,13 +161,10 @@ Key implementation notes:
 - `keys_down: HashSet<u32>` tracks physical key state for repeat detection
 - `forwarded_keys: HashSet<u32>` records routing decision at initial press; repeat/release
   follow the same path (sticky routing). **NOT cleared on Activate or Deactivate.**
-  Reason: a key may be held across Deactivate/Activate cycles (e.g. Ctrl+F triggers
-  focus switch in browser), and we need the release event to be forwarded correctly.
-- Ctrl/Alt state updated immediately from Key events (keycodes 29/97/56/100),
-  not waiting for Modifiers event (which arrives after Key events)
+- Ctrl/Alt state updated immediately from Key events (keycodes 29/97/56/100)
 - `ctrl_held` also checks `cur_mods` bits (snapshot at event time) for reliable detection
-- `pending_forward` stores `(time, key, state, mods_snapshot)` — mods sent to vk before
-  each key to handle cases where Ctrl was released before the batch is processed
+- `pending_forward` stores `(time, key, state, mods_snapshot)` — mods sent to vk before each key
+- `mods_locked` tracked from Modifiers events and included in `cur_mods` (fixes Caps Lock)
 - Daemon receives only initial press, never repeat or release
 - `keys_down` is cleared on Activate
 
@@ -197,10 +209,20 @@ make && sudo install -m 755 im-hukiime.so \
   /usr/lib/x86_64-linux-gnu/gtk-3.0/3.0.0/immodules/
 sudo /usr/lib/x86_64-linux-gnu/libgtk-3-0/gtk-query-immodules-3.0 --update-cache
 
+# Install Qt6 module
+cd crates/qt-immodule
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+sudo install -m 755 build/libhukiime-qt-immodule.so \
+  /usr/lib/x86_64-linux-gnu/qt6/plugins/platforminputcontexts/
+
+# Use Qt6 module
+QT_IM_MODULE=hukiime <qt-app>
+
 # systemd (production)
 systemctl --user start hukiimed hukiime-wayland
 systemctl --user stop hukiimed hukiime-wayland
-systemctl --user restart hukiimed hukiime-wayland   # use this for dev rebuilds
+systemctl --user restart hukiimed hukiime-wayland
 systemctl --user status hukiimed hukiime-wayland
 
 # After release rebuild
@@ -245,23 +267,25 @@ systemctl --user restart hukiimed hukiime-wayland
 - [x] selkeys and space_is_index0 read from .cin file (fallback to toml)
 - [x] ServerMessage::Config sent on Activate to sync adapter selkeys/space_is_index0
 - [x] CandidateWindow: dynamic selkeys from daemon Config message
-- [x] im-hukiime.c: handle Config message for dynamic selkeys
-- [x] im-hukiime.c: shift tap detection (fixes Shift+symbol triggering mode switch)
-- [x] im-hukiime.c: PgUp/PgDn support
+- [x] im-hukiime.c: handle Config message, shift tap detection, PgUp/PgDn
 - [x] systemd user service auto-start (hukiimed + hukiime-wayland)
 - [x] Default mode: English (default_chinese = false)
 - [x] Page up/down for candidates > 10 (PgUp/PgDn, page offset on selkey)
 - [x] Cursor rectangle: works automatically via zwp_input_popup_surface_v2
+- [x] Qt6 IM module (QPlatformInputContext plugin)
+- [x] Caps Lock fix (mods_locked in cur_mods for virtual keyboard)
 
 ### Medium Term
-- [ ] Qt IM module
 - [ ] xkbcommon integration (currently hardcoded US keyboard layout)
 - [ ] GTK3 candidate window follows cursor
 - [ ] Multiple IME engines (TableEngine + ChewingEngine switchable at runtime)
+- [ ] XIM server support (for Wine/XWayland apps)
 
 ### Long Term
 - [ ] Chewing (注音) integration (`ChewingEngine: ImeEngine`)
-- [ ] Windows TSF / macOS IMKit / iOS / Android
+- [ ] Windows TSF adapter
+- [ ] macOS IMKit adapter
+- [ ] iOS / Android
 
 ---
 
@@ -274,7 +298,9 @@ systemctl --user restart hukiimed hukiime-wayland
    `stop && sleep 2 && start` instead of `restart`.
    `ExecStopPost=/bin/sleep 0.5` in service file helps but doesn't fully prevent it.
 3. **Multiple IME engines**: current architecture supports only one engine at a time.
-   Future work: `ServerState` needs `Vec<Box<dyn ImeEngine>>` + switching mechanism.
+4. **Wine/XWayland**: no XIM support, Chinese input not available in Wine apps.
+5. **Qt6 first Shift**: first Shift after focusing may not trigger mode switch;
+   press any key first to initialize IM, then Shift works normally.
 
 ---
 
@@ -282,7 +308,7 @@ systemctl --user restart hukiimed hukiime-wayland
 
 - OS: Debian GNU/Linux forky/sid
 - WM: Hyprland 0.54.3
-- Rust: 1.93.1 / GTK3: 3.24.52
+- Rust: 1.93.1 / GTK3: 3.24.52 / Qt6: 6.10.2
 - Terminals: terminator, foot
 - Browser: firefox
 
@@ -292,18 +318,22 @@ systemctl --user restart hukiimed hukiime-wayland
 
 1. After changing C (`im-hukiime.c`): `make && sudo install` + update immodules cache
 2. After changing Rust: `cargo build` to verify before continuing
-3. Testing: start `hukiimed` first, then `hukiime-wayland` (separate terminals)
-4. Socket path: `/run/user/1000/hukiime.sock`
-5. Use `hukiime-test` for socket-layer integration tests (no GUI needed)
-6. Wayland keycode = evdev code (**do NOT subtract 8**)
-7. Hyprland `done` event has no serial parameter
-8. Before Python replace: `print('found:', old in content)` to verify
-9. Avoid `sed -i 'Na\...'` inside macros — use Python replace instead
-10. `delete_surrounding_text` doesn't work for terminals — use virtual keyboard keycodes
-11. Key routing decision happens in Wayland adapter BEFORE sending to daemon
-12. `forwarded_keys` must NOT be cleared on Activate/Deactivate (sticky routing across focus switches)
-13. selkeys come from .cin file first, toml is fallback
-14. PgUp=evdev 104, PgDn=evdev 109; routed as ClientMessage::PageUp/PageDown (not KeyEvent)
+3. After changing Qt (`qt-immodule`): `cmake --build build && sudo install`
+4. Testing: start `hukiimed` first, then `hukiime-wayland` (separate terminals)
+5. Socket path: `/run/user/1000/hukiime.sock`
+6. Use `hukiime-test` for socket-layer integration tests (no GUI needed)
+7. Wayland keycode = evdev code (**do NOT subtract 8**)
+8. Hyprland `done` event has no serial parameter
+9. Before Python replace: `print('found:', old in content)` to verify
+10. Avoid `sed -i 'Na\...'` inside macros — use Python replace instead
+11. `delete_surrounding_text` doesn't work for terminals — use virtual keyboard keycodes
+12. Key routing decision happens in Wayland adapter BEFORE sending to daemon
+13. `forwarded_keys` must NOT be cleared on Activate/Deactivate (sticky routing across focus switches)
+14. selkeys come from .cin file first, toml is fallback
+15. PgUp=evdev 104, PgDn=evdev 109; routed as ClientMessage::PageUp/PageDown (not KeyEvent)
+16. mods_locked must be included in cur_mods for Caps Lock to work correctly
+17. Qt6 module: `setFocusObject` must call `QPlatformInputContext::setFocusObject` for proper IM init
+18. Temp files should go to `/tmp/ramdisk/` not `/tmp/`
 
 ---
 

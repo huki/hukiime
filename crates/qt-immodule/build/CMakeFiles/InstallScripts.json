@@ -1,7 +1,0 @@
-{
-	"InstallScripts" : 
-	[
-		"/home/huki/Projects/hukiime/crates/qt-immodule/build/cmake_install.cmake"
-	],
-	"Parallel" : false
-}
