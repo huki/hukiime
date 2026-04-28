@@ -19,6 +19,8 @@ pub struct CinTable {
     pub maxkey: usize,
     /// Space key behavior hint (%space_style)
     pub space_style: Option<u8>,
+    /// End keys (%endkey) — pressing these keys commits index 0 candidate immediately
+    pub endkey: Vec<char>,
     /// keyname: single character key → display name for the root/component
     pub keyname: std::collections::HashMap<char, String>,
     /// chardef trie root node
@@ -188,6 +190,9 @@ fn parse_header_line(line: &str, _lineno: usize, table: &mut CinTable) -> Result
         }
         "%space_style" => {
             table.space_style = rest.parse::<u8>().ok();
+        }
+        "%endkey" => {
+            table.endkey = rest.chars().collect();
         }
         // Other directives (%gen_inp, %encoding, %keep_key_case, ...) are ignored
         _ => {}

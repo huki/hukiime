@@ -24,6 +24,9 @@ async fn main() -> anyhow::Result<()> {
     if !table.selkey.is_empty() {
         config.selection.selkeys = table.selkey.clone();
     }
+    if !table.endkey.is_empty() {
+        config.selection.endkeys = table.endkey.clone();
+    }
     if let Some(space_style) = table.space_style {
         config.selection.space_is_index0 = space_style == 1;
     }

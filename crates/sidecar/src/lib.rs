@@ -56,6 +56,8 @@ pub struct SelectionConfig {
     /// true  = space selects index 0, selkeys[0] selects index 1
     /// false = selkeys[0] selects index 0 (conventional IME behavior)
     pub space_is_index0: bool,
+    /// End keys — pressing these commits index 0 immediately
+    pub endkeys: Vec<char>,
 }
 
 /// Commit behavior configuration
@@ -102,6 +104,7 @@ impl Default for SelectionConfig {
         Self {
             selkeys: vec!['\'', '[', ']', '-', '\\', '"', '{', '}', '_'],
             space_is_index0: false,
+            endkeys: vec![],
         }
     }
 }

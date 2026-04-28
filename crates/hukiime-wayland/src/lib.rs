@@ -168,9 +168,13 @@ impl CandidateWindow {
         let mut text = String::new();
         for (i, cand) in self.current_candidates.iter().take(10).enumerate() {
             if i > 0 { text.push(' '); }
-            if i == 0 {
-                text.push('\u{2423}');
-            } else if let Some(sel) = self.selkeys.get(i - 1) {
+            if i == 0 && self.space_is_index0 {
+                text.push('\u{2423}'); // space selects index 0
+            } else if i == 0 && !self.space_is_index0 {
+                if let Some(sel) = self.selkeys.get(0) {
+                    text.push(*sel);
+                }
+            } else if let Some(sel) = self.selkeys.get(if self.space_is_index0 { i - 1 } else { i }) {
                 text.push(*sel);
             }
             text.push_str(cand);
@@ -257,14 +261,15 @@ impl CandidateWindow {
             if i > 0 {
                 text.push(' ');
             }
-            if i == 0 {
+            if i == 0 && self.space_is_index0 {
                 text.push_str("\u{2423}");
-            } else if let Some(sel) = self.selkeys.get(i - 1) {
+            } else if i == 0 && !self.space_is_index0 {
+                if let Some(sel) = self.selkeys.get(0) { text.push(*sel); }
+            } else if let Some(sel) = self.selkeys.get(if self.space_is_index0 { i - 1 } else { i }) {
                 text.push(*sel);
             }
             text.push_str(cand);
         }
-        eprintln!("=== 候選字視窗 ===\n{}\n===================", text);
     }
 }
 
@@ -485,7 +490,6 @@ impl Dispatch<zwp_input_method_keyboard_grab_v2::ZwpInputMethodKeyboardGrabV2, (
                 ..
             } => {
                 let pressed = key_state == WEnum::Value(wl_keyboard::KeyState::Pressed);
-                if pressed { eprintln!("raw key={}", key); }
 
                 if !state.active {
                     return;
@@ -801,7 +805,6 @@ pub fn run() -> anyhow::Result<()> {
         let pending_forward: Vec<(u32, u32, u32, u32)> = state.pending_forward.drain(..).collect();
         for (time, key, key_state, mods) in &pending_forward {
             if let Some(vk) = &state.vk {
-                eprintln!("vk.key: key={} state={} mods={:#x}", key, key_state, mods);
                 vk.modifiers(*mods, 0, 0, 0);
                 vk.key(*time, *key, *key_state);
             }
