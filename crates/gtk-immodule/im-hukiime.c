@@ -23,8 +23,9 @@ candidate_window_ensure (void)
     gtk_window_set_skip_taskbar_hint (GTK_WINDOW (g_candidate_window), TRUE);
     gtk_window_set_skip_pager_hint   (GTK_WINDOW (g_candidate_window), TRUE);
     gtk_window_set_keep_above        (GTK_WINDOW (g_candidate_window), TRUE);
+    gtk_window_set_accept_focus     (GTK_WINDOW (g_candidate_window), FALSE);
+    gtk_window_set_focus_on_map     (GTK_WINDOW (g_candidate_window), FALSE);
 
-    /* 黑底 */
     GtkCssProvider *css = gtk_css_provider_new ();
     gtk_css_provider_load_from_data (css,
         "window { background-color: rgba(0,0,0,0.85); border-radius: 4px; padding: 4px; }"
@@ -41,21 +42,40 @@ candidate_window_ensure (void)
 }
 
 static void
-candidate_window_show (const gchar *text)
+candidate_window_show (const gchar *text, gint cursor_x, gint cursor_y, gint cursor_h)
 {
     candidate_window_ensure ();
     gtk_label_set_text (GTK_LABEL (g_candidate_label), text);
     gtk_widget_show_all (g_candidate_window);
 
-    /* 放在螢幕右下角（之後可改成跟著游標） */
-    GdkScreen *screen = gdk_screen_get_default ();
-    gint sw = gdk_screen_get_width  (screen);
-    gint sh = gdk_screen_get_height (screen);
     GtkRequisition req;
     gtk_widget_get_preferred_size (g_candidate_window, NULL, &req);
-    gtk_window_move (GTK_WINDOW (g_candidate_window),
-                     (sw - req.width)  / 2,
-                     sh - req.height - 48);
+
+    GdkDisplay *display = gdk_display_get_default ();
+    GdkMonitor *monitor = gdk_display_get_monitor_at_point (display, cursor_x, cursor_y);
+    if (!monitor) monitor = gdk_display_get_primary_monitor (display);
+    GdkRectangle monitor_geo = {0, 0, 1920, 1080};
+    if (monitor) gdk_monitor_get_geometry (monitor, &monitor_geo);
+    gint sw = monitor_geo.x + monitor_geo.width;
+    gint sh = monitor_geo.y + monitor_geo.height;
+
+    /* 預設在游標下方 */
+    gint wx = cursor_x;
+    gint wy = cursor_y + cursor_h + 4;
+
+    /* 超出右邊界：往左移 */
+    if (wx + req.width > sw)
+        wx = sw - req.width - 4;
+    if (wx < 0)
+        wx = 0;
+
+    /* 超出下邊界：改到游標上方 */
+    if (wy + req.height > sh)
+        wy = cursor_y - req.height - 4;
+    if (wy < 0)
+        wy = 0;
+
+    gtk_window_move (GTK_WINDOW (g_candidate_window), wx, wy);
 }
 
 static void
@@ -76,9 +96,12 @@ struct _HukiimeIMContext {
     int sockfd;
     gboolean connected;
     gchar *preedit;
-    gchar selkeys[32];      /* 從 daemon 收到的 selkeys */
+    gchar selkeys[32];
     gboolean space_is_index0;
     gboolean shift_pending;
+    GdkWindow   *client_window;    /* 由 set_client_window 設定 */
+    GdkRectangle cursor_area;      /* 游標位置（螢幕座標） */
+    gboolean has_cursor_area;      /* cursor_area 是否有效 */
 };
 
 struct _HukiimeIMContextClass
@@ -94,6 +117,8 @@ static gboolean hukiime_im_context_filter_keypress(GtkIMContext *ctx, GdkEventKe
 static void hukiime_im_context_focus_in(GtkIMContext *ctx);
 static void hukiime_im_context_focus_out(GtkIMContext *ctx);
 static void hukiime_im_context_reset(GtkIMContext *ctx);
+static void hukiime_im_context_set_client_window(GtkIMContext *ctx, GdkWindow *window);
+static void hukiime_im_context_set_cursor_location(GtkIMContext *ctx, GdkRectangle *area);
 static void hukiime_im_context_get_preedit_string(GtkIMContext *ctx,
                                                   gchar **str, PangoAttrList **attrs, gint *cursor_pos);
 static void handle_response(HukiimeIMContext *ctx, const gchar *json);
@@ -105,11 +130,13 @@ static void hukiime_im_context_class_init(HukiimeIMContextClass *klass)
     GtkIMContextClass *im_class = GTK_IM_CONTEXT_CLASS(klass);
     GObjectClass *obj_class = G_OBJECT_CLASS(klass);
     obj_class->finalize = hukiime_im_context_finalize;
-    im_class->filter_keypress = hukiime_im_context_filter_keypress;
-    im_class->focus_in = hukiime_im_context_focus_in;
-    im_class->focus_out = hukiime_im_context_focus_out;
-    im_class->reset = hukiime_im_context_reset;
-    im_class->get_preedit_string = hukiime_im_context_get_preedit_string;
+    im_class->filter_keypress      = hukiime_im_context_filter_keypress;
+    im_class->focus_in             = hukiime_im_context_focus_in;
+    im_class->focus_out            = hukiime_im_context_focus_out;
+    im_class->reset                = hukiime_im_context_reset;
+    im_class->set_client_window    = hukiime_im_context_set_client_window;
+    im_class->set_cursor_location  = hukiime_im_context_set_cursor_location;
+    im_class->get_preedit_string   = hukiime_im_context_get_preedit_string;
 }
 
 static void hukiime_im_context_class_finalize(HukiimeIMContextClass *klass)
@@ -156,7 +183,6 @@ static void disconnect_from_daemon(HukiimeIMContext *ctx)
     ctx->connected = FALSE;
 }
 
-/* 送訊息並讀一行回應，回傳需要 g_free */
 static gchar *send_message(HukiimeIMContext *ctx, const gchar *json)
 {
     if (!ctx->connected)
@@ -179,12 +205,9 @@ static gchar *send_message(HukiimeIMContext *ctx, const gchar *json)
             return NULL;
     }
 
-    /* 設定讀取 timeout 200ms */
     struct timeval tv = {0, 200000};
     setsockopt(ctx->sockfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
-    /* 讀所有回應直到 timeout */
-    GString *all_responses = g_string_new(NULL);
     GString *line = g_string_new(NULL);
     char ch;
     ssize_t n;
@@ -195,7 +218,6 @@ static gchar *send_message(HukiimeIMContext *ctx, const gchar *json)
         {
             if (line->len > 0)
             {
-                /* 處理這行回應 */
                 handle_response(ctx, line->str);
                 g_string_assign(line, "");
             }
@@ -205,15 +227,11 @@ static gchar *send_message(HukiimeIMContext *ctx, const gchar *json)
             g_string_append_c(line, ch);
         }
     }
-    /* 處理最後沒有換行的殘留 */
     if (line->len > 0)
-    {
         handle_response(ctx, line->str);
-    }
-    g_string_free(line, TRUE);
-    g_string_free(all_responses, TRUE);
 
-    return NULL; /* 已在迴圈裡直接 handle，不需要回傳 */
+    g_string_free(line, TRUE);
+    return NULL;
 }
 
 static void handle_response(HukiimeIMContext *ctx, const gchar *json)
@@ -221,14 +239,12 @@ static void handle_response(HukiimeIMContext *ctx, const gchar *json)
     if (!json || json[0] == '\0')
         return;
 
-    /* 判斷 type */
     if (strstr(json, "\"type\":\"commit\""))
     {
         const gchar *p = strstr(json, "\"text\":\"");
         if (p)
         {
             p += 8;
-            /* 處理 unicode escape，例如 \u201d */
             GString *text = g_string_new(NULL);
             while (*p && *p != '"')
             {
@@ -239,12 +255,9 @@ static void handle_response(HukiimeIMContext *ctx, const gchar *json)
                     {
                         uc <<= 4;
                         char c = p[i];
-                        if (c >= '0' && c <= '9')
-                            uc += c - '0';
-                        else if (c >= 'a' && c <= 'f')
-                            uc += c - 'a' + 10;
-                        else if (c >= 'A' && c <= 'F')
-                            uc += c - 'A' + 10;
+                        if (c >= '0' && c <= '9')      uc += c - '0';
+                        else if (c >= 'a' && c <= 'f') uc += c - 'a' + 10;
+                        else if (c >= 'A' && c <= 'F') uc += c - 'A' + 10;
                     }
                     gchar utf8[7];
                     gint len = g_unichar_to_utf8(uc, utf8);
@@ -252,20 +265,46 @@ static void handle_response(HukiimeIMContext *ctx, const gchar *json)
                     g_string_append(text, utf8);
                     p += 6;
                 }
-                else if (p[0] == '\\' && p[1] == 'n')
+                else
                 {
-                    g_string_append_c(text, '\n');
-                    p += 2;
+                    g_string_append_c(text, *p);
+                    p++;
                 }
-                else if (p[0] == '\\' && p[1] == '"')
+            }
+            g_signal_emit_by_name(ctx, "commit", text->str);
+            g_string_free(text, TRUE);
+        }
+        g_free(ctx->preedit);
+        ctx->preedit = g_strdup("");
+        g_signal_emit_by_name(ctx, "preedit-changed");
+        candidate_window_hide();
+    }
+    else if (strstr(json, "\"type\":\"preedit\""))
+    {
+        const gchar *p = strstr(json, "\"text\":\"");
+        g_free(ctx->preedit);
+        if (p)
+        {
+            p += 8;
+            GString *text = g_string_new(NULL);
+            while (*p && *p != '"')
+            {
+                if (p[0] == '\\' && p[1] == 'u' && strlen(p) >= 6)
                 {
-                    g_string_append_c(text, '"');
-                    p += 2;
-                }
-                else if (p[0] == '\\' && p[1] == '\\')
-                {
-                    g_string_append_c(text, '\\');
-                    p += 2;
+                    gunichar uc = 0;
+                    for (int i = 2; i < 6; i++)
+                    {
+                        uc <<= 4;
+                        char c = p[i];
+                        if (c >= '0' && c <= '9')      uc += c - '0';
+                        else if (c >= 'a' && c <= 'f') uc += c - 'a' + 10;
+                        else if (c >= 'A' && c <= 'F') uc += c - 'A' + 10;
+                    }
+                    gchar utf8[7];
+                    gint len = g_unichar_to_utf8(uc, utf8);
+                    utf8[len] = '\0';
+                    g_string_append(text, utf8);
+                    p += 6;
                 }
                 else
                 {
@@ -273,55 +312,36 @@ static void handle_response(HukiimeIMContext *ctx, const gchar *json)
                     p++;
                 }
             }
-            g_free(ctx->preedit);
-            ctx->preedit = g_strdup("");
-            g_signal_emit_by_name(ctx, "preedit-changed");
-            g_signal_emit_by_name(ctx, "commit", text->str);
+            ctx->preedit = g_strdup(text->str);
             g_string_free(text, TRUE);
         }
-    }
-    else if (strstr(json, "\"type\":\"preedit\""))
-    {
-        const gchar *p = strstr(json, "\"text\":\"");
-        if (p)
+        else
         {
-            p += 8;
-            const gchar *end = strchr(p, '"');
-            if (end)
-            {
-                g_free(ctx->preedit);
-                ctx->preedit = g_strndup(p, end - p);
-                g_signal_emit_by_name(ctx, "preedit-changed");
-            }
+            ctx->preedit = g_strdup("");
         }
+        g_signal_emit_by_name(ctx, "preedit-changed");
     }
     else if (strstr(json, "\"type\":\"reset\""))
     {
         g_free(ctx->preedit);
         ctx->preedit = g_strdup("");
         g_signal_emit_by_name(ctx, "preedit-changed");
+        candidate_window_hide();
     }
     else if (strstr(json, "\"type\":\"delete_surrounding\""))
     {
-        /* 解析 offset 決定是 Backspace 還是 Delete */
         const gchar *p = strstr(json, "\"offset\":");
-        int offset = p ? atoi(p + 9) : -1;
-        if (offset < 0)
-        {
-            gtk_im_context_delete_surrounding(GTK_IM_CONTEXT(ctx), -1, 1); /* Backspace */
-        }
-        else
-        {
-            gtk_im_context_delete_surrounding(GTK_IM_CONTEXT(ctx), 0, 1); /* Delete */
-        }
+        gint offset = -1;
+        if (p) offset = atoi(p + 9);
+        gboolean result = FALSE;
+        g_signal_emit_by_name(ctx, "delete-surrounding", offset < 0 ? -1 : 0, 1, &result);
     }
     else if (strstr(json, "\"type\":\"mode_changed\""))
     {
         /* 可以在這裡更新狀態列圖示 */
-        g_printerr("hukiime: mode_changed\n");
     }
-    else if (strstr(json, "\"type\":\"config\"")) {
-        /* 解析 selkeys */
+    else if (strstr(json, "\"type\":\"config\""))
+    {
         const gchar *p = strstr(json, "\"selkeys\":[");
         if (p) {
             p += 11;
@@ -329,51 +349,54 @@ static void handle_response(HukiimeIMContext *ctx, const gchar *json)
             ctx->selkeys[0] = '\0';
             while (*p && *p != ']' && idx < 31) {
                 if (*p == '"') {
-                    p++; /* skip opening quote */
+                    p++;
                     if (*p == '\\') {
-                        p++; /* skip backslash */
-                        ctx->selkeys[idx++] = *p; /* take escaped char */
+                        p++;
+                        ctx->selkeys[idx++] = *p;
                         p++;
                     } else if (*p != '"') {
                         ctx->selkeys[idx++] = *p;
                         p++;
                     }
-                    /* skip to closing quote */
                     while (*p && *p != '"') p++;
-                    if (*p == '"') p++; /* skip closing quote */
+                    if (*p == '"') p++;
                 } else {
                     p++;
                 }
             }
             ctx->selkeys[idx] = '\0';
         }
-        /* 解析 space_is_index0 */
-        if (strstr(json, "\"space_is_index0\":true")) {
+        if (strstr(json, "\"space_is_index0\":true"))
             ctx->space_is_index0 = TRUE;
-        } else if (strstr(json, "\"space_is_index0\":false")) {
+        else if (strstr(json, "\"space_is_index0\":false"))
             ctx->space_is_index0 = FALSE;
-        }
     }
-    else if (strstr(json, "\"type\":\"show_candidates\"")) {
-        /* 解析 candidates 陣列，組成顯示文字 */
-        const gchar *selkeys = ctx->selkeys;  /* from cin file selkey */
-        GString *text = g_string_new (NULL);
-        const gchar *p = strstr (json, "\"candidates\":[");
+    else if (strstr(json, "\"type\":\"show_candidates\""))
+    {
+        const gchar *selkeys = ctx->selkeys;
+        GString *text = g_string_new(NULL);
+        const gchar *p = strstr(json, "\"candidates\":[");
         if (p) {
-            p += 14; /* 跳過 "candidates":[ */
+            p += 14;
             int idx = 0;
             while (*p && *p != ']' && idx < 10) {
                 if (*p == '"') {
                     p++;
-                    const gchar *end = strchr (p, '"');
+                    const gchar *end = strchr(p, '"');
                     if (!end) break;
-                    if (idx > 0) g_string_append_c (text, ' ');
-                    if (idx == 0) {
-                        g_string_append (text, "\xe2\x90\xa3"); /* ␣ UTF-8 */
-                    } else if (idx - 1 < (int)strlen (selkeys)) {
-                        g_string_append_c (text, selkeys[idx - 1]);
+                    if (idx > 0) g_string_append_c(text, ' ');
+                    /* selkey 顯示：space_is_index0=true 時第一個顯示 ␣，否則顯示 selkeys[0] */
+                    if (idx == 0 && ctx->space_is_index0) {
+                        g_string_append(text, "\xe2\x90\xa3"); /* ␣ */
+                    } else if (idx == 0 && !ctx->space_is_index0) {
+                        if (strlen(selkeys) > 0)
+                            g_string_append_c(text, selkeys[0]);
+                    } else {
+                        int sk_idx = ctx->space_is_index0 ? idx - 1 : idx;
+                        if (sk_idx < (int)strlen(selkeys))
+                            g_string_append_c(text, selkeys[sk_idx]);
                     }
-                    g_string_append_len (text, p, end - p);
+                    g_string_append_len(text, p, end - p);
                     p = end + 1;
                     idx++;
                 } else {
@@ -381,47 +404,107 @@ static void handle_response(HukiimeIMContext *ctx, const gchar *json)
                 }
             }
         }
-        if (text->len > 0)
-            candidate_window_show (text->str);
-        else
-            candidate_window_hide ();
-        g_string_free (text, TRUE);
-    /* show_candidates end */
-}
+        if (text->len > 0) {
+            gint cx = 0, cy = 0, ch = 20;
+            if (ctx->has_cursor_area) {
+                cx = ctx->cursor_area.x;
+                cy = ctx->cursor_area.y;
+                ch = ctx->cursor_area.height;
+            }
+            candidate_window_show(text->str, cx, cy, ch);
+        } else {
+            candidate_window_hide();
+        }
+        g_string_free(text, TRUE);
+    }
 }
 
-static void hukiime_im_context_init(HukiimeIMContext *ctx) {
+static void hukiime_im_context_init(HukiimeIMContext *ctx)
+{
     ctx->sockfd = -1;
     ctx->connected = FALSE;
     ctx->preedit = g_strdup("");
     strncpy(ctx->selkeys, "'[]-\\\"{}_ ", sizeof(ctx->selkeys) - 1);
     ctx->space_is_index0 = TRUE;
     ctx->shift_pending = FALSE;
+    ctx->client_window = NULL;
+    memset(&ctx->cursor_area, 0, sizeof(ctx->cursor_area));
+    ctx->has_cursor_area = FALSE;
 }
 
 static void hukiime_im_context_finalize(GObject *obj)
 {
     HukiimeIMContext *ctx = HUKIIME_IM_CONTEXT(obj);
     disconnect_from_daemon(ctx);
+    if (ctx->client_window) { g_object_unref(ctx->client_window); ctx->client_window = NULL; }
     g_free(ctx->preedit);
     G_OBJECT_CLASS(hukiime_im_context_parent_class)->finalize(obj);
+}
+
+static void hukiime_im_context_set_client_window(GtkIMContext *im_ctx, GdkWindow *window)
+{
+    HukiimeIMContext *ctx = HUKIIME_IM_CONTEXT(im_ctx);
+    if (ctx->client_window) g_object_unref(ctx->client_window);
+    ctx->client_window = window ? g_object_ref(window) : NULL;
+}
+
+static void hukiime_im_context_set_cursor_location(GtkIMContext *im_ctx, GdkRectangle *area)
+{
+    HukiimeIMContext *ctx = HUKIIME_IM_CONTEXT(im_ctx);
+    if (!area) return;
+
+    /* area 是 widget 相對座標，需要轉成螢幕座標 */
+    GdkWindow *gdk_window = HUKIIME_IM_CONTEXT(im_ctx)->client_window;
+
+    if (gdk_window) {
+        gint root_x = 0, root_y = 0;
+        gdk_window_get_root_coords(gdk_window, area->x, area->y, &root_x, &root_y);
+        ctx->cursor_area.x      = root_x;
+        ctx->cursor_area.y      = root_y;
+        ctx->cursor_area.width  = area->width;
+        ctx->cursor_area.height = area->height;
+    } else {
+        ctx->cursor_area = *area;
+    }
+    ctx->has_cursor_area = TRUE;
+
+    /* 如果候選視窗已開著，立刻移動 */
+    if (g_candidate_window && gtk_widget_is_visible(g_candidate_window)) {
+        GtkRequisition req;
+        gtk_widget_get_preferred_size(g_candidate_window, NULL, &req);
+
+        GdkDisplay *display = gdk_display_get_default();
+        GdkMonitor *monitor = gdk_display_get_monitor_at_point(display, ctx->cursor_area.x, ctx->cursor_area.y);
+        if (!monitor) monitor = gdk_display_get_primary_monitor(display);
+        GdkRectangle monitor_geo = {0, 0, 1920, 1080};
+        if (monitor) gdk_monitor_get_geometry(monitor, &monitor_geo);
+        gint sw = monitor_geo.x + monitor_geo.width;
+        gint sh = monitor_geo.y + monitor_geo.height;
+
+        gint wx = ctx->cursor_area.x;
+        gint wy = ctx->cursor_area.y + ctx->cursor_area.height + 4;
+
+        if (wx + req.width > sw) wx = sw - req.width - 4;
+        if (wx < 0) wx = 0;
+        if (wy + req.height > sh) wy = ctx->cursor_area.y - req.height - 4;
+        if (wy < 0) wy = 0;
+
+        gtk_window_move(GTK_WINDOW(g_candidate_window), wx, wy);
+    }
 }
 
 static void hukiime_im_context_focus_in(GtkIMContext *im_ctx)
 {
     HukiimeIMContext *ctx = HUKIIME_IM_CONTEXT(im_ctx);
     connect_to_daemon(ctx);
-    gchar *resp = send_message(ctx, "{\"type\":\"activate\"}");
-    handle_response(ctx, resp);
-    g_free(resp);
+    send_message(ctx, "{\"type\":\"activate\"}");
 }
 
 static void hukiime_im_context_focus_out(GtkIMContext *im_ctx)
 {
     HukiimeIMContext *ctx = HUKIIME_IM_CONTEXT(im_ctx);
-    gchar *resp = send_message(ctx, "{\"type\":\"deactivate\"}");
-    handle_response(ctx, resp);
-    g_free(resp);
+    send_message(ctx, "{\"type\":\"deactivate\"}");
+    candidate_window_hide();
     disconnect_from_daemon(ctx);
 }
 
@@ -431,6 +514,7 @@ static void hukiime_im_context_reset(GtkIMContext *im_ctx)
     g_free(ctx->preedit);
     ctx->preedit = g_strdup("");
     g_signal_emit_by_name(ctx, "preedit-changed");
+    candidate_window_hide();
 }
 
 static void hukiime_im_context_get_preedit_string(
@@ -449,7 +533,7 @@ static void hukiime_im_context_get_preedit_string(
         {
             PangoAttribute *attr = pango_attr_underline_new(PANGO_UNDERLINE_SINGLE);
             attr->start_index = 0;
-            attr->end_index = strlen(ctx->preedit);
+            attr->end_index   = strlen(ctx->preedit);
             pango_attr_list_insert(*attrs, attr);
         }
     }
@@ -462,16 +546,15 @@ static gboolean hukiime_im_context_filter_keypress(
     GdkEventKey *event)
 {
     HukiimeIMContext *ctx = HUKIIME_IM_CONTEXT(im_ctx);
-    gboolean is_shift_key = (event->keyval == GDK_KEY_Shift_L || event->keyval == GDK_KEY_Shift_R);
+    gboolean is_shift_key = (event->keyval == GDK_KEY_Shift_L ||
+                             event->keyval == GDK_KEY_Shift_R);
 
     if (event->type == GDK_KEY_RELEASE) {
         if (is_shift_key && ctx->shift_pending) {
-            /* Lone Shift tap: toggle mode */
             ctx->shift_pending = FALSE;
-            gchar *resp = send_message(ctx,
+            send_message(ctx,
                 "{\"type\":\"key_event\",\"key\":\"\\u0000\","
                 "\"modifiers\":{\"ctrl\":false,\"shift\":true,\"alt\":false}}");
-            if (resp) { handle_response(ctx, resp); g_free(resp); }
             return TRUE;
         }
         ctx->shift_pending = FALSE;
@@ -485,52 +568,46 @@ static gboolean hukiime_im_context_filter_keypress(
     gchar key_char = '\0';
     gboolean should_handle = TRUE;
 
-    if (keyval == GDK_KEY_space)
-        key_char = ' ';
-    else if (keyval == GDK_KEY_BackSpace)
-        key_char = '\x08';
-    else if (keyval == GDK_KEY_Escape)
-        key_char = '\x1b';
+    gboolean ctrl = (event->state & GDK_CONTROL_MASK) != 0;
+    gboolean alt  = (event->state & GDK_MOD1_MASK)    != 0;
+
+    /* Ctrl/Alt 組合直接穿透 */
+    if (ctrl || alt) return FALSE;
+
+    if      (keyval == GDK_KEY_space)                          key_char = ' ';
+    else if (keyval == GDK_KEY_BackSpace)                      key_char = '\x08';
+    else if (keyval == GDK_KEY_Escape)                         key_char = '\x1b';
+    else if (keyval == GDK_KEY_Return || keyval == GDK_KEY_KP_Enter)
+                                                               key_char = '\n';
+    else if (keyval == GDK_KEY_Delete)                         key_char = '\x7f';
     else if (keyval == GDK_KEY_Page_Up) {
-        gchar *resp = send_message(ctx, "{\"type\":\"page_up\"}");
-        if (resp) { handle_response(ctx, resp); g_free(resp); }
+        send_message(ctx, "{\"type\":\"page_up\"}");
         return TRUE;
     }
     else if (keyval == GDK_KEY_Page_Down) {
-        gchar *resp = send_message(ctx, "{\"type\":\"page_down\"}");
-        if (resp) { handle_response(ctx, resp); g_free(resp); }
+        send_message(ctx, "{\"type\":\"page_down\"}");
         return TRUE;
     }
-    else if (keyval == GDK_KEY_Return || keyval == GDK_KEY_KP_Enter)
-        key_char = '\n';
     else if (is_shift_key) {
         ctx->shift_pending = TRUE;
-        return FALSE;  /* Don't consume, let app see Shift */
+        return FALSE;
     }
     else if (keyval >= GDK_KEY_space && keyval <= GDK_KEY_asciitilde)
         key_char = (gchar)keyval;
     else
-    {
         should_handle = FALSE;
-    }
 
-    if (!should_handle)
-        return FALSE;
+    if (!should_handle) return FALSE;
 
-    /* Non-shift key cancels shift tap */
     if (!is_shift_key) ctx->shift_pending = FALSE;
-    gboolean ctrl = (event->state & GDK_CONTROL_MASK) != 0;
+
     gboolean shift = (event->state & GDK_SHIFT_MASK) != 0;
-    gboolean alt = (event->state & GDK_MOD1_MASK) != 0;
-    gboolean is_shift_only = (keyval == GDK_KEY_Shift_L || keyval == GDK_KEY_Shift_R);
 
     gchar *json = g_strdup_printf(
         "{\"type\":\"key_event\",\"key\":\"\\u%04x\","
-        "\"modifiers\":{\"ctrl\":%s,\"shift\":%s,\"alt\":%s}}",
+        "\"modifiers\":{\"ctrl\":false,\"shift\":%s,\"alt\":false}}",
         (unsigned int)(unsigned char)key_char,
-        ctrl ? "true" : "false",
-        (shift || is_shift_only) ? "true" : "false",
-        alt ? "true" : "false");
+        shift ? "true" : "false");
 
     send_message(ctx, json);
     g_free(json);
@@ -557,7 +634,7 @@ G_MODULE_EXPORT void im_module_exit(void) {}
 G_MODULE_EXPORT void im_module_list(
     const GtkIMContextInfo ***contexts, int *n_contexts)
 {
-    *contexts = info_list;
+    *contexts  = info_list;
     *n_contexts = G_N_ELEMENTS(info_list);
 }
 
