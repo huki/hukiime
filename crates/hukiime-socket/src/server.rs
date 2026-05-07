@@ -274,11 +274,21 @@ fn process_message(msg: ClientMessage, state: &Arc<Mutex<ServerState>>) -> Vec<S
                             offset: -1,
                             nchars: 1,
                         }]
+                    } else if !has_buffer && !matches!(key, '\x08' | '\n' | '\x1b' | '\x7f' | ' ' | '\x00') {
+                        // Non-root key pressed with empty buffer in Chinese mode → commit as-is
+                        vec![ServerMessage::Commit { text: key.to_string() }]
                     } else {
                         vec![ServerMessage::Reset]
                     }
                 }
-                ImeOutput::None => vec![ServerMessage::None],
+                ImeOutput::None => {
+                    // Non-root, non-selkey key with empty buffer → commit as-is
+                    if !has_buffer && !matches!(key, '\x08' | '\n' | '\x1b' | '\x7f' | ' ' | '\x00') {
+                        vec![ServerMessage::Commit { text: key.to_string() }]
+                    } else {
+                        vec![ServerMessage::None]
+                    }
+                }
             }
         }
         ClientMessage::PageUp => {
