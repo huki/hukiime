@@ -12,7 +12,7 @@ use std::{
 async fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
-        eprintln!("用法：hukiimed <path/to/input.cin> <path/to/input.toml>");
+        eprintln!("usage: hukiimed <path/to/input.cin> <path/to/input.toml>");
         std::process::exit(1);
     }
 

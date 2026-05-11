@@ -154,25 +154,25 @@ fn main() {
     c.press('.');
     c.press('\'');
 
-    println!("\n--- test 12: type 陳念鈞 ---");
+    println!("\n--- test 12: three-character sequence ---");
     c.activate();
 
-    // 陳: pd + space to select first candidate
+    // first char: p+d, space to open candidates, space to select index 0
     c.press('p');
     c.press('d');
     c.press(' ');   // ShowCandidates ["陳","阳"]
-    c.press(' ');   // space selects index 0 → Commit "陳"
+    c.press(' ');   // select index 0
 
-    // 念: abz, three keys
+    // second char: a+b+z, three-key sequence → auto-commit
     c.press('a');
     c.press('b');
     c.press('z');
 
-    // 鈞: 0b. + ' selects index 1
+    // third char: 0+b+., then ' to select index 1
     c.press('0');
     c.press('b');
     c.press('.');   // ShowCandidates ["釣","鈞","钓","钧"]
-    c.press('\'');  // select index 1 → Commit "鈞"
+    c.press('\'');  // select index 1
 
     println!("\n=== tests done ===");
 }

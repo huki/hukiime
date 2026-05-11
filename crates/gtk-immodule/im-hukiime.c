@@ -9,7 +9,7 @@
 #include <stdlib.h>
 #include <fcntl.h>
 
-/* ── 全域候選字視窗 ──────────────────────────────────── */
+/* ── global candidate window ─────────────────────────── */
 static GtkWidget *g_candidate_window = NULL;
 static GtkWidget *g_candidate_label  = NULL;
 
@@ -59,17 +59,14 @@ candidate_window_show (const gchar *text, gint cursor_x, gint cursor_y, gint cur
     gint sw = monitor_geo.x + monitor_geo.width;
     gint sh = monitor_geo.y + monitor_geo.height;
 
-    /* 預設在游標下方 */
     gint wx = cursor_x;
     gint wy = cursor_y + cursor_h + 4;
 
-    /* 超出右邊界：往左移 */
     if (wx + req.width > sw)
         wx = sw - req.width - 4;
     if (wx < 0)
         wx = 0;
 
-    /* 超出下邊界：改到游標上方 */
     if (wy + req.height > sh)
         wy = cursor_y - req.height - 4;
     if (wy < 0)
@@ -99,9 +96,9 @@ struct _HukiimeIMContext {
     gchar selkeys[32];
     gboolean space_is_index0;
     gboolean shift_pending;
-    GdkWindow   *client_window;    /* 由 set_client_window 設定 */
-    GdkRectangle cursor_area;      /* 游標位置（螢幕座標） */
-    gboolean has_cursor_area;      /* cursor_area 是否有效 */
+    GdkWindow   *client_window;
+    GdkRectangle cursor_area;      /* screen coordinates */
+    gboolean has_cursor_area;
 };
 
 struct _HukiimeIMContextClass
@@ -338,7 +335,6 @@ static void handle_response(HukiimeIMContext *ctx, const gchar *json)
     }
     else if (strstr(json, "\"type\":\"mode_changed\""))
     {
-        /* 可以在這裡更新狀態列圖示 */
     }
     else if (strstr(json, "\"type\":\"config\""))
     {
@@ -385,7 +381,7 @@ static void handle_response(HukiimeIMContext *ctx, const gchar *json)
                     const gchar *end = strchr(p, '"');
                     if (!end) break;
                     if (idx > 0) g_string_append_c(text, ' ');
-                    /* selkey 顯示：space_is_index0=true 時第一個顯示 ␣，否則顯示 selkeys[0] */
+                    /* first slot: ␣ if space_is_index0, else selkeys[0] */
                     if (idx == 0 && ctx->space_is_index0) {
                         g_string_append(text, "\xe2\x90\xa3"); /* ␣ */
                     } else if (idx == 0 && !ctx->space_is_index0) {
@@ -453,7 +449,7 @@ static void hukiime_im_context_set_cursor_location(GtkIMContext *im_ctx, GdkRect
     HukiimeIMContext *ctx = HUKIIME_IM_CONTEXT(im_ctx);
     if (!area) return;
 
-    /* area 是 widget 相對座標，需要轉成螢幕座標 */
+    /* convert widget-relative coords to screen coords */
     GdkWindow *gdk_window = HUKIIME_IM_CONTEXT(im_ctx)->client_window;
 
     if (gdk_window) {
@@ -468,7 +464,7 @@ static void hukiime_im_context_set_cursor_location(GtkIMContext *im_ctx, GdkRect
     }
     ctx->has_cursor_area = TRUE;
 
-    /* 如果候選視窗已開著，立刻移動 */
+    /* if candidate window is visible, reposition it immediately */
     if (g_candidate_window && gtk_widget_is_visible(g_candidate_window)) {
         GtkRequisition req;
         gtk_widget_get_preferred_size(g_candidate_window, NULL, &req);
@@ -571,7 +567,7 @@ static gboolean hukiime_im_context_filter_keypress(
     gboolean ctrl = (event->state & GDK_CONTROL_MASK) != 0;
     gboolean alt  = (event->state & GDK_MOD1_MASK)    != 0;
 
-    /* Ctrl/Alt 組合直接穿透 */
+    /* Ctrl/Alt combos pass through */
     if (ctrl || alt) return FALSE;
 
     if      (keyval == GDK_KEY_space)                          key_char = ' ';
@@ -616,7 +612,7 @@ static gboolean hukiime_im_context_filter_keypress(
 
 static const GtkIMContextInfo hukiime_info = {
     "hukiime",
-    "虎崎輸入法",
+    "Hukiime IME",
     "hukiime",
     "",
     "zh_TW:zh:*",

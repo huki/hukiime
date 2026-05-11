@@ -1,5 +1,4 @@
 pub mod text_input_v3 {
-    use wayland_backend;
     use wayland_client;
     use wayland_client::protocol::*;
     pub mod __interfaces {
@@ -70,9 +69,6 @@ use wayland_client::{
     Connection, Dispatch, QueueHandle, WEnum,
 };
 
-use std::cell::RefCell;
-use std::rc::Rc;
-
 pub struct SocketClient {
     writer: UnixStream,
     reader: BufReader<UnixStream>,
@@ -119,7 +115,7 @@ impl SocketClient {
     }
 }
 
-pub(crate) struct CandidateWindow {
+pub struct CandidateWindow {
     current_candidates: Vec<String>,
     visible: bool,
     surface: Option<wl_surface::WlSurface>,
@@ -143,8 +139,6 @@ impl CandidateWindow {
         self.selkeys = selkeys;
         self.space_is_index0 = space_is_index0;
     }
-    const SELKEYS: [&'static str; 9] = ["'", "[", "]", "-", "\\", "\"", "{", "}", "_"];
-
     fn create_popup(
         &mut self,
         compositor: &wl_compositor::WlCompositor,
@@ -198,12 +192,12 @@ impl CandidateWindow {
         }
         cairo_surface.flush();
 
-        let data = cairo_surface.data().expect("無法取得 cairo data");
+        let data = cairo_surface.data().expect("failed to get cairo surface data");
 
         use std::os::unix::io::AsFd;
         use std::io::Write;
-        let mut tmp = tempfile::tempfile().expect("無法建 tempfile");
-        tmp.write_all(&data).expect("寫入 tempfile 失敗");
+        let mut tmp = tempfile::tempfile().expect("failed to create tempfile");
+        tmp.write_all(&data).expect("failed to write tempfile");
 
         let pool = shm.create_pool(tmp.as_fd(), size as i32, qh, ());
         let buffer = pool.create_buffer(
@@ -227,15 +221,12 @@ impl CandidateWindow {
     ) {
         self.current_candidates = candidates;
         self.visible = true;
-        self.print_log();
 
         if self.popup.is_none() {
-            // 第一次：建 popup + 畫
             if let (Some(c), Some(s), Some(i)) = (compositor, shm, im) {
                 self.create_popup(c, s, i, qh);
             }
         } else {
-            // 已存在：重畫
             if let Some(s) = shm {
                 self.draw(s, qh);
             }
@@ -252,25 +243,6 @@ impl CandidateWindow {
         }
     }
 
-    fn print_log(&self) {
-        if !self.visible || self.current_candidates.is_empty() {
-            return;
-        }
-        let mut text = String::new();
-        for (i, cand) in self.current_candidates.iter().take(10).enumerate() {
-            if i > 0 {
-                text.push(' ');
-            }
-            if i == 0 && self.space_is_index0 {
-                text.push_str("\u{2423}");
-            } else if i == 0 && !self.space_is_index0 {
-                if let Some(sel) = self.selkeys.get(0) { text.push(*sel); }
-            } else if let Some(sel) = self.selkeys.get(if self.space_is_index0 { i - 1 } else { i }) {
-                text.push(*sel);
-            }
-            text.push_str(cand);
-        }
-    }
 }
 
 pub struct ImeState {
@@ -285,29 +257,23 @@ pub struct ImeState {
     pub ctrl_pressed: bool,
     pub shift_pressed: bool,
     pub alt_pressed: bool,
-    pub mods_locked: u32,   // caps lock etc.
+    pub mods_locked: u32,
     pub mods_latched: u32,
     pub mods_group: u32,
-    pub shift_pending: bool, // Shift 按下但尚未確認是 tap 還是 modifier
-    pub composing: bool,  // 是否正在組字（有 buffer）
-    pub chinese_mode: bool, // 中文模式
-    pub keys_down: std::collections::HashSet<u32>, // 偵測 key repeat 用
-    pub forwarded_keys: std::collections::HashSet<u32>, // 記錄哪些鍵在初始 press 時走 vk 路徑
+    pub shift_pending: bool,
+    pub composing: bool,
+    pub chinese_mode: bool,
+    pub keys_down: std::collections::HashSet<u32>,
+    pub forwarded_keys: std::collections::HashSet<u32>,
     pub grab: Option<zwp_input_method_keyboard_grab_v2::ZwpInputMethodKeyboardGrabV2>,
     pub pending: Vec<(u32, ClientMessage)>,
     pub vk_manager: Option<ZwpVirtualKeyboardManagerV1>,
     pub vk: Option<ZwpVirtualKeyboardV1>,
     pub pending_forward: Vec<(u32, u32, u32, u32)>, // (time, key, state, mods_depressed)
-    // === 新增（候選字視窗）===
     pub candidate_window: CandidateWindow,
 }
 
 impl ImeState {
-    pub fn switching_chinese_mode(&self) -> bool {
-        // 從 socket 的 ModeChanged 更新，預設 true
-        self.chinese_mode
-    }
-
     pub fn new() -> Self {
         Self {
             socket: SocketClient::connect().ok(),
@@ -398,7 +364,6 @@ impl Dispatch<zwp_input_method_v2::ZwpInputMethodV2, ()> for ImeState {
     ) {
         match event {
             zwp_input_method_v2::Event::Activate => {
-                eprintln!("=== Activate ===");
                 state.active = true;
                 state.composing = false;
                 state.keys_down.clear();
@@ -409,7 +374,6 @@ impl Dispatch<zwp_input_method_v2::ZwpInputMethodV2, ()> for ImeState {
                 state.pending.push((0, ClientMessage::Activate));
             }
             zwp_input_method_v2::Event::Deactivate => {
-                eprintln!("=== Deactivate ===");
                 state.active = false;
                 state.keys_down.clear();
                 // forwarded_keys is cleared on next Activate, not here
@@ -423,17 +387,15 @@ impl Dispatch<zwp_input_method_v2::ZwpInputMethodV2, ()> for ImeState {
                 }
             }
             zwp_input_method_v2::Event::Done => {
-                eprintln!("=== Done active={} ===", state.active);
                 if state.active && state.grab.is_none() {
                     if let Some(im) = &state.im {
-                        eprintln!("建立 keyboard grab");
                         let grab = im.grab_keyboard(qh, ());
                         state.grab = Some(grab);
                     }
                 }
             }
             zwp_input_method_v2::Event::Unavailable => {
-                eprintln!("輸入法介面不可用，可能已有其他輸入法在運行");
+                eprintln!("error: input method unavailable — another IM may already be running");
                 std::process::exit(1);
             }
             _ => {}
@@ -467,9 +429,9 @@ impl Dispatch<zwp_input_method_keyboard_grab_v2::ZwpInputMethodKeyboardGrabV2, (
                 group,
                 ..
             } => {
-                // 用 OR 邏輯：Modifiers 事件 OR keys_down 實體按鍵追蹤都可以設 true，
-                // 但只有兩者都同意「沒按」時才清 false。
-                // 防止 Modifiers 事件時序偏移把 ctrl_pressed 蓋掉。
+                // OR logic: either the Modifiers event or keys_down physical tracking can set true;
+                // only clear to false when both agree the key is not held. This prevents a late
+                // Modifiers event from overwriting ctrl_pressed that was already set by a Key event.
                 let ctrl_keys  = state.keys_down.contains(&29) || state.keys_down.contains(&97);
                 let alt_keys   = state.keys_down.contains(&56) || state.keys_down.contains(&100);
                 state.ctrl_pressed  = (mods_depressed & 0x4) != 0 || ctrl_keys;
@@ -495,18 +457,16 @@ impl Dispatch<zwp_input_method_keyboard_grab_v2::ZwpInputMethodKeyboardGrabV2, (
                     return;
                 }
 
-                // 修正 1：Ctrl/Alt 狀態從 Key 事件立即更新，不等 Modifiers 事件。
-                // Modifiers 事件在 Key 事件之後才到，若兩者在同一個 blocking_dispatch 批次，
-                // ctrl_pressed 會是舊值，導致 Ctrl+V 等組合鍵被誤判。
+                // Update Ctrl/Alt from Key events immediately rather than waiting for the Modifiers
+                // event, which arrives after Key events and may be stale within the same batch.
                 match key {
                     29 | 97  => state.ctrl_pressed = pressed, // Left/Right Ctrl
                     56 | 100 => state.alt_pressed  = pressed, // Left/Right Alt
                     _ => {}
                 }
 
-                // 修正 2：Key repeat 偵測。
-                // 鍵盤連按產生大量 Pressed 事件，若每個都送 daemon 會造成 socket 堆積。
-                // 用 keys_down 記錄目前物理按下的鍵，insert 回傳 false 代表已存在 → repeat。
+                // Detect key repeat: keys_down tracks physically held keys; insert returns false
+                // if the key is already present, meaning this is a repeat event.
                 let is_repeat = if pressed {
                     !state.keys_down.insert(key)
                 } else {
@@ -514,24 +474,22 @@ impl Dispatch<zwp_input_method_keyboard_grab_v2::ZwpInputMethodKeyboardGrabV2, (
                     false
                 };
 
-                // 修正 4：捕捉此刻的 modifier 狀態，存入 pending_forward。
-                // pending_forward 是延遲批次處理，處理時 Ctrl 可能已放開，
-                // 所以在 Key 事件當下把 mods snapshot 起來。
+                // Snapshot modifier state at event time for pending_forward. By the time the
+                // batch is processed, Ctrl may already be released, so we capture it here.
                 let cur_mods = (if state.ctrl_pressed { 0x4u32 } else { 0 })
                     | (if state.alt_pressed  { 0x8u32 } else { 0 })
                     | (if state.shift_pressed { 0x1u32 } else { 0 })
                     | state.mods_locked;
                 let is_shift_key = key == 42 || key == 54;
 
-                // Shift tap detection：其他鍵任何事件（含 repeat）都取消 pending
+                // Any non-Shift press (including repeat) cancels a pending Shift tap.
                 if pressed && !is_shift_key {
                     state.shift_pending = false;
                 }
 
-                // ── 黏著路由（sticky routing）──────────────────────────────
-                // 按鍵在初始 press 時決定走 vk 還是 daemon；後續 repeat/release 沿用同一決定。
-                // 這樣就算 Ctrl 先放開，A 的 repeat 仍然走 vk，不會漏送 daemon。
-                // Shift 鍵排除在外（由下面的 tap detection 處理）。
+                // Sticky routing: routing decision (vk vs daemon) is made at initial press and
+                // reused for all repeat/release events. This ensures Ctrl+A repeats still go to
+                // vk even after Ctrl is released. Shift is excluded (handled by tap detection).
                 if !is_shift_key {
                     if !pressed || is_repeat {
                         if state.forwarded_keys.contains(&key) {
@@ -543,12 +501,10 @@ impl Dispatch<zwp_input_method_keyboard_grab_v2::ZwpInputMethodKeyboardGrabV2, (
                         return;
                     }
                 }
-                // ── 以下只有 initial press（且非 Shift 鍵的 repeat 已提前 return）──
-
                 let effective_shift = state.shift_pressed && !state.ctrl_pressed && !state.alt_pressed;
 
                 if let Some(ch) = linux_keycode_to_char(key, effective_shift) {
-                    // 規則 1：Ctrl 或 Alt 組合鍵 → 走 vk（含 repeat/release 由 forwarded_keys 處理）
+                    // Rule 1: Ctrl or Alt combo → forward via vk
                     let ctrl_held = state.ctrl_pressed
                         || state.keys_down.contains(&29)
                         || state.keys_down.contains(&97)
@@ -563,7 +519,7 @@ impl Dispatch<zwp_input_method_keyboard_grab_v2::ZwpInputMethodKeyboardGrabV2, (
                         return;
                     }
 
-                    // 規則 2：Shift 鍵本身 → tap detection
+                    // Rule 2: Shift key itself → tap detection
                     if is_shift_key {
                         if pressed {
                             if is_repeat {
@@ -581,14 +537,14 @@ impl Dispatch<zwp_input_method_keyboard_grab_v2::ZwpInputMethodKeyboardGrabV2, (
                         return;
                     }
 
-                    // 規則 3：英文模式 → 走 vk
-                    if !state.switching_chinese_mode() {
+                    // Rule 3: English mode → forward via vk
+                    if !state.chinese_mode {
                         state.forwarded_keys.insert(key);
                         state.pending_forward.push((time, key, 1, cur_mods));
                         return;
                     }
 
-                    // 規則 4：中文模式
+                    // Rule 4: Chinese mode
                     // PgUp/PgDn only sent to daemon when candidates are showing
                     if ch == '\x0b' {
                         state.pending.push((serial, ClientMessage::PageUp));
@@ -610,7 +566,6 @@ impl Dispatch<zwp_input_method_keyboard_grab_v2::ZwpInputMethodKeyboardGrabV2, (
                     };
 
                     if send_to_daemon {
-                        // 不加入 forwarded_keys → repeat/release 靜默
                         state.pending.push((serial, ClientMessage::KeyEvent {
                             key: ch,
                             modifiers: Modifiers { ctrl: false, shift: false, alt: false },
@@ -620,7 +575,7 @@ impl Dispatch<zwp_input_method_keyboard_grab_v2::ZwpInputMethodKeyboardGrabV2, (
                         state.pending_forward.push((time, key, 1, cur_mods));
                     }
                 } else {
-                    // 未映射的鍵（Ctrl/Alt/方向鍵/Tab/Home/End/Caps 等）→ 走 vk
+                    // Unmapped key (arrows, Tab, Home, End, Caps, etc.) → forward via vk
                     state.forwarded_keys.insert(key);
                     state.pending_forward.push((time, key, if pressed { 1 } else { 0 }, cur_mods));
                 }
@@ -703,12 +658,12 @@ pub fn run() -> anyhow::Result<()> {
     let seat = state
         .seat
         .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("找不到 wl_seat"))?
+        .ok_or_else(|| anyhow::anyhow!("wl_seat not found"))?
         .clone();
     let im_manager = state
         .im_manager
         .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("找不到 zwp_input_method_manager_v2"))?
+        .ok_or_else(|| anyhow::anyhow!("zwp_input_method_manager_v2 not found"))?
         .clone();
 
     let im = im_manager.get_input_method(&seat, &qh, ());
@@ -718,12 +673,12 @@ pub fn run() -> anyhow::Result<()> {
         let vk = vk_manager.create_virtual_keyboard(&seat, &qh, ());
         state.vk = Some(vk);
     } else {
-        eprintln!("警告：找不到 zwp_virtual_keyboard_manager_v1，未映射按鍵將被吞掉");
+        eprintln!("warning: zwp_virtual_keyboard_manager_v1 not found; unmapped keys will be dropped");
     }
 
     event_queue.roundtrip(&mut state)?;
 
-    eprintln!("hukiime wayland 啟動，等待輸入...");
+    eprintln!("hukiime wayland running");
     // Clear any stale state from previous instance
     state.pending.clear();
     state.pending_forward.clear();
@@ -734,12 +689,11 @@ pub fn run() -> anyhow::Result<()> {
         event_queue.flush()?;
 
         let pending: Vec<(u32, ClientMessage)> = state.pending.drain(..).collect();
-        // 先把需要的 reference 拷貝出來，避免後面借用衝突
         let compositor_clone = state.compositor.clone();
         let shm_clone = state.shm.clone();
         let im_clone = state.im.clone();
         let qh = event_queue.handle();
-        for (serial, msg) in pending {
+        for (_serial, msg) in pending {
             let responses = if let Some(socket) = &mut state.socket {
                 socket.send(msg)
             } else {
@@ -759,8 +713,7 @@ pub fn run() -> anyhow::Result<()> {
                             let len = text.len() as i32;
                             im.set_preedit_string(text, len, len);
                             im.commit(state.serial);
-                            // 修正 3：回到 preedit 狀態時隱藏候選視窗。
-                            // 原本只有 Reset 才藏，BS 後 daemon 回 UpdatePreedit 時視窗會殘留。
+                            // Hide candidate window on preedit update (e.g. after Backspace).
                             state.candidate_window.hide();
                         }
                         ServerMessage::Reset => {
@@ -770,7 +723,6 @@ pub fn run() -> anyhow::Result<()> {
                             state.composing = false;
                         }
                         ServerMessage::DeleteSurrounding { offset, nchars } => {
-                            // 用 virtual keyboard 送真正的按鍵，比 delete_surrounding_text 更通用
                             let keycode = if offset < 0 { 14u32 } else { 111u32 }; // Backspace=14, Delete=111
                             if let Some(vk) = &state.vk {
                                 use std::time::{SystemTime, UNIX_EPOCH};
@@ -800,8 +752,8 @@ pub fn run() -> anyhow::Result<()> {
             }
         }
 
-        // 轉發按鍵，並在每個按鍵前先設定當時捕捉到的 modifier 狀態，
-        // 避免批次處理延遲導致 Ctrl 已放開但 key 還沒送出。
+        // Forward keys via vk. Set the modifier state captured at event time before each key,
+        // since Ctrl may already be released by the time this batch runs.
         let pending_forward: Vec<(u32, u32, u32, u32)> = state.pending_forward.drain(..).collect();
         for (time, key, key_state, mods) in &pending_forward {
             if let Some(vk) = &state.vk {
@@ -809,7 +761,7 @@ pub fn run() -> anyhow::Result<()> {
                 vk.key(*time, *key, *key_state);
             }
         }
-        // 批次結束後還原目前實際的 modifier 狀態
+        // Restore current modifier state after the batch.
         if !pending_forward.is_empty() {
             if let Some(vk) = &state.vk {
                 let cur_mods = (if state.ctrl_pressed { 0x4u32 } else { 0 })

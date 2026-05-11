@@ -5,6 +5,8 @@ members = [
     "crates/ime-core", 
     "crates/hukiime-cli", 
     "crates/hukiime-wayland", 
-    "crates/hukiime-socket", "crates/hukiime-test",
+    "crates/hukiime-socket",
+    "crates/hukiime-test",
+    "crates/hukiime-android",
 ]
 resolver = "2"
