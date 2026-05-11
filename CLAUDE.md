@@ -275,17 +275,34 @@ systemctl --user restart hukiimed hukiime-wayland
 - [x] Qt6 IM module (QPlatformInputContext plugin)
 - [x] Caps Lock fix (mods_locked in cur_mods for virtual keyboard)
 
+### Completed ✓ (2026-05-11)
+- [x] Android IME (InputMethodService, no daemon/socket)
+  - [x] Rust JNI bridge (`crates/hukiime-android`, cdylib)
+  - [x] SetupActivity: user imports .cin + .toml (neither bundled due to licensing)
+  - [x] DayiKeyboardView: OkidoKey-style canvas keyboard
+    - Layout mirrors physical keyboard positions for selkeys
+    - Chinese mode: large letter + radical hint (queried live from engine)
+    - English mode: letters only; Shift (tap=one-shot, long-press=caps lock)
+    - Tab key in both modes; haptic feedback
+    - Keyboard height = 40% of screen height (responsive)
+  - [x] CandidateBarView: paginated strip, swipe to change page, ◀/▶ + n/N indicator
+  - [x] Page-aware selkey commit (page * 10 + relIdx, bypasses engine for page > 0)
+  - [x] BS/Space fallthrough to input connection when engine is idle (no preedit)
+- [x] Code cleanup: all comments/logs translated to English, dead code removed
+
 ### Medium Term
 - [ ] xkbcommon integration (currently hardcoded US keyboard layout)
 - [ ] GTK3 candidate window follows cursor
 - [ ] Multiple IME engines (TableEngine + ChewingEngine switchable at runtime)
 - [ ] XIM server support (for Wine/XWayland apps)
+- [ ] Android: build automation (cargo-ndk in Gradle, auto-copy .so)
+- [ ] Android: handle .cin/.toml reload without restarting IME
 
 ### Long Term
 - [ ] Chewing (注音) integration (`ChewingEngine: ImeEngine`)
 - [ ] Windows TSF adapter
 - [ ] macOS IMKit adapter
-- [ ] iOS / Android
+- [ ] iOS keyboard extension
 
 ---
 
@@ -334,6 +351,17 @@ systemctl --user restart hukiimed hukiime-wayland
 16. mods_locked must be included in cur_mods for Caps Lock to work correctly
 17. Qt6 module: `setFocusObject` must call `QPlatformInputContext::setFocusObject` for proper IM init
 18. Temp files should go to `/tmp/ramdisk/` not `/tmp/`
+
+### Android-specific notes
+19. Build: `cd android && export JAVA_HOME="/usr/lib/jvm/java-21-openjdk-amd64" && ./gradlew assembleDebug`
+20. Requires `openjdk-21-jdk-headless` (JRE alone lacks `javac`)
+21. Rust .so must be pre-built: `cargo ndk -t arm64-v8a build --release -p hukiime-android`
+    then copy to `android/app/src/main/jniLibs/arm64-v8a/libhukiime_android.so`
+22. `.cin` and `.toml` are NOT bundled — user imports via SetupActivity into `filesDir`
+23. `KEY_MODE_TOGGLE = ' '` (null), not space — avoids conflict with space bar
+24. Candidate selkey in Android is page-aware: page * 10 + relIdx, direct commit (bypasses engine)
+25. Engine `candidates()` returns empty in Ambiguous state; press space after key to get candidates
+26. Android SDK: `~/android-sdk/`, NDK: `28.0.13004108`, API: 34
 
 ---
 
