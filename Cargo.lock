@@ -212,6 +212,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "hukiime-macos"
+version = "0.1.0"
+dependencies = [
+ "cin-parser",
+ "ime-core",
+ "serde_json",
+ "sidecar",
+]
+
+[[package]]
 name = "hukiime-socket"
 version = "0.1.0"
 dependencies = [
