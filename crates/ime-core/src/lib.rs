@@ -23,6 +23,8 @@ pub trait ImeEngine: Send {
     fn process_key(&mut self, key: char) -> ImeOutput;
     fn candidates(&self) -> &[String];
     fn buffer(&self) -> &[char];
+    /// Buffer formatted as human-readable preedit text (keynames where available)
+    fn preedit(&self) -> String;
     fn reset(&mut self);
     fn selkeys(&self) -> &[char];
     fn space_is_index0(&self) -> bool;
@@ -127,11 +129,31 @@ impl TableEngine {
             return ImeOutput::None;
         }
         if key == ' ' {
-            let candidates = self.lookup_candidates();
-            self.candidates = candidates;
+            // space_is_index0: space selects index 0 (same as CandidateOpen)
+            if self.config.selection.space_is_index0 && !self.candidates.is_empty() {
+                return self.select_candidate(0);
+            }
+            // Without space_is_index0: confirm current prefix and open candidate window
+            if self.config.commit.auto_commit_single && self.candidates.len() == 1 {
+                let word = self.candidates[0].clone();
+                self.reset_silent();
+                return ImeOutput::Commit(word);
+            }
             self.state = State::CandidateOpen;
             return ImeOutput::ShowCandidates(self.candidates.clone());
         }
+        // Selkeys select a candidate when not in extend mode.
+        // If the computed index is out of range, fall through to buffer extension
+        // (handles the case where a selkey is also a valid continuation key).
+        if !self.in_extend_mode() && !self.candidates.is_empty() {
+            if let Some(idx) = self.selkey_index(key) {
+                let actual = if self.config.selection.space_is_index0 { idx + 1 } else { idx };
+                if actual < self.candidates.len() {
+                    return self.select_candidate(actual);
+                }
+            }
+        }
+        // Root key or out-of-range selkey: extend the buffer
         self.buffer.push(key);
         self.state = State::Composing;
         self.evaluate()
@@ -186,8 +208,11 @@ impl TableEngine {
 
         match (candidates.is_empty(), has_longer) {
             (false, true) => {
+                // Has candidates AND can still be extended: show candidates immediately.
+                // Do NOT auto_commit_single here — user might want the longer sequence.
+                self.candidates = candidates;
                 self.state = State::Ambiguous;
-                ImeOutput::UpdatePreedit(self.preedit())
+                ImeOutput::ShowCandidates(self.candidates.clone())
             }
             (false, false) => {
                 if self.config.commit.auto_commit_single && candidates.len() == 1 {
@@ -202,7 +227,7 @@ impl TableEngine {
             }
             (true, true) => {
                 self.state = State::Composing;
-                ImeOutput::UpdatePreedit(self.preedit())
+                ImeOutput::UpdatePreedit(self.format_preedit())
             }
             (true, false) => self.do_reset(),
         }
@@ -225,6 +250,7 @@ impl TableEngine {
     fn handle_backspace(&mut self) -> ImeOutput {
         self.buffer.pop();
         if self.buffer.is_empty() {
+            self.candidates.clear();
             self.state = State::Idle;
             ImeOutput::Reset
         } else {
@@ -264,7 +290,7 @@ impl TableEngine {
         self.config.selection.selkeys.iter().position(|&k| k == key)
     }
 
-    fn preedit(&self) -> String {
+    fn format_preedit(&self) -> String {
         self.buffer
             .iter()
             .map(|ch| match self.table.keyname.get(ch) {
@@ -292,6 +318,10 @@ impl ImeEngine for TableEngine {
 
     fn buffer(&self) -> &[char] {
         &self.buffer
+    }
+
+    fn preedit(&self) -> String {
+        self.format_preedit()
     }
 
     fn selkeys(&self) -> &[char] {
@@ -325,34 +355,27 @@ mod tests {
 
     #[test]
     fn test_extend_mode_enter() {
+        // '=' has candidate "區" AND longer sequences exist → Ambiguous, shows candidate immediately
         let mut e = make_engine();
         let out = e.process_key('=');
-        assert_eq!(out, ImeOutput::UpdatePreedit("區".to_string()));
+        assert_eq!(out, ImeOutput::ShowCandidates(vec!["區".to_string()]));
     }
 
     #[test]
-    fn test_eq_apostrophe_ambiguous() {
+    fn test_eq_apostrophe_shows_candidates_immediately() {
+        // Ambiguous state now shows candidates immediately without needing space
         let mut e = make_engine();
         e.process_key('=');
         let out = e.process_key('\'');
-        assert!(matches!(out, ImeOutput::UpdatePreedit(_)));
-    }
-
-    #[test]
-    fn test_eq_apostrophe_space_shows_candidates() {
-        let mut e = make_engine();
-        e.process_key('=');
-        e.process_key('\'');
-        let out = e.process_key(' ');
         assert_eq!(out, ImeOutput::ShowCandidates(vec!["′".to_string()]));
     }
 
     #[test]
-    fn test_eq_apostrophe_space_space_commits() {
+    fn test_eq_apostrophe_space_commits_first() {
+        // Space selects index 0 (space_is_index0 = true)
         let mut e = make_engine();
         e.process_key('=');
         e.process_key('\'');
-        e.process_key(' ');
         let out = e.process_key(' ');
         assert_eq!(out, ImeOutput::Commit("′".to_string()));
     }
@@ -378,11 +401,12 @@ mod tests {
 
     #[test]
     fn test_backspace() {
+        // After backspace, '=' alone is still Ambiguous (has candidate "區" + longer sequences)
         let mut e = make_engine();
         e.process_key('=');
         e.process_key('a');
         let out = e.process_key('\x08');
-        assert!(matches!(out, ImeOutput::UpdatePreedit(_)));
+        assert!(matches!(out, ImeOutput::ShowCandidates(_)));
         assert_eq!(e.buffer(), &['=']);
     }
 
@@ -405,7 +429,7 @@ mod tests {
         let mut e = make_engine();
         e.process_key('=');
         let out_ambiguous = e.process_key('\'');
-        assert!(matches!(out_ambiguous, ImeOutput::UpdatePreedit(_)), "should enter Ambiguous state");
+        assert!(matches!(out_ambiguous, ImeOutput::ShowCandidates(_)), "should show candidates in Ambiguous");
         let out = e.process_key('\n');
         assert_eq!(out, ImeOutput::Commit("='".to_string()));
         assert!(e.buffer().is_empty());
@@ -413,12 +437,14 @@ mod tests {
 
     #[test]
     fn test_enter_in_candidate_open_commits_raw_buffer() {
+        // ;;; has multiple candidates and no longer prefix → reaches CandidateOpen directly
         let mut e = make_engine();
-        e.process_key('=');
-        e.process_key('\'');
-        e.process_key(' '); // force candidate window open
+        e.process_key(';');
+        e.process_key(';');
+        let cand_open = e.process_key(';');
+        assert!(matches!(cand_open, ImeOutput::ShowCandidates(_)), ";;; should be CandidateOpen");
         let out = e.process_key('\n');
-        assert_eq!(out, ImeOutput::Commit("='".to_string()));
+        assert_eq!(out, ImeOutput::Commit(";;;".to_string()));
         assert!(e.buffer().is_empty());
     }
 

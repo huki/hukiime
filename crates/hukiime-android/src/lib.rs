@@ -61,6 +61,19 @@ pub extern "C" fn Java_com_hukiime_ime_RustEngine_processKey(
 }
 
 #[no_mangle]
+pub extern "C" fn Java_com_hukiime_ime_RustEngine_getPreedit(
+    env: JNIEnv,
+    _: JClass,
+    ptr: jlong,
+) -> jstring {
+    if ptr == 0 {
+        return std::ptr::null_mut();
+    }
+    let engine = unsafe { &*(ptr as *const Box<dyn ImeEngine + Send>) };
+    env.new_string(engine.preedit()).unwrap().into_raw()
+}
+
+#[no_mangle]
 pub extern "C" fn Java_com_hukiime_ime_RustEngine_getCandidates(
     env: JNIEnv,
     _: JClass,

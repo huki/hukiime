@@ -146,7 +146,8 @@ Any state + ESC → Idle
 The adapter decides what to forward vs send to daemon **before** anything else:
 
 ```
-Has Ctrl or Alt                         → forward (vk), press+repeat+release
+Ctrl+Space                              → toggle Chinese mode (SetChineseMode), consumed
+Has Ctrl or Alt (other)                 → forward (vk), press+repeat+release
 Shift key (tap = lone press+release)    → send to daemon (mode toggle)
 Shift key (held = repeat fires)         → modifier only, tap cancelled
 English mode                            → forward (vk), all keys
@@ -290,6 +291,29 @@ systemctl --user restart hukiimed hukiime-wayland
   - [x] BS/Space fallthrough to input connection when engine is idle (no preedit)
 - [x] Code cleanup: all comments/logs translated to English, dead code removed
 
+### Completed ✓ (2026-05-12)
+- [x] Android: physical keyboard support (compact UI, onKeyDown/onKeyUp, Ctrl+Space + Shift-tap toggle)
+- [x] Android: Shift key (tap=one-shot, long-press=caps lock, shifted symbols bypass engine)
+- [x] Android: IME name displayed on space bar (%tcname/%cname from .cin)
+- [x] ime-core: auto_commit_single in Ambiguous state (space with single candidate auto-commits)
+- [x] Ctrl+Space mode toggle: Wayland adapter (SetChineseMode), GTK3 module, Qt6 module
+- [x] Android: physical keyboard (BT / scrcpy --keyboard=uhid) candidate display
+  - `onEvaluateInputViewShown()` always returns true; compact keyboard (1 row) always shown
+  - Samsung One UI 7 suppresses `onCreateCandidatesView` / `setCandidatesViewShown` — fixed by embedding candidates in the always-visible input view instead
+  - Nav keys (arrows/Home/End/ForwardDel) forwarded directly to InputConnection when not composing
+  - DPAD counter-rotation for landscape: ROTATION_90/270 mappings are swapped relative to what you'd expect — Android IC applies its own rotation so our mapping must be the inverse
+- [x] Android: CandidateBarView physical keyboard mode — single row with [中/EN] button + IME name (chinese only) + candidates; [中/EN] tappable to toggle mode
+
+### Completed ✓ (2026-05-13)
+- [x] Android: landscape mode keyboard height increased from 35% to 58% of screen height, so keys are ~1.6× taller in landscape
+- [x] ime-core: Ambiguous state now shows candidates immediately (was waiting for space)
+  - `evaluate()` `(false, true)` case returns `ShowCandidates` instead of `UpdatePreedit`
+  - `handle_ambiguous()`: space_is_index0 → space commits first candidate; selkeys select candidate (index out-of-range falls through to buffer extension, handles selkey/root conflict); root keys still extend buffer
+  - `ImeEngine` trait gains `preedit() -> String` method; `TableEngine::preedit()` renamed to `format_preedit()` internally
+  - server.rs: removed redundant single-candidate auto-commit from `ShowCandidates` handler (engine already handles via `auto_commit_single`); also sends `Preedit` alongside `ShowCandidates` so desktop composing text stays visible
+- [x] Android: `preedit()` JNI method added; `handleOutput(Candidates)` syncs preedit so Ambiguous state shows buffer keynames in composing region
+- [x] Android: Backspace/Enter fixed for Ambiguous state with no preedit (now checks `eng.candidates().isEmpty()` instead of only `preeditText.isEmpty()`)
+
 ### Medium Term
 - [ ] xkbcommon integration (currently hardcoded US keyboard layout)
 - [ ] GTK3 candidate window follows cursor
@@ -297,6 +321,7 @@ systemctl --user restart hukiimed hukiime-wayland
 - [ ] XIM server support (for Wine/XWayland apps)
 - [ ] Android: build automation (cargo-ndk in Gradle, auto-copy .so)
 - [ ] Android: handle .cin/.toml reload without restarting IME
+- [ ] 繁轉簡輸出模式 (Traditional→Simplified conversion on commit; char lookup table from OpenCC dict; toggle in UI; shared in ime-core)
 
 ### Long Term
 - [ ] Chewing (注音) integration (`ChewingEngine: ImeEngine`)
@@ -362,6 +387,9 @@ systemctl --user restart hukiimed hukiime-wayland
 24. Candidate selkey in Android is page-aware: page * 10 + relIdx, direct commit (bypasses engine)
 25. Engine `candidates()` returns empty in Ambiguous state; press space after key to get candidates
 26. Android SDK: `~/android-sdk/`, NDK: `28.0.13004108`, API: 34
+27. Samsung One UI 7 suppresses `onCreateCandidatesView` / `setCandidatesViewShown` — do NOT use the system candidates view; always embed candidates in the input view instead
+28. `onEvaluateInputViewShown()` overridden to return `true` — input view always shown (compact 1-row when physical keyboard connected)
+29. Physical keyboard mode: CandidateBarView shows [中/EN] + IME name (chinese only) + candidates all in one row; [中/EN] tap toggles mode via `onModeToggle` callback
 
 ---
 

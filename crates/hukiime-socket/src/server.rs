@@ -227,18 +227,16 @@ fn process_message(msg: ClientMessage, state: &Arc<Mutex<ServerState>>) -> Vec<S
                             .collect::<Vec<_>>()
                             .join("  ")
                     );
-                    if candidates.len() == 1 {
-                        // Single candidate: auto-commit and reset engine
-                        state.engine.reset();
-                        state.all_candidates.clear();
-                        state.candidate_page = 0;
-                        vec![ServerMessage::Commit { text: candidates[0].clone() }]
-                    } else {
-                        state.all_candidates = candidates;
-                        state.candidate_page = 0;
-                        let page = page_candidates(&state.all_candidates, state.candidate_page);
-                        vec![ServerMessage::ShowCandidates { candidates: page }]
+                    let preedit_text = state.engine.preedit();
+                    state.all_candidates = candidates;
+                    state.candidate_page = 0;
+                    let page = page_candidates(&state.all_candidates, state.candidate_page);
+                    let mut msgs = Vec::new();
+                    if !preedit_text.is_empty() {
+                        msgs.push(ServerMessage::Preedit { text: preedit_text });
                     }
+                    msgs.push(ServerMessage::ShowCandidates { candidates: page });
+                    msgs
                 }
                 ImeOutput::CommitAndCompose(text, next) => {
                     // Commit first character, then send the state for the next composition
@@ -253,11 +251,10 @@ fn process_message(msg: ClientMessage, state: &Arc<Mutex<ServerState>>) -> Vec<S
                                     .collect::<Vec<_>>()
                                     .join("  ")
                             );
-                            if c.len() == 1 {
-                                ServerMessage::Commit { text: c[0].clone() }
-                            } else {
-                                ServerMessage::ShowCandidates { candidates: c }
-                            }
+                            state.all_candidates = c;
+                            state.candidate_page = 0;
+                            let page = page_candidates(&state.all_candidates, 0);
+                            ServerMessage::ShowCandidates { candidates: page }
                         }
                         ImeOutput::Commit(t) => ServerMessage::Commit { text: t },
                         ImeOutput::Reset => ServerMessage::Reset,

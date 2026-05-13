@@ -11,6 +11,8 @@ class RustEngine(cinContent: String, tomlContent: String) {
         return parseOutput(json)
     }
 
+    fun preedit(): String = getPreedit(ptr) ?: ""
+
     fun candidates(): List<String> {
         val json = getCandidates(ptr) ?: return emptyList()
         return try {
@@ -54,6 +56,7 @@ class RustEngine(cinContent: String, tomlContent: String) {
 
     private external fun create(cin: String, toml: String): Long
     private external fun processKey(ptr: Long, key: Char): String?
+    private external fun getPreedit(ptr: Long): String?
     private external fun getCandidates(ptr: Long): String?
     private external fun reset(ptr: Long)
     private external fun getSelkeys(ptr: Long): String?
