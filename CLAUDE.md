@@ -320,6 +320,10 @@ systemctl --user restart hukiimed hukiime-wayland
   - Eliminates focus-switch double-press bug (GTK3 was blocking 400ms on focus_out + focus_in)
   - 5-second SO_RCVTIMEO kept as failsafe only (daemon crash detection)
   - GTK3 (`im-hukiime.c`), Wayland adapter (`lib.rs`), Qt6 module all updated
+- [x] Wayland adapter: keyboard grab kept persistent across Deactivate/Activate cycles
+  - Releasing grab on Deactivate created timing window where physical keys (e.g. F2) were dropped
+  - Keys in same batch as Deactivate now forwarded via vk when `!state.active` instead of dropped
+  - Grab created once on first `Done` event, never released; inactive → pass-through via vk
 - [x] Windows portability: socket layer made cross-platform
   - `hukiime-socket`: `#[cfg(unix)]` UnixListener + `#[cfg(windows)]` TcpListener (port 51423)
   - `handle_client` made generic over `AsyncRead + AsyncWrite`
