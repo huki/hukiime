@@ -380,18 +380,18 @@ impl Dispatch<zwp_input_method_v2::ZwpInputMethodV2, ()> for ImeState {
             zwp_input_method_v2::Event::Deactivate => {
                 state.active = false;
                 state.keys_down.clear();
-                // forwarded_keys is cleared on next Activate, not here
-                // (clearing here causes key repeats after focus switch to miss sticky routing)
                 state.shift_pending = false;
                 state
                     .pending
                     .push((state.serial, ClientMessage::Deactivate));
-                if let Some(grab) = state.grab.take() {
-                    grab.release();
-                }
+                // Keep the keyboard grab active across Deactivate/Activate cycles.
+                // Releasing it creates a timing window where physical key events (e.g. F2)
+                // bypass the grab and may be dropped or arrive at the wrong target.
+                // While inactive, the Key handler forwards everything via vk (pass-through).
             }
             zwp_input_method_v2::Event::Done => {
-                if state.active && state.grab.is_none() {
+                // Create the grab once; it persists across Deactivate/Activate cycles.
+                if state.grab.is_none() {
                     if let Some(im) = &state.im {
                         let grab = im.grab_keyboard(qh, ());
                         state.grab = Some(grab);
@@ -458,6 +458,21 @@ impl Dispatch<zwp_input_method_keyboard_grab_v2::ZwpInputMethodKeyboardGrabV2, (
                 let pressed = key_state == WEnum::Value(wl_keyboard::KeyState::Pressed);
 
                 if !state.active {
+                    // Key arrived in the same dispatch batch as Deactivate, before grab.release()
+                    // was flushed to the compositor. Forward via vk so it reaches the focused window.
+                    let is_modifier = matches!(key, 29 | 97 | 56 | 100 | 42 | 54);
+                    if !is_modifier {
+                        let cur_mods = (if state.ctrl_pressed { 0x4u32 } else { 0 })
+                            | (if state.alt_pressed  { 0x8u32 } else { 0 })
+                            | (if state.shift_pressed { 0x1u32 } else { 0 })
+                            | state.mods_locked;
+                        if pressed {
+                            state.forwarded_keys.insert(key);
+                            state.pending_forward.push((time, key, 1, cur_mods));
+                        } else if state.forwarded_keys.remove(&key) {
+                            state.pending_forward.push((time, key, 0, cur_mods));
+                        }
+                    }
                     return;
                 }
 
