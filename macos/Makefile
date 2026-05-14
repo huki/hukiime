@@ -33,6 +33,9 @@ bundle: swift
 	install_name_tool -id @rpath/libhukiime_macos.dylib $(DYLIB_SRC)
 	cp $(DYLIB_SRC) $(DYLIB_DST)
 	cp Resources/Info.plist $(BUNDLE)/
+	printf 'APPL????' > $(BUNDLE)/PkgInfo
+	codesign --force --sign - $(BUNDLE)/Frameworks/libhukiime_macos.dylib
+	codesign --force --sign - --deep Hukiime.app
 
 install: bundle
 	cp -r Hukiime.app "$$HOME/Library/Input Methods/"

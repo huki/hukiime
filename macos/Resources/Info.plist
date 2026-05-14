@@ -3,11 +3,13 @@
 <plist version="1.0">
 <dict>
     <key>CFBundleIdentifier</key>
-    <string>com.hukiime.macos</string>
+    <string>com.hukiime.inputmethod.dayi</string>
     <key>CFBundleName</key>
     <string>Hukiime</string>
     <key>CFBundleDisplayName</key>
     <string>虎崎輸入法</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
     <key>CFBundleVersion</key>
     <string>1</string>
     <key>CFBundleShortVersionString</key>
@@ -16,29 +18,27 @@
     <string>APPL</string>
     <key>CFBundleExecutable</key>
     <string>Hukiime</string>
-    <!-- Background-only app: no Dock icon -->
+    <key>CFBundleSupportedPlatforms</key>
+    <array>
+        <string>MacOSX</string>
+    </array>
+    <key>LSMinimumSystemVersion</key>
+    <string>14.0</string>
     <key>LSUIElement</key>
     <true/>
-    <!-- IMKit keys -->
     <key>InputMethodConnectionName</key>
-    <string>Hukiime</string>
-    <key>InputMethodServerMode</key>
-    <true/>
+    <string>com.hukiime.inputmethod.dayi_Connection</string>
     <key>NSPrincipalClass</key>
+    <string>NSApplication</string>
+    <key>InputMethodServerControllerClass</key>
     <string>HukiimeInputController</string>
-    <!-- Input mode: Traditional Chinese -->
-    <key>ComponentInputModeDict</key>
-    <dict>
-        <key>tsInputModeListKey</key>
-        <dict>
-            <key>com.hukiime.inputmode.dayi</key>
-            <dict>
-                <key>TISInputSourceID</key>
-                <string>com.hukiime.inputmode.dayi</string>
-                <key>TISIntendedLanguage</key>
-                <string>zh-Hant</string>
-            </dict>
-        </dict>
-    </dict>
+    <key>TISInputSourceID</key>
+    <string>com.hukiime.inputmethod.dayi</string>
+    <key>TISIntendedLanguage</key>
+    <string>zh-Hant</string>
+    <key>tsInputMethodCharacterRepertoireKey</key>
+    <array>
+        <string>Hant</string>
+    </array>
 </dict>
 </plist>

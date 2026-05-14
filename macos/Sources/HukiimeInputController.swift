@@ -41,7 +41,62 @@ class HukiimeInputController: IMKInputController {
 
         if !chineseMode { return false }
 
+        // PgUp/PgDn: page through candidates (IMKCandidates can't receive these events directly)
+        if composing {
+            switch event.keyCode {
+            case 116: // Page Up
+                if currentPage > 0 {
+                    isChangingPage = true
+                    currentPage -= 1
+                    updateCandidatesPage()
+                    candidatesPanel.update()
+                    isChangingPage = false
+                }
+                return true
+            case 121: // Page Down
+                if (currentPage + 1) * pageSize < allCandidates.count {
+                    isChangingPage = true
+                    currentPage += 1
+                    updateCandidatesPage()
+                    candidatesPanel.update()
+                    isChangingPage = false
+                }
+                return true
+            default: break
+            }
+        }
+
         guard let scalar = mappedScalar(event) else { return false }
+
+        // BS when not composing: pass through to text client (engine would return Reset and consume it)
+        if !composing, scalar.value == 0x08 { return false }
+
+        // On page 2+: handle selkey/space directly (engine only knows page-0 indices)
+        if currentPage > 0, let eng = engine, !allCandidates.isEmpty {
+            let ch = Character(scalar)
+            if scalar.value == 0x20 && eng.spaceIsIndex0 {
+                let absIdx = currentPage * pageSize
+                if absIdx < allCandidates.count {
+                    let word = allCandidates[absIdx]
+                    clearPreedit(client: sender); hideCandidates()
+                    commit(word, client: sender)
+                    eng.reset(); composing = false
+                }
+                return true
+            }
+            if let selIdx = eng.selkeys.firstIndex(of: ch) {
+                let relIdx = eng.spaceIsIndex0 ? selIdx + 1 : selIdx
+                let absIdx = currentPage * pageSize + relIdx
+                if absIdx < allCandidates.count {
+                    let word = allCandidates[absIdx]
+                    clearPreedit(client: sender); hideCandidates()
+                    commit(word, client: sender)
+                    eng.reset(); composing = false
+                }
+                return true
+            }
+        }
+
         return handleEngineKey(scalar, client: sender)
     }
 
@@ -58,11 +113,11 @@ class HukiimeInputController: IMKInputController {
             shiftDown = true
         } else if shiftDown {
             shiftDown = false
-            // Shift released without any other key → tap → toggle mode
-            if !composing {
-                toggleMode()
-                return true
+            if composing, let client = client() {
+                clearPreedit(client: client)
             }
+            toggleMode()
+            return true
         }
         return false
     }
@@ -74,8 +129,6 @@ class HukiimeInputController: IMKInputController {
             engine?.reset()
             composing = false
         }
-        // Show a brief OSD (optional: just log for now)
-        NSLog("hukiime: mode → %@", chineseMode ? "Chinese" : "English")
     }
 
     // MARK: - Key → engine
@@ -102,10 +155,14 @@ class HukiimeInputController: IMKInputController {
             composing = true
             return true
         case .candidates(let list):
-            currentCandidates = list
+            allCandidates = list
+            currentPage = 0
+            updateCandidatesPage()
             setPreedit(engine?.preedit ?? "", client: client)
+            isChangingPage = true
             candidatesPanel.update()
             candidatesPanel.show(kIMKLocateCandidatesAboveHint)
+            isChangingPage = false
             composing = true
             return true
         case .commit(let text):
@@ -125,13 +182,24 @@ class HukiimeInputController: IMKInputController {
 
     // MARK: - IMKCandidates delegate
 
+    private var allCandidates: [String] = []
     private var currentCandidates: [String] = []
+    private var currentPage: Int = 0
+    private let pageSize = 10
+    private var isChangingPage = false
+
+    private func updateCandidatesPage() {
+        let start = currentPage * pageSize
+        let end = min(start + pageSize, allCandidates.count)
+        currentCandidates = start < end ? Array(allCandidates[start..<end]) : []
+    }
 
     override func candidates(_ sender: Any!) -> [Any]! {
         return currentCandidates
     }
 
     override func candidateSelected(_ candidateString: NSAttributedString!) {
+        guard !isChangingPage else { return }
         guard let client = client() else { return }
         clearPreedit(client: client)
         hideCandidates()
@@ -163,6 +231,8 @@ class HukiimeInputController: IMKInputController {
     private func hideCandidates() {
         candidatesPanel.hide()
         currentCandidates = []
+        allCandidates = []
+        currentPage = 0
     }
 
     // MARK: - Key mapping
