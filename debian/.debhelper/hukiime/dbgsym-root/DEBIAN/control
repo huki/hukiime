@@ -1,0 +1,12 @@
+Package: hukiime-dbgsym
+Source: hukiime
+Version: 0.1.0-1
+Auto-Built-Package: debug-symbols
+Architecture: amd64
+Maintainer: Huki Huang <huki.tw@gmail.com>
+Installed-Size: 1224
+Depends: hukiime (= 0.1.0-1)
+Section: debug
+Priority: optional
+Description: debug symbols for hukiime
+Build-Ids: 674c9976e7951e6c1d0dd84afce69790647e5acf 8d10ce85213ad6bc6edac769f9ac07536bda7f17 9fb6b42b450d578d52bee05a7d7462f349527c13 f308d819d338bbdf799110ceb671dc5ea3bfeb3f

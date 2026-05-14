@@ -1,0 +1,14 @@
+#!/bin/sh
+set -e
+
+case "$1" in
+    configure)
+        # Update GTK3 IM modules cache
+        if [ -x /usr/lib/x86_64-linux-gnu/libgtk-3-0/gtk-query-immodules-3.0 ]; then
+            /usr/lib/x86_64-linux-gnu/libgtk-3-0/gtk-query-immodules-3.0 --update-cache || true
+        fi
+        ;;
+esac
+
+#DEBHELPER#
+exit 0

@@ -7,8 +7,10 @@ edition = "2021"
 ime-core = { path = "../ime-core" }
 cin-parser = { path = "../cin-parser" }
 sidecar = { path = "../sidecar" }
-hukiime-wayland = { path = "../hukiime-wayland" }
 hukiime-socket = { path = "../hukiime-socket" }
 crossterm = "0.28"
 anyhow = "1"
 tokio = { version = "1", features = ["full"] }
+
+[target.'cfg(unix)'.dependencies]
+hukiime-wayland = { path = "../hukiime-wayland" }

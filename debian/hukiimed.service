@@ -1,0 +1,14 @@
+[Unit]
+Description=hukiime IME daemon
+ConditionPathExists=%h/.config/hukiime/input.cin
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/hukiimed \
+  %h/.config/hukiime/input.cin \
+  %h/.config/hukiime/input.toml
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

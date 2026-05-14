@@ -1,0 +1,14 @@
+[Unit]
+Description=hukiime Wayland IME adapter
+After=hukiimed.service graphical-session.target
+Requires=hukiimed.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/hukiime-wayland
+Restart=on-failure
+RestartSec=3
+ExecStopPost=/bin/sleep 0.5
+
+[Install]
+WantedBy=graphical-session.target

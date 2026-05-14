@@ -1,0 +1,36 @@
+hukiime for Debian
+==================
+
+Setup
+-----
+After installing, you need to provide your own .cin input method table.
+
+1. Create the config directory:
+   mkdir -p ~/.config/hukiime
+
+2. Copy your .cin file (e.g. dayi3.cin) to:
+   ~/.config/hukiime/input.cin
+
+3. (Optional) Copy your .toml config file to:
+   ~/.config/hukiime/input.toml
+   If omitted, hukiime will use built-in defaults (Dayi 3-key behaviour).
+
+4. Enable and start the services:
+   systemctl --user enable --now hukiimed hukiime-wayland
+
+GTK3 apps
+---------
+Set environment variable: GTK_IM_MODULE=hukiime
+
+Qt6 apps
+--------
+Set environment variable: QT_IM_MODULE=hukiime
+
+Wayland-native apps (GTK4, foot, firefox)
+------------------------------------------
+Use GTK_IM_MODULE=wayland — hukiime-wayland handles these via
+zwp_input_method_v2.
+
+Toggle Chinese/English
+----------------------
+Default mode is English. Press Shift (tap) or Ctrl+Space to toggle.

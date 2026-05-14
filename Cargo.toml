@@ -2,11 +2,12 @@
 members = [
     "crates/cin-parser",
     "crates/sidecar",
-    "crates/ime-core", 
-    "crates/hukiime-cli", 
-    "crates/hukiime-wayland", 
+    "crates/ime-core",
+    "crates/hukiime-cli",
+    "crates/hukiime-wayland",
     "crates/hukiime-socket",
     "crates/hukiime-test",
     "crates/hukiime-android",
+    "crates/win-tsf",
 ]
 resolver = "2"

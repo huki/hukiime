@@ -1,0 +1,33 @@
+Source: hukiime
+Section: utils
+Priority: optional
+Maintainer: Huki Huang <huki.tw@gmail.com>
+Build-Depends:
+ debhelper-compat (= 13),
+ cargo,
+ rustc,
+ libgtk-3-dev,
+ qt6-base-dev,
+ cmake,
+ pkg-config,
+ libwayland-dev
+Standards-Version: 4.7.0
+
+Package: hukiime
+Architecture: any
+Depends:
+ ${shlibs:Depends},
+ ${misc:Depends},
+ libgtk-3-0,
+ libwayland-client0
+Recommends:
+ qt6-base-dev
+Description: Taiwanese IME framework for Linux Wayland
+ hukiime is a standalone Taiwanese input method engine (IME) that supports
+ .cin format input method tables (Dayi, Boshiamy, Cangjie, etc.).
+ .
+ Includes a daemon (hukiimed), a Wayland IME adapter (hukiime-wayland),
+ a GTK3 IM module, and a Qt6 IM module.
+ .
+ Users must supply their own .cin input method table and optional .toml
+ configuration file in ~/.config/hukiime/.

@@ -1,0 +1,8 @@
+9e0c94e61ab949f04185106957f2dca6  usr/bin/hukiime-wayland
+09aa6f52c85478c2e8c06d721bccd21a  usr/bin/hukiimed
+91150f3d3ba02123bcaecdd7013cc06b  usr/lib/systemd/user/hukiime-wayland.service
+48e4e56d6aa02b511104e20385f75ed4  usr/lib/systemd/user/hukiimed.service
+cddff809d46df3ae450a2100df357f75  usr/lib/x86_64-linux-gnu/gtk-3.0/3.0.0/immodules/im-hukiime.so
+fc5fefe0eb74dcee841693930a965422  usr/lib/x86_64-linux-gnu/qt6/plugins/platforminputcontexts/libhukiime-qt-immodule.so
+de6cc250e56492de04d12a492220507f  usr/share/doc/hukiime/README.Debian
+4ef3f5c68d48d218c1770c49f9291a10  usr/share/doc/hukiime/changelog.Debian.gz

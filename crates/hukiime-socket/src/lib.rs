@@ -1,6 +1,8 @@
 pub mod server;
 pub mod switching;
 
+#[cfg(unix)]
+use libc;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -37,6 +39,11 @@ pub struct Modifiers {
     pub alt: bool,
 }
 
+/// TCP port used on Windows (daemon listens on 127.0.0.1:PORT).
+pub const PORT: u16 = 51423;
+
+/// Returns the Unix socket path (Unix only).
+#[cfg(unix)]
 pub fn socket_path() -> std::path::PathBuf {
     let uid = unsafe { libc::getuid() };
     std::path::PathBuf::from(format!("/run/user/{}/hukiime.sock", uid))

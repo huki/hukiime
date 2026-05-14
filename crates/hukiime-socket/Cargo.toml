@@ -10,5 +10,7 @@ tokio = { version = "1", features = ["full"] }
 ime-core = { path = "../ime-core" }
 cin-parser = { path = "../cin-parser" }
 sidecar = { path = "../sidecar" }
-libc = "0.2"
 anyhow = "1.0.102"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

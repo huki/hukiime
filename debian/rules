@@ -1,0 +1,52 @@
+#!/usr/bin/make -f
+export DH_VERBOSE = 1
+
+DEB_HOST_MULTIARCH ?= $(shell dpkg-architecture -qDEB_HOST_MULTIARCH)
+CARGO ?= $(HOME)/.cargo/bin/cargo
+ifeq ($(shell which cargo 2>/dev/null),)
+CARGO = $(HOME)/.cargo/bin/cargo
+endif
+
+%:
+	dh $@
+
+override_dh_auto_build:
+	# Rust binaries
+	$(CARGO) build --release \
+		-p hukiime-cli --bin hukiimed --bin hukiime-wayland
+	# GTK3 IM module
+	$(MAKE) -C crates/gtk-immodule
+	# Qt6 IM module
+	cmake -B crates/qt-immodule/build -S crates/qt-immodule \
+		-DCMAKE_BUILD_TYPE=Release
+	cmake --build crates/qt-immodule/build
+
+override_dh_auto_install:
+	# Binaries
+	install -Dm755 target/release/hukiimed \
+		debian/hukiime/usr/bin/hukiimed
+	install -Dm755 target/release/hukiime-wayland \
+		debian/hukiime/usr/bin/hukiime-wayland
+	# GTK3 IM module
+	install -Dm755 crates/gtk-immodule/im-hukiime.so \
+		debian/hukiime/usr/lib/$(DEB_HOST_MULTIARCH)/gtk-3.0/3.0.0/immodules/im-hukiime.so
+	# Qt6 IM module
+	install -Dm755 crates/qt-immodule/build/libhukiime-qt-immodule.so \
+		debian/hukiime/usr/lib/$(DEB_HOST_MULTIARCH)/qt6/plugins/platforminputcontexts/libhukiime-qt-immodule.so
+	# systemd user services
+	install -Dm644 debian/hukiimed.service \
+		debian/hukiime/usr/lib/systemd/user/hukiimed.service
+	install -Dm644 debian/hukiime-wayland.service \
+		debian/hukiime/usr/lib/systemd/user/hukiime-wayland.service
+	# README
+	install -Dm644 debian/README.Debian \
+		debian/hukiime/usr/share/doc/hukiime/README.Debian
+
+override_dh_auto_test:
+	# Tests require a running Wayland compositor, skip
+
+override_dh_auto_clean:
+	$(CARGO) clean
+	$(MAKE) -C crates/gtk-immodule clean || true
+	rm -rf crates/qt-immodule/build
+	dh_auto_clean
