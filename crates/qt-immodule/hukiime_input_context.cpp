@@ -46,8 +46,9 @@ bool HukiimeInputContext::connectSocket()
         return false;
     }
 
+    /* Long failsafe only — normal termination is via None sentinel from server. */
     struct timeval tv{};
-    tv.tv_usec = 10000;
+    tv.tv_sec = 5;
     setsockopt(m_sockfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
     m_connected = true;
@@ -64,21 +65,21 @@ QString HukiimeInputContext::sendMessage(const QString &json)
         return {};
     }
 
-    // Read until newline or timeout
+    // Read until None sentinel ({"type":"none"}) — server always ends with it.
     QString result;
     char buf[4096];
-    while (!result.contains('\n')) {
+    while (true) {
         ssize_t n = ::read(m_sockfd, buf, sizeof(buf) - 1);
         if (n > 0) {
             buf[n] = '\0';
             result += QString::fromUtf8(buf, n);
+            if (result.contains("\"type\":\"none\""))
+                break; // sentinel received
         } else if (n == 0) {
-            // Connection closed
             m_connected = false;
             break;
         } else {
-            // EAGAIN/timeout = no more data
-            break;
+            break; // failsafe timeout
         }
     }
     return result.trimmed();
@@ -267,6 +268,13 @@ bool HukiimeInputContext::filterEvent(const QEvent *event)
     }
     if (!is_shift) m_shift_pending = false;
     if (!pressed) return false;
+    // Ctrl+Space → toggle Chinese mode
+    if (ctrl && key == Qt::Key_Space) {
+        handleResponse(sendMessage(
+            "{\"type\":\"key_event\",\"key\":\"\\u0000\","
+            "\"modifiers\":{\"ctrl\":false,\"shift\":true,\"alt\":false}}"));
+        return true;
+    }
     if (ctrl || alt) return false;
 
     if (key == Qt::Key_PageUp) {

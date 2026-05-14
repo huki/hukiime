@@ -202,7 +202,8 @@ static gchar *send_message(HukiimeIMContext *ctx, const gchar *json)
             return NULL;
     }
 
-    struct timeval tv = {0, 200000};
+    /* Long failsafe only — normal termination is via None sentinel from server. */
+    struct timeval tv = {5, 0};
     setsockopt(ctx->sockfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
     GString *line = g_string_new(NULL);
@@ -215,6 +216,11 @@ static gchar *send_message(HukiimeIMContext *ctx, const gchar *json)
         {
             if (line->len > 0)
             {
+                if (strstr(line->str, "\"type\":\"none\""))
+                {
+                    g_string_assign(line, "");
+                    break; /* sentinel received — no more responses for this request */
+                }
                 handle_response(ctx, line->str);
                 g_string_assign(line, "");
             }
@@ -224,7 +230,7 @@ static gchar *send_message(HukiimeIMContext *ctx, const gchar *json)
             g_string_append_c(line, ch);
         }
     }
-    if (line->len > 0)
+    if (line->len > 0 && !strstr(line->str, "\"type\":\"none\""))
         handle_response(ctx, line->str);
 
     g_string_free(line, TRUE);
@@ -566,6 +572,14 @@ static gboolean hukiime_im_context_filter_keypress(
 
     gboolean ctrl = (event->state & GDK_CONTROL_MASK) != 0;
     gboolean alt  = (event->state & GDK_MOD1_MASK)    != 0;
+
+    /* Ctrl+Space → toggle Chinese mode */
+    if (ctrl && keyval == GDK_KEY_space) {
+        send_message(ctx,
+            "{\"type\":\"key_event\",\"key\":\"\\u0000\","
+            "\"modifiers\":{\"ctrl\":false,\"shift\":true,\"alt\":false}}");
+        return TRUE;
+    }
 
     /* Ctrl/Alt combos pass through */
     if (ctrl || alt) return FALSE;
