@@ -314,6 +314,19 @@ systemctl --user restart hukiimed hukiime-wayland
 - [x] Android: `preedit()` JNI method added; `handleOutput(Candidates)` syncs preedit so Ambiguous state shows buffer keynames in composing region
 - [x] Android: Backspace/Enter fixed for Ambiguous state with no preedit (now checks `eng.candidates().isEmpty()` instead of only `preeditText.isEmpty()`)
 
+### Completed ✓ (2026-05-14)
+- [x] macOS IMKit adapter (`macos/` directory, branch `macos-imkit`)
+  - Swift + InputMethodKit, standalone `.app` bundle (no daemon/socket)
+  - Rust FFI via `crates/hukiime-macos` (cdylib): `hukiime_create/process_key/get_preedit/get_candidates/get_selkeys/space_is_index0/reset/destroy`
+  - Data files loaded from `~/Library/Application Support/Hukiime/dayi3.cin` + `dayi3.toml`; SetupWindowController shown on first launch if missing
+  - `IMKCandidates` (kIMKSingleColumnScrollingCandidatePanel) for candidate window
+  - Manual pagination: `allCandidates` + `currentPage`; PgUp/PgDn intercepted before `mappedScalar`; page-2+ selkey/space commits via absolute index
+  - `isChangingPage` flag prevents `candidateSelected` auto-firing during `candidatesPanel.update()`
+  - BS passthrough when not composing (engine consumes BS in Idle, so intercept in Swift)
+  - Shift tap: `flagsChanged` event + `shiftDown` flag; clears preedit before toggling mode when composing
+  - Ad-hoc codesigning in Makefile; `TISRegisterInputSource` called on launch for auto-registration
+  - Transfer to another Mac: copy `~/Library/Input Methods/Hukiime.app` + `~/Library/Application Support/Hukiime/`
+
 ### Medium Term
 - [ ] xkbcommon integration (currently hardcoded US keyboard layout)
 - [ ] GTK3 candidate window follows cursor
@@ -326,7 +339,6 @@ systemctl --user restart hukiimed hukiime-wayland
 ### Long Term
 - [ ] Chewing (注音) integration (`ChewingEngine: ImeEngine`)
 - [ ] Windows TSF adapter
-- [ ] macOS IMKit adapter
 - [ ] iOS keyboard extension
 
 ---
