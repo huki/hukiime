@@ -78,7 +78,8 @@ impl SocketClient {
     pub fn connect() -> anyhow::Result<Self> {
         let path = socket_path();
         let stream = UnixStream::connect(&path)?;
-        stream.set_read_timeout(Some(std::time::Duration::from_millis(10)))?;
+        // Long failsafe timeout only: normal termination is via None sentinel.
+        stream.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
         let reader = BufReader::new(stream.try_clone()?);
         Ok(Self {
             writer: stream,
@@ -106,7 +107,10 @@ impl SocketClient {
                         continue;
                     }
                     if let Ok(resp) = serde_json::from_str::<ServerMessage>(trimmed) {
-                        responses.push(resp);
+                        match resp {
+                            ServerMessage::None => break, // sentinel: end of response
+                            other => responses.push(other),
+                        }
                     }
                 }
             }
@@ -513,6 +517,12 @@ impl Dispatch<zwp_input_method_keyboard_grab_v2::ZwpInputMethodKeyboardGrabV2, (
                         || state.keys_down.contains(&56)
                         || state.keys_down.contains(&100)
                         || (cur_mods & 0x8) != 0;
+                    // Ctrl+Space → toggle Chinese mode (exception to Rule 1)
+                    if ctrl_held && ch == ' ' && pressed && !is_repeat {
+                        state.chinese_mode = !state.chinese_mode;
+                        state.pending.push((serial, ClientMessage::SetChineseMode(state.chinese_mode)));
+                        return;
+                    }
                     if ctrl_held || alt_held {
                         state.forwarded_keys.insert(key);
                         state.pending_forward.push((time, key, 1, cur_mods));

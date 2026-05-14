@@ -1,10 +1,9 @@
 use crate::switching::{SwitchResult, SwitchingManager};
-use crate::{socket_path, ClientMessage, ServerMessage};
+use crate::{ClientMessage, ServerMessage};
 use ime_core::{ImeEngine, ImeOutput};
 use sidecar::SwitchingConfig;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
 
 pub struct ServerState {
     pub engine: Box<dyn ImeEngine + Send>,
@@ -24,7 +23,10 @@ impl ServerState {
     }
 }
 
+#[cfg(unix)]
 pub async fn run_server(state: Arc<Mutex<ServerState>>) -> anyhow::Result<()> {
+    use crate::socket_path;
+    use tokio::net::UnixListener;
     let path = socket_path();
     if path.exists() {
         std::fs::remove_file(&path)?;
@@ -42,8 +44,28 @@ pub async fn run_server(state: Arc<Mutex<ServerState>>) -> anyhow::Result<()> {
     }
 }
 
-async fn handle_client(stream: UnixStream, state: Arc<Mutex<ServerState>>) -> anyhow::Result<()> {
-    let (reader, mut writer) = stream.into_split();
+#[cfg(windows)]
+pub async fn run_server(state: Arc<Mutex<ServerState>>) -> anyhow::Result<()> {
+    use tokio::net::TcpListener;
+    let addr = format!("127.0.0.1:{}", crate::PORT);
+    let listener = TcpListener::bind(&addr).await?;
+    eprintln!("hukiime listening on tcp: {}", addr);
+    loop {
+        let (stream, _) = listener.accept().await?;
+        let state = Arc::clone(&state);
+        tokio::spawn(async move {
+            if let Err(e) = handle_client(stream, state).await {
+                eprintln!("client connection error: {e}");
+            }
+        });
+    }
+}
+
+async fn handle_client<S>(stream: S, state: Arc<Mutex<ServerState>>) -> anyhow::Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+{
+    let (reader, mut writer) = tokio::io::split(stream);
     let mut lines = BufReader::new(reader).lines();
     eprintln!("client connected");
     while let Some(line) = lines.next_line().await? {
@@ -51,15 +73,22 @@ async fn handle_client(stream: UnixStream, state: Arc<Mutex<ServerState>>) -> an
             Ok(m) => m,
             Err(e) => {
                 eprintln!("failed to parse message: {e}: {line}");
+                writer.write_all(b"{\"type\":\"none\"}\n").await?;
                 continue;
             }
         };
         let responses = process_message(msg, &state);
         for response in responses {
+            if matches!(response, ServerMessage::None) {
+                continue; // None is the sentinel; skip intermediate Nones
+            }
             let json = serde_json::to_string(&response)?;
             writer.write_all(json.as_bytes()).await?;
             writer.write_all(b"\n").await?;
         }
+        // Sentinel: always end each request's response sequence with None so clients
+        // can break immediately instead of waiting for a read timeout.
+        writer.write_all(b"{\"type\":\"none\"}\n").await?;
     }
     eprintln!("client disconnected");
     Ok(())
