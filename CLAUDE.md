@@ -314,6 +314,25 @@ systemctl --user restart hukiimed hukiime-wayland
 - [x] Android: `preedit()` JNI method added; `handleOutput(Candidates)` syncs preedit so Ambiguous state shows buffer keynames in composing region
 - [x] Android: Backspace/Enter fixed for Ambiguous state with no preedit (now checks `eng.candidates().isEmpty()` instead of only `preeditText.isEmpty()`)
 
+### Completed ✓ (2026-05-14)
+- [x] None sentinel protocol: server always appends `{"type":"none"}` after each request's responses
+  - All clients break immediately on sentinel instead of waiting for read timeout
+  - Eliminates focus-switch double-press bug (GTK3 was blocking 400ms on focus_out + focus_in)
+  - 5-second SO_RCVTIMEO kept as failsafe only (daemon crash detection)
+  - GTK3 (`im-hukiime.c`), Wayland adapter (`lib.rs`), Qt6 module all updated
+- [x] Windows portability: socket layer made cross-platform
+  - `hukiime-socket`: `#[cfg(unix)]` UnixListener + `#[cfg(windows)]` TcpListener (port 51423)
+  - `handle_client` made generic over `AsyncRead + AsyncWrite`
+  - `libc` dependency moved to `[target.'cfg(unix)'.dependencies]`
+  - `hukiime-cli`: `hukiime-wayland` dep moved to `[target.'cfg(unix)'.dependencies]`
+- [x] Windows TSF skeleton (`crates/win-tsf`, branch `windows-dev`)
+  - `lib.rs`: DLL entry points (`DllGetClassObject`, `DllCanUnloadNow`, `DllRegisterServer`, `DllUnregisterServer`), GUIDs
+  - `class_factory.rs`: `IClassFactory` implementation
+  - `text_service.rs`: `ITfTextInputProcessorEx + ITfKeyEventSink` skeleton; key routing, daemon calls
+  - `socket.rs`: synchronous `DaemonClient` (TCP loopback, same None-sentinel protocol)
+  - `registration.rs`: registry + `ITfInputProcessorProfiles` registration for zh-TW (LCID 0x0404)
+  - Preedit (`ITfComposition`) and candidate window (Win32 popup) are TODO stubs
+
 ### Medium Term
 - [ ] xkbcommon integration (currently hardcoded US keyboard layout)
 - [ ] GTK3 candidate window follows cursor
@@ -325,7 +344,7 @@ systemctl --user restart hukiimed hukiime-wayland
 
 ### Long Term
 - [ ] Chewing (注音) integration (`ChewingEngine: ImeEngine`)
-- [ ] Windows TSF adapter
+- [ ] Windows TSF adapter (skeleton done in `windows-dev`; need preedit + candidate window + testing on VM)
 - [ ] macOS IMKit adapter
 - [ ] iOS keyboard extension
 
@@ -377,19 +396,27 @@ systemctl --user restart hukiimed hukiime-wayland
 17. Qt6 module: `setFocusObject` must call `QPlatformInputContext::setFocusObject` for proper IM init
 18. Temp files should go to `/tmp/ramdisk/` not `/tmp/`
 
+### Windows-specific notes
+19. Windows TSF development is on branch `windows-dev`
+20. TCP socket port: `51423` (defined as `PORT` in `hukiime-socket/src/lib.rs`)
+21. Build on Windows VM: `cargo build -p win-tsf` (requires MSVC toolchain)
+22. Register DLL: `regsvr32 win_tsf.dll` / unregister: `regsvr32 /u win_tsf.dll`
+23. `win-tsf` crate has `#![cfg(windows)]` — compiles as empty lib on Linux
+24. TSF TODO: preedit via `ITfComposition`, candidate window (Win32 popup), `delete_surrounding` via `SendInput`
+
 ### Android-specific notes
-19. Build: `cd android && export JAVA_HOME="/usr/lib/jvm/java-21-openjdk-amd64" && ./gradlew assembleDebug`
-20. Requires `openjdk-21-jdk-headless` (JRE alone lacks `javac`)
-21. Rust .so must be pre-built: `cargo ndk -t arm64-v8a build --release -p hukiime-android`
+25. Build: `cd android && export JAVA_HOME="/usr/lib/jvm/java-21-openjdk-amd64" && ./gradlew assembleDebug`
+26. Requires `openjdk-21-jdk-headless` (JRE alone lacks `javac`)
+27. Rust .so must be pre-built: `cargo ndk -t arm64-v8a build --release -p hukiime-android`
     then copy to `android/app/src/main/jniLibs/arm64-v8a/libhukiime_android.so`
-22. `.cin` and `.toml` are NOT bundled — user imports via SetupActivity into `filesDir`
-23. `KEY_MODE_TOGGLE = ' '` (null), not space — avoids conflict with space bar
-24. Candidate selkey in Android is page-aware: page * 10 + relIdx, direct commit (bypasses engine)
-25. Engine `candidates()` returns empty in Ambiguous state; press space after key to get candidates
-26. Android SDK: `~/android-sdk/`, NDK: `28.0.13004108`, API: 34
-27. Samsung One UI 7 suppresses `onCreateCandidatesView` / `setCandidatesViewShown` — do NOT use the system candidates view; always embed candidates in the input view instead
-28. `onEvaluateInputViewShown()` overridden to return `true` — input view always shown (compact 1-row when physical keyboard connected)
-29. Physical keyboard mode: CandidateBarView shows [中/EN] + IME name (chinese only) + candidates all in one row; [中/EN] tap toggles mode via `onModeToggle` callback
+28. `.cin` and `.toml` are NOT bundled — user imports via SetupActivity into `filesDir`
+29. `KEY_MODE_TOGGLE = ' '` (null), not space — avoids conflict with space bar
+30. Candidate selkey in Android is page-aware: page * 10 + relIdx, direct commit (bypasses engine)
+31. Engine `candidates()` returns empty in Ambiguous state; press space after key to get candidates
+32. Android SDK: `~/android-sdk/`, NDK: `28.0.13004108`, API: 34
+33. Samsung One UI 7 suppresses `onCreateCandidatesView` / `setCandidatesViewShown` — do NOT use the system candidates view; always embed candidates in the input view instead
+34. `onEvaluateInputViewShown()` overridden to return `true` — input view always shown (compact 1-row when physical keyboard connected)
+35. Physical keyboard mode: CandidateBarView shows [中/EN] + IME name (chinese only) + candidates all in one row; [中/EN] tap toggles mode via `onModeToggle` callback
 
 ---
 
