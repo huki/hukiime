@@ -8,6 +8,7 @@
 #![cfg(windows)]
 #![allow(non_snake_case, clippy::missing_safety_doc)]
 
+mod candidate_window;
 mod class_factory;
 mod registration;
 mod socket;
