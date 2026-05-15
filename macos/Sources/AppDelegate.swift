@@ -27,8 +27,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             .appendingPathComponent("Hukiime")
         guard
             let dir = support,
-            let cin  = try? String(contentsOf: dir.appendingPathComponent("dayi3.cin"),  encoding: .utf8),
-            let toml = try? String(contentsOf: dir.appendingPathComponent("dayi3.toml"), encoding: .utf8)
+            let cin  = try? String(contentsOf: dir.appendingPathComponent("table.cin"),   encoding: .utf8),
+            let toml = try? String(contentsOf: dir.appendingPathComponent("config.toml"), encoding: .utf8)
         else { return nil }
         return RustEngine(cinContent: cin, tomlContent: toml)
     }
