@@ -5,15 +5,12 @@ use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
         Graphics::Gdi::{
-            BeginPaint, EndPaint, GetStockObject, PAINTSTRUCT, SetBkMode,
-            TextOutW, WHITE_BRUSH, TRANSPARENT,
-            CreateFontW, SelectObject, DeleteObject, HBRUSH, HGDIOBJ,
+            BeginPaint, CreateFontW, DeleteObject, EndPaint, GetStockObject,
+            HBRUSH, HGDIOBJ, PAINTSTRUCT, SelectObject, SetBkMode,
+            TextOutW, TRANSPARENT, WHITE_BRUSH,
         },
         System::LibraryLoader::GetModuleHandleW,
-        UI::{
-            Input::KeyboardAndMouse::GetCursorPos,
-            WindowsAndMessaging::*,
-        },
+        UI::WindowsAndMessaging::*,
     },
 };
 
@@ -28,7 +25,6 @@ const PADDING_X: i32 = 10;
 const PADDING_Y: i32 = 6;
 const MIN_WIDTH: i32 = 140;
 
-// Thread-local paint state (TSF runs on UI thread).
 std::thread_local! {
     static PAINT_DATA: std::cell::RefCell<PaintData> = std::cell::RefCell::new(PaintData::default());
 }
@@ -46,17 +42,16 @@ pub fn create_candidate_window() -> isize {
             Err(_) => return 0,
         };
 
-        let hbr_white = HBRUSH(GetStockObject(WHITE_BRUSH).unwrap_or(HGDIOBJ(0)).0);
+        let hbr = HBRUSH(GetStockObject(WHITE_BRUSH).unwrap_or(HGDIOBJ(0)).0);
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(wnd_proc),
             hInstance: hinstance.into(),
-            hbrBackground: hbr_white,
+            hbrBackground: hbr,
             lpszClassName: PCWSTR(CLASS_NAME.as_ptr()),
             style: CS_DROPSHADOW,
             ..Default::default()
         };
-        // Ignore error if class already registered.
         let _ = RegisterClassExW(&wc);
 
         match CreateWindowExW(
@@ -87,8 +82,6 @@ pub fn show_candidates(raw_hwnd: isize, candidates: &[String], selkeys: &[char])
 
     let count = candidates.len() as i32;
     let height = ITEM_HEIGHT * count + PADDING_Y * 2;
-
-    // Measure widest candidate text roughly (2 chars for selkey + ". " + text).
     let max_chars = candidates
         .iter()
         .map(|s| s.chars().count() + 4)
@@ -101,12 +94,9 @@ pub fn show_candidates(raw_hwnd: isize, candidates: &[String], selkeys: &[char])
         let _ = GetCursorPos(&mut pt);
 
         let _ = SetWindowPos(
-            hwnd,
-            HWND_TOPMOST,
-            pt.x,
-            pt.y + 24,
-            width,
-            height,
+            hwnd, HWND_TOPMOST,
+            pt.x, pt.y + 24,
+            width, height,
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
         let _ = InvalidateRect(hwnd, None, true);
@@ -129,17 +119,14 @@ unsafe extern "system" fn wnd_proc(
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
 
-            // Create a font for display.
             let hfont = CreateFontW(
-                18, 0, 0, 0, 400, 0, 0, 0,
-                136, // CHINESEBIG5_CHARSET
-                0, 0, 0, 0,
+                18, 0, 0, 0, 400, 0, 0, 0, 136, 0, 0, 0, 0,
                 PCWSTR::null(),
             );
-            let old_font = if hfont.is_invalid() {
-                None
+            let old_obj = if let Ok(f) = hfont {
+                Some((SelectObject(hdc, f), f))
             } else {
-                Some(SelectObject(hdc, hfont))
+                None
             };
 
             SetBkMode(hdc, TRANSPARENT);
@@ -159,11 +146,9 @@ unsafe extern "system" fn wnd_proc(
                 }
             });
 
-            if let Some(old) = old_font {
+            if let Some((old, font)) = old_obj {
                 SelectObject(hdc, old);
-            }
-            if !hfont.is_invalid() {
-                let _ = DeleteObject(hfont);
+                let _ = DeleteObject(font);
             }
 
             EndPaint(hwnd, &ps);

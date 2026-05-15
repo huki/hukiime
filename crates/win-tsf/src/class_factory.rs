@@ -2,9 +2,9 @@
 
 use crate::{dll_add_ref, dll_release, text_service::HukiimeTextService};
 use windows::{
-    core::{implement, ComObject, IUnknown, IUnknown_Vtbl, Interface, Result, GUID, HRESULT},
+    core::{implement, ComObject, IUnknown, Interface, Ref, Result, BOOL, GUID},
     Win32::{
-        Foundation::{CLASS_E_NOAGGREGATION, E_NOINTERFACE, S_OK},
+        Foundation::{CLASS_E_NOAGGREGATION, E_NOINTERFACE},
         System::Com::{IClassFactory, IClassFactory_Impl},
     },
 };
@@ -21,7 +21,7 @@ impl HukiimeClassFactory {
 impl IClassFactory_Impl for HukiimeClassFactory_Impl {
     fn CreateInstance(
         &self,
-        punkouter: Option<&IUnknown>,
+        punkouter: Ref<'_, IUnknown>,
         riid: *const GUID,
         ppvobject: *mut *mut std::ffi::c_void,
     ) -> Result<()> {
@@ -31,7 +31,7 @@ impl IClassFactory_Impl for HukiimeClassFactory_Impl {
             }
             *ppvobject = std::ptr::null_mut();
 
-            if punkouter.is_some() {
+            if !punkouter.is_null() {
                 return Err(windows::core::Error::from(CLASS_E_NOAGGREGATION));
             }
 
@@ -40,7 +40,7 @@ impl IClassFactory_Impl for HukiimeClassFactory_Impl {
         }
     }
 
-    fn LockServer(&self, flock: windows::Win32::Foundation::BOOL) -> Result<()> {
+    fn LockServer(&self, flock: BOOL) -> Result<()> {
         if flock.as_bool() {
             dll_add_ref();
         } else {

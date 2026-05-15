@@ -1,11 +1,11 @@
 #![cfg(windows)]
 
-use crate::{dll_add_ref, dll_release, socket::DaemonClient, CLSID_HUKIIME, GUID_PROFILE};
+use crate::{dll_add_ref, dll_release, socket::DaemonClient};
 use std::sync::Mutex;
 use windows::{
-    core::{implement, ComObject, Interface, Result, BSTR, GUID},
+    core::{implement, ComObject, Interface, Ref, Result, BOOL, GUID},
     Win32::{
-        Foundation::{BOOL, LPARAM, WPARAM},
+        Foundation::LPARAM,
         UI::{
             Input::KeyboardAndMouse::*,
             TextServices::*,
@@ -56,12 +56,13 @@ impl Drop for HukiimeTextService {
 impl ITfTextInputProcessorEx_Impl for HukiimeTextService_Impl {
     fn ActivateEx(
         &self,
-        ptim: Option<&ITfThreadMgr>,
+        ptim: Ref<'_, ITfThreadMgr>,
         tid: u32,
         dwflags: u32,
     ) -> Result<()> {
         let _ = dwflags;
-        if let Some(mgr) = ptim {
+        if !ptim.is_null() {
+            let mgr = unsafe { &*ptim };
             *self.thread_mgr.lock().unwrap() = Some(mgr.clone());
             *self.client_id.lock().unwrap() = tid;
 
@@ -73,7 +74,6 @@ impl ITfTextInputProcessorEx_Impl for HukiimeTextService_Impl {
                 *self.key_sink_cookie.lock().unwrap() = cookie;
             }
 
-            // Create the candidate window on first activation.
             {
                 let mut hwnd = self.candidate_hwnd.lock().unwrap();
                 if *hwnd == 0 {
@@ -84,6 +84,12 @@ impl ITfTextInputProcessorEx_Impl for HukiimeTextService_Impl {
             self.daemon_activate();
         }
         Ok(())
+    }
+}
+
+impl ITfTextInputProcessor_Impl for HukiimeTextService_Impl {
+    fn Activate(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32) -> Result<()> {
+        self.ActivateEx(ptim, tid, 0)
     }
 
     fn Deactivate(&self) -> Result<()> {
@@ -108,24 +114,14 @@ impl ITfTextInputProcessorEx_Impl for HukiimeTextService_Impl {
     }
 }
 
-impl ITfTextInputProcessor_Impl for HukiimeTextService_Impl {
-    fn Activate(&self, ptim: Option<&ITfThreadMgr>, tid: u32) -> Result<()> {
-        self.ActivateEx(ptim, tid, 0)
-    }
-    fn Deactivate(&self) -> Result<()> {
-        ITfTextInputProcessorEx_Impl::Deactivate(self)
-    }
-}
-
 // ── ITfCompositionSink ────────────────────────────────────────────────────────
 
 impl ITfCompositionSink_Impl for HukiimeTextService_Impl {
     fn OnCompositionTerminated(
         &self,
         _ec: u32,
-        _pcomposition: Option<&ITfComposition>,
+        _pcomposition: Ref<'_, ITfComposition>,
     ) -> Result<()> {
-        // The host terminated our composition (e.g. focus change).
         *self.composition.lock().unwrap() = None;
         *self.composing.lock().unwrap() = false;
         Ok(())
@@ -139,94 +135,81 @@ impl ITfKeyEventSink_Impl for HukiimeTextService_Impl {
 
     fn OnTestKeyDown(
         &self,
-        _pic: Option<&ITfContext>,
+        _pic: Ref<'_, ITfContext>,
         wparam: WPARAM,
         _lparam: LPARAM,
-        pfeat: *mut BOOL,
-    ) -> Result<()> {
-        let eaten = self.should_eat_key(wparam.0 as u32);
-        unsafe { *pfeat = BOOL::from(eaten); }
-        Ok(())
+    ) -> Result<BOOL> {
+        Ok(BOOL::from(self.should_eat_key(wparam.0 as u32)))
     }
 
     fn OnTestKeyUp(
         &self,
-        _pic: Option<&ITfContext>,
+        _pic: Ref<'_, ITfContext>,
         _wparam: WPARAM,
         _lparam: LPARAM,
-        pfeat: *mut BOOL,
-    ) -> Result<()> {
-        unsafe { *pfeat = BOOL::from(false); }
-        Ok(())
+    ) -> Result<BOOL> {
+        Ok(BOOL::from(false))
     }
 
     fn OnKeyDown(
         &self,
-        pic: Option<&ITfContext>,
+        pic: Ref<'_, ITfContext>,
         wparam: WPARAM,
-        lparam: LPARAM,
-        pfeat: *mut BOOL,
-    ) -> Result<()> {
+        _lparam: LPARAM,
+    ) -> Result<BOOL> {
         let vk = wparam.0 as u32;
         if !self.should_eat_key(vk) {
-            unsafe { *pfeat = BOOL::from(false); }
-            return Ok(());
+            return Ok(BOOL::from(false));
         }
 
         let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } as u16 & 0x8000 != 0;
         let ctrl  = unsafe { GetKeyState(VK_CONTROL.0 as i32) } as u16 & 0x8000 != 0;
 
-        // Ctrl+Space: toggle Chinese mode.
         if ctrl && vk == VK_SPACE.0 as u32 {
             self.daemon_toggle_mode();
-            unsafe { *pfeat = BOOL::from(true); }
-            return Ok(());
+            return Ok(BOOL::from(true));
         }
 
-        // PgUp / PgDn for candidate paging.
         if vk == VK_PRIOR.0 as u32 {
             self.daemon_page_up();
-            unsafe { *pfeat = BOOL::from(true); }
-            return Ok(());
+            return Ok(BOOL::from(true));
         }
         if vk == VK_NEXT.0 as u32 {
             self.daemon_page_down();
-            unsafe { *pfeat = BOOL::from(true); }
-            return Ok(());
+            return Ok(BOOL::from(true));
         }
 
         let key_char = vk_to_char(vk, shift);
         if let Some(ch) = key_char {
             let responses = self.daemon_key(ch, shift);
-            if let (Some(pic), Some(mgr)) = (pic, self.thread_mgr.lock().unwrap().as_ref()) {
-                for resp in responses {
-                    self.handle_response(pic, mgr, resp);
+            if !pic.is_null() {
+                let pic_ref = unsafe { &*pic };
+                if let Some(mgr) = self.thread_mgr.lock().unwrap().as_ref() {
+                    // Clone responses before the loop to avoid lock issues.
+                    for resp in responses {
+                        self.handle_response(pic_ref, mgr, resp);
+                    }
                 }
             }
         }
-        unsafe { *pfeat = BOOL::from(key_char.is_some()); }
-        Ok(())
+        Ok(BOOL::from(key_char.is_some()))
     }
 
     fn OnKeyUp(
         &self,
-        _pic: Option<&ITfContext>,
+        _pic: Ref<'_, ITfContext>,
         _wparam: WPARAM,
         _lparam: LPARAM,
-        pfeat: *mut BOOL,
-    ) -> Result<()> {
-        unsafe { *pfeat = BOOL::from(false); }
-        Ok(())
+    ) -> Result<BOOL> {
+        Ok(BOOL::from(false))
     }
 
     fn OnPreservedKey(
         &self,
-        _pic: Option<&ITfContext>,
+        _pic: Ref<'_, ITfContext>,
         _rguid: *const GUID,
-        pfeat: *mut BOOL,
-    ) -> Result<()> {
-        unsafe { *pfeat = BOOL::from(false); }
-        Ok(())
+    ) -> Result<BOOL> {
+        Ok(BOOL::from(false))
     }
 }
 
@@ -239,15 +222,15 @@ impl HukiimeTextService_Impl {
         if !chinese && !composing { return false; }
         matches!(
             vk,
-            v if (v >= 0x41 && v <= 0x5A)   // A-Z
-              || (v >= 0x30 && v <= 0x39)    // 0-9
+            v if (v >= 0x41 && v <= 0x5A)
+              || (v >= 0x30 && v <= 0x39)
               || v == VK_SPACE.0 as u32
               || v == VK_BACK.0 as u32
               || v == VK_RETURN.0 as u32
               || v == VK_ESCAPE.0 as u32
               || v == VK_DELETE.0 as u32
-              || v == VK_PRIOR.0 as u32      // PageUp
-              || v == VK_NEXT.0 as u32       // PageDown
+              || v == VK_PRIOR.0 as u32
+              || v == VK_NEXT.0 as u32
               || matches!(v, 0xBA | 0xBB | 0xBC | 0xBD | 0xBE | 0xBF
                            | 0xC0 | 0xDB | 0xDC | 0xDD | 0xDE)
         )
@@ -379,7 +362,6 @@ impl HukiimeTextService_Impl {
         }
     }
 
-    /// Set (or update) the preedit composition text.
     fn set_preedit(&self, pic: &ITfContext, text: &str) {
         let tid = *self.client_id.lock().unwrap();
         unsafe {
@@ -390,7 +372,6 @@ impl HukiimeTextService_Impl {
 
             let wide: Vec<u16> = text.encode_utf16().collect();
 
-            // If a composition is already active, update its range text in place.
             {
                 let comp_guard = self.composition.lock().unwrap();
                 if let Some(comp) = comp_guard.as_ref() {
@@ -401,15 +382,10 @@ impl HukiimeTextService_Impl {
                 }
             }
 
-            // No existing composition — insert the text and start one over it.
             let insert: Result<ITfInsertAtSelection> = pic.cast();
             if let Ok(insert) = insert {
                 let mut range: Option<ITfRange> = None.into();
-                // TF_IAS_NOQUERY inserts without returning range; use 0 to get the range back.
                 if insert.InsertTextAtSelection(tid, TF_IAS_NOQUERY, &wide, &mut range).is_ok() {
-                    // Re-query: get current selection range to start composition over it.
-                    // Some hosts don't return the range with TF_IAS_NOQUERY, so we try
-                    // to start composition over the whole context or current selection.
                     if let Ok(ctx_comp) = pic.cast::<ITfContextComposition>() {
                         if let Ok(sink) = self.cast::<ITfCompositionSink>() {
                             if let Ok(comp) = ctx_comp.StartComposition(tid, range.as_ref(), &sink) {
@@ -429,9 +405,6 @@ impl HukiimeTextService_Impl {
         }
     }
 
-    /// Send VK_BACK or VK_DELETE via SendInput to delete surrounding text.
-    /// offset < 0 → Backspace (delete before cursor)
-    /// offset == 0 → Delete (delete after cursor)
     fn delete_surrounding(&self, _pic: &ITfContext, offset: i32, nchars: i32) {
         let vk = if offset < 0 { VK_BACK } else { VK_DELETE };
         let count = nchars.max(1) as usize;
