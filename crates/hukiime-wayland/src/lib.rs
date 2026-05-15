@@ -458,20 +458,19 @@ impl Dispatch<zwp_input_method_keyboard_grab_v2::ZwpInputMethodKeyboardGrabV2, (
                 let pressed = key_state == WEnum::Value(wl_keyboard::KeyState::Pressed);
 
                 if !state.active {
-                    // Key arrived in the same dispatch batch as Deactivate, before grab.release()
-                    // was flushed to the compositor. Forward via vk so it reaches the focused window.
-                    let is_modifier = matches!(key, 29 | 97 | 56 | 100 | 42 | 54);
-                    if !is_modifier {
-                        let cur_mods = (if state.ctrl_pressed { 0x4u32 } else { 0 })
-                            | (if state.alt_pressed  { 0x8u32 } else { 0 })
-                            | (if state.shift_pressed { 0x1u32 } else { 0 })
-                            | state.mods_locked;
-                        if pressed {
-                            state.forwarded_keys.insert(key);
-                            state.pending_forward.push((time, key, 1, cur_mods));
-                        } else if state.forwarded_keys.remove(&key) {
-                            state.pending_forward.push((time, key, 0, cur_mods));
-                        }
+                    // Grab is persistent; when no text input is active all keys must be forwarded
+                    // via vk so they reach the focused window (e.g. Remmina, games). This includes
+                    // modifier keys (Shift/Ctrl/Alt) — the Modifiers event only updates modifier
+                    // state but does not deliver key press/release events to the focused window.
+                    let cur_mods = (if state.ctrl_pressed { 0x4u32 } else { 0 })
+                        | (if state.alt_pressed  { 0x8u32 } else { 0 })
+                        | (if state.shift_pressed { 0x1u32 } else { 0 })
+                        | state.mods_locked;
+                    if pressed {
+                        state.forwarded_keys.insert(key);
+                        state.pending_forward.push((time, key, 1, cur_mods));
+                    } else if state.forwarded_keys.remove(&key) {
+                        state.pending_forward.push((time, key, 0, cur_mods));
                     }
                     return;
                 }
@@ -508,8 +507,10 @@ impl Dispatch<zwp_input_method_keyboard_grab_v2::ZwpInputMethodKeyboardGrabV2, (
 
                 // Sticky routing: routing decision (vk vs daemon) is made at initial press and
                 // reused for all repeat/release events. This ensures Ctrl+A repeats still go to
-                // vk even after Ctrl is released. Shift is excluded (handled by tap detection).
-                if !is_shift_key {
+                // vk even after Ctrl is released. Shift is excluded from normal sticky routing
+                // (handled by tap detection below) UNLESS it was forwarded while !active, in which
+                // case its release must also be forwarded (not consumed by tap detection).
+                if !is_shift_key || state.forwarded_keys.contains(&key) {
                     if !pressed || is_repeat {
                         if state.forwarded_keys.contains(&key) {
                             state.pending_forward.push((time, key, if pressed { 1 } else { 0 }, cur_mods));
