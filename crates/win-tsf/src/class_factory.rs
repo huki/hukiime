@@ -21,7 +21,7 @@ impl HukiimeClassFactory {
 impl IClassFactory_Impl for HukiimeClassFactory_Impl {
     fn CreateInstance(
         &self,
-        punkouter: Ref<'_, IUnknown>,
+        punkouter: Ref<'_, windows::core::IUnknown>,
         riid: *const GUID,
         ppvobject: *mut *mut std::ffi::c_void,
     ) -> Result<()> {
@@ -35,8 +35,18 @@ impl IClassFactory_Impl for HukiimeClassFactory_Impl {
                 return Err(windows::core::Error::from(CLASS_E_NOAGGREGATION));
             }
 
+            crate::tsf_log("CreateInstance: creating text service");
             let service = HukiimeTextService::new();
-            service.query(riid, ppvobject).ok()
+            match service.cast::<IUnknown>() {
+                Ok(unk) => {
+                    crate::tsf_log("CreateInstance: ok");
+                    unk.query(riid, ppvobject).ok()
+                }
+                Err(e) => {
+                    crate::tsf_log(&format!("CreateInstance: err {:?}", e));
+                    Err(e)
+                }
+            }
         }
     }
 

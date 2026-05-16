@@ -1,11 +1,11 @@
 #![cfg(windows)]
 
 use crate::{dll_add_ref, dll_release, socket::DaemonClient};
-use std::sync::Mutex;
+use std::{mem::ManuallyDrop, sync::Mutex};
 use windows::{
     core::{implement, ComObject, Interface, Ref, Result, BOOL, GUID},
     Win32::{
-        Foundation::LPARAM,
+        Foundation::{LPARAM, WPARAM},
         UI::{
             Input::KeyboardAndMouse::*,
             TextServices::*,
@@ -24,7 +24,7 @@ pub struct HukiimeTextService {
     composition: Mutex<Option<ITfComposition>>,
     selkeys: Mutex<Vec<char>>,
     space_is_index0: Mutex<bool>,
-    candidate_hwnd: Mutex<isize>,
+    candidate_hwnd: Mutex<usize>,
 }
 
 impl HukiimeTextService {
@@ -43,6 +43,13 @@ impl HukiimeTextService {
             candidate_hwnd: Mutex::new(0),
         })
     }
+
+    /// Borrow self as ITfTextInputProcessorEx without AddRef (ManuallyDrop prevents Release).
+    /// Safe within _Impl methods because `self` IS the COM object and its lifetime is
+    /// guaranteed by the caller holding at least one reference.
+    unsafe fn borrow_as_impl_iface(raw: *const HukiimeTextService_Impl) -> ManuallyDrop<ITfTextInputProcessorEx> {
+        ManuallyDrop::new(ITfTextInputProcessorEx::from_raw(raw as *mut std::ffi::c_void))
+    }
 }
 
 impl Drop for HukiimeTextService {
@@ -58,30 +65,17 @@ impl ITfTextInputProcessorEx_Impl for HukiimeTextService_Impl {
         &self,
         ptim: Ref<'_, ITfThreadMgr>,
         tid: u32,
-        dwflags: u32,
+        _dwflags: u32,
     ) -> Result<()> {
-        let _ = dwflags;
-        if !ptim.is_null() {
-            let mgr = unsafe { &*ptim };
+        crate::tsf_log("ActivateEx: called");
+        if let Some(mgr) = (*ptim).as_ref() {
+            crate::tsf_log("ActivateEx: got thread mgr");
             *self.thread_mgr.lock().unwrap() = Some(mgr.clone());
             *self.client_id.lock().unwrap() = tid;
-
-            unsafe {
-                let source: ITfSource = mgr.cast()?;
-                let sink: ITfKeyEventSink = self.cast()?;
-                let mut cookie = TF_INVALID_COOKIE;
-                source.AdviseSink(&ITfKeyEventSink::IID, &sink, &mut cookie)?;
-                *self.key_sink_cookie.lock().unwrap() = cookie;
-            }
-
-            {
-                let mut hwnd = self.candidate_hwnd.lock().unwrap();
-                if *hwnd == 0 {
-                    *hwnd = crate::candidate_window::create_candidate_window();
-                }
-            }
-
             self.daemon_activate();
+            crate::tsf_log("ActivateEx: done");
+        } else {
+            crate::tsf_log("ActivateEx: ptim was None");
         }
         Ok(())
     }
@@ -93,6 +87,7 @@ impl ITfTextInputProcessor_Impl for HukiimeTextService_Impl {
     }
 
     fn Deactivate(&self) -> Result<()> {
+        crate::tsf_log("Deactivate: called");
         let cookie = *self.key_sink_cookie.lock().unwrap();
         if cookie != TF_INVALID_COOKIE {
             if let Some(mgr) = self.thread_mgr.lock().unwrap().as_ref() {
@@ -169,7 +164,6 @@ impl ITfKeyEventSink_Impl for HukiimeTextService_Impl {
             self.daemon_toggle_mode();
             return Ok(BOOL::from(true));
         }
-
         if vk == VK_PRIOR.0 as u32 {
             self.daemon_page_up();
             return Ok(BOOL::from(true));
@@ -182,10 +176,9 @@ impl ITfKeyEventSink_Impl for HukiimeTextService_Impl {
         let key_char = vk_to_char(vk, shift);
         if let Some(ch) = key_char {
             let responses = self.daemon_key(ch, shift);
-            if !pic.is_null() {
-                let pic_ref = unsafe { &*pic };
-                if let Some(mgr) = self.thread_mgr.lock().unwrap().as_ref() {
-                    // Clone responses before the loop to avoid lock issues.
+            if let Some(pic_ref) = (*pic).as_ref() {
+                let mgr_guard = self.thread_mgr.lock().unwrap();
+                if let Some(mgr) = mgr_guard.as_ref() {
                     for resp in responses {
                         self.handle_response(pic_ref, mgr, resp);
                     }
@@ -348,16 +341,10 @@ impl HukiimeTextService_Impl {
 
     fn insert_text(&self, pic: &ITfContext, text: &str) {
         unsafe {
-            let insert: Result<ITfInsertAtSelection> = pic.cast();
-            if let Ok(insert) = insert {
+            if let Ok(insert) = pic.cast::<ITfInsertAtSelection>() {
                 let tid = *self.client_id.lock().unwrap();
                 let wide: Vec<u16> = text.encode_utf16().collect();
-                let _ = insert.InsertTextAtSelection(
-                    tid,
-                    TF_IAS_NOQUERY,
-                    &wide,
-                    &mut None.into(),
-                );
+                let _ = insert.InsertTextAtSelection(tid, TF_IAS_NOQUERY, &wide);
             }
         }
     }
@@ -372,6 +359,7 @@ impl HukiimeTextService_Impl {
 
             let wide: Vec<u16> = text.encode_utf16().collect();
 
+            // Update existing composition range in-place if possible.
             {
                 let comp_guard = self.composition.lock().unwrap();
                 if let Some(comp) = comp_guard.as_ref() {
@@ -382,15 +370,16 @@ impl HukiimeTextService_Impl {
                 }
             }
 
-            let insert: Result<ITfInsertAtSelection> = pic.cast();
-            if let Ok(insert) = insert {
-                let mut range: Option<ITfRange> = None.into();
-                if insert.InsertTextAtSelection(tid, TF_IAS_NOQUERY, &wide, &mut range).is_ok() {
+            // Insert text and start composition over the returned range.
+            if let Ok(insert) = pic.cast::<ITfInsertAtSelection>() {
+                if let Ok(range) = insert.InsertTextAtSelection(tid, TF_IAS_NOQUERY, &wide) {
                     if let Ok(ctx_comp) = pic.cast::<ITfContextComposition>() {
-                        if let Ok(sink) = self.cast::<ITfCompositionSink>() {
-                            if let Ok(comp) = ctx_comp.StartComposition(tid, range.as_ref(), &sink) {
-                                *self.composition.lock().unwrap() = Some(comp);
-                            }
+                        // Get ITfCompositionSink by borrowing self via the COM ABI.
+                        let borrowed = HukiimeTextService::borrow_as_impl_iface(self);
+                        let sink: Result<ITfCompositionSink> = borrowed.cast();
+                        let sink_ref = sink.as_ref().ok().map(|s| s as &ITfCompositionSink);
+                        if let Ok(comp) = ctx_comp.StartComposition(tid, Some(&range), sink_ref) {
+                            *self.composition.lock().unwrap() = Some(comp);
                         }
                     }
                 }
@@ -398,7 +387,7 @@ impl HukiimeTextService_Impl {
         }
     }
 
-    fn end_composition(&self, pic: &ITfContext) {
+    fn end_composition(&self, _pic: &ITfContext) {
         let tid = *self.client_id.lock().unwrap();
         if let Some(comp) = self.composition.lock().unwrap().take() {
             unsafe { let _ = comp.EndComposition(tid); }

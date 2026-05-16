@@ -15,10 +15,9 @@ mod socket;
 mod text_service;
 
 use windows::{
-    core::{GUID, HRESULT},
+    core::{IUnknown, Interface, GUID, HRESULT},
     Win32::{
         Foundation::{CLASS_E_CLASSNOTAVAILABLE, E_NOINTERFACE, S_FALSE, S_OK},
-        System::Com::IClassFactory,
     },
 };
 
@@ -44,6 +43,22 @@ pub const GUID_PROFILE: GUID = GUID::from_values(
 
 /// Traditional Chinese LCID.
 pub const LANG_ZH_TW: u16 = 0x0404;
+
+// ── Debug logging ────────────────────────────────────────────────────────────
+
+pub(crate) fn tsf_log(msg: &str) {
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true).append(true)
+        .open("C:\\hukiime-tsf.log")
+    {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let _ = writeln!(f, "[{ts}] {msg}");
+    }
+}
 
 // ── DLL reference count ───────────────────────────────────────────────────────
 
@@ -73,8 +88,12 @@ pub unsafe extern "system" fn DllGetClassObject(
         return CLASS_E_CLASSNOTAVAILABLE;
     }
 
-    let factory: IClassFactory = class_factory::HukiimeClassFactory::new().into();
-    factory.query(riid, ppv)
+    tsf_log("DllGetClassObject: creating factory");
+    let factory = class_factory::HukiimeClassFactory::new();
+    match factory.cast::<IUnknown>() {
+        Ok(unk) => { tsf_log("DllGetClassObject: ok"); unk.query(riid, ppv) }
+        Err(e) => { tsf_log(&format!("DllGetClassObject: err {:?}", e)); e.code() }
+    }
 }
 
 #[no_mangle]

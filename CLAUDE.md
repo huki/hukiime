@@ -416,10 +416,17 @@ systemctl --user restart hukiimed hukiime-wayland
 ### Windows-specific notes
 19. Windows TSF development is on branch `windows-dev`
 20. TCP socket port: `51423` (defined as `PORT` in `hukiime-socket/src/lib.rs`)
-21. Build on Windows VM: `cargo build -p win-tsf` (requires MSVC toolchain)
+21. Build on Windows VM: `cargo build --release -p win-tsf` (requires MSVC toolchain)
 22. Register DLL: `regsvr32 win_tsf.dll` / unregister: `regsvr32 /u win_tsf.dll`
 23. `win-tsf` crate has `#![cfg(windows)]` — compiles as empty lib on Linux
-24. TSF TODO: test on Windows VM, display attributes (underline) on preedit range, cursor-position-based candidate window
+24. TSF TODO: display attributes (underline) on preedit range, cursor-position-based candidate window
+25. windows-rs 0.61 API notes:
+    - `ComObject<T>` does NOT implement `Interface`; use `obj.cast::<IUnknown>()?` then `.query()`
+    - `AdviseSink` returns `Result<u32>` (cookie); no out-param `*mut u32` argument
+    - Registry functions (`RegCreateKeyExW` etc.) return `WIN32_ERROR`; use `.ok()?` not `?`
+    - `CreateWindowExW` hInstance is `Option<HINSTANCE>`; `InvalidateRect` first arg is `Option<HWND>`
+    - `FONT_PITCH_AND_FAMILY` type does not exist; pass `0u32` for that CreateFontW parameter
+    - `Ref<'_, T>` dereferences safely (no `unsafe` needed); `(*ref_val).as_ref()` → `Option<&T>`
 
 ### Android-specific notes
 25. Build: `cd android && export JAVA_HOME="/usr/lib/jvm/java-21-openjdk-amd64" && ./gradlew assembleDebug`

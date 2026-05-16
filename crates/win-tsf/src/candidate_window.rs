@@ -3,11 +3,12 @@
 use windows::{
     core::PCWSTR,
     Win32::{
-        Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
+        Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM},
         Graphics::Gdi::{
             BeginPaint, CreateFontW, DeleteObject, EndPaint, GetStockObject,
-            HBRUSH, HGDIOBJ, PAINTSTRUCT, SelectObject, SetBkMode,
-            TextOutW, TRANSPARENT, WHITE_BRUSH,
+            FONT_CHARSET, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION,
+            FONT_QUALITY, HBRUSH, HGDIOBJ, InvalidateRect, PAINTSTRUCT,
+            SelectObject, SetBkMode, TextOutW, TRANSPARENT, WHITE_BRUSH,
         },
         System::LibraryLoader::GetModuleHandleW,
         UI::WindowsAndMessaging::*,
@@ -35,18 +36,18 @@ struct PaintData {
     selkeys: Vec<char>,
 }
 
-pub fn create_candidate_window() -> isize {
+pub fn create_candidate_window() -> usize {
     unsafe {
         let hinstance = match GetModuleHandleW(None) {
             Ok(h) => h,
             Err(_) => return 0,
         };
 
-        let hbr = HBRUSH(GetStockObject(WHITE_BRUSH).unwrap_or(HGDIOBJ(0)).0);
+        let hbr = HBRUSH(GetStockObject(WHITE_BRUSH).0);
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(wnd_proc),
-            hInstance: hinstance.into(),
+            hInstance: HINSTANCE(hinstance.0),
             hbrBackground: hbr,
             lpszClassName: PCWSTR(CLASS_NAME.as_ptr()),
             style: CS_DROPSHADOW,
@@ -60,19 +61,19 @@ pub fn create_candidate_window() -> isize {
             PCWSTR::null(),
             WS_POPUP | WS_BORDER,
             0, 0, MIN_WIDTH, ITEM_HEIGHT,
-            None, None, hinstance, None,
+            None, None, Some(HINSTANCE(hinstance.0)), None,
         ) {
-            Ok(hwnd) => hwnd.0,
+            Ok(hwnd) => hwnd.0 as usize,
             Err(_) => 0,
         }
     }
 }
 
-pub fn show_candidates(raw_hwnd: isize, candidates: &[String], selkeys: &[char]) {
+pub fn show_candidates(raw_hwnd: usize, candidates: &[String], selkeys: &[char]) {
     if raw_hwnd == 0 || candidates.is_empty() {
         return;
     }
-    let hwnd = HWND(raw_hwnd);
+    let hwnd = HWND(raw_hwnd as *mut std::ffi::c_void);
 
     PAINT_DATA.with(|cell| {
         let mut data = cell.borrow_mut();
@@ -94,18 +95,18 @@ pub fn show_candidates(raw_hwnd: isize, candidates: &[String], selkeys: &[char])
         let _ = GetCursorPos(&mut pt);
 
         let _ = SetWindowPos(
-            hwnd, HWND_TOPMOST,
+            hwnd, Some(HWND_TOPMOST),
             pt.x, pt.y + 24,
             width, height,
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
-        let _ = InvalidateRect(hwnd, None, true);
+        let _ = InvalidateRect(Some(hwnd), None, true);
     }
 }
 
-pub fn hide_candidate_window(raw_hwnd: isize) {
+pub fn hide_candidate_window(raw_hwnd: usize) {
     if raw_hwnd == 0 { return; }
-    unsafe { let _ = ShowWindow(HWND(raw_hwnd), SW_HIDE); }
+    unsafe { let _ = ShowWindow(HWND(raw_hwnd as *mut std::ffi::c_void), SW_HIDE); }
 }
 
 unsafe extern "system" fn wnd_proc(
@@ -120,11 +121,16 @@ unsafe extern "system" fn wnd_proc(
             let hdc = BeginPaint(hwnd, &mut ps);
 
             let hfont = CreateFontW(
-                18, 0, 0, 0, 400, 0, 0, 0, 136, 0, 0, 0, 0,
+                18, 0, 0, 0, 400, 0, 0, 0,
+                FONT_CHARSET(136),
+                FONT_OUTPUT_PRECISION(0),
+                FONT_CLIP_PRECISION(0),
+                FONT_QUALITY(0),
+                0u32,
                 PCWSTR::null(),
             );
-            let old_obj = if let Ok(f) = hfont {
-                Some((SelectObject(hdc, f), f))
+            let old_obj = if !hfont.is_invalid() {
+                Some((SelectObject(hdc, HGDIOBJ(hfont.0)), hfont))
             } else {
                 None
             };
@@ -148,7 +154,7 @@ unsafe extern "system" fn wnd_proc(
 
             if let Some((old, font)) = old_obj {
                 SelectObject(hdc, old);
-                let _ = DeleteObject(font);
+                let _ = DeleteObject(HGDIOBJ(font.0));
             }
 
             EndPaint(hwnd, &ps);

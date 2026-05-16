@@ -162,27 +162,41 @@ fn extract_i32(json: &str, prefix: &str) -> Option<i32> {
 
 fn parse_candidates(json: &str) -> Vec<String> {
     let mut result = Vec::new();
-    let start = json.find("\"candidates\":[")?;
-    let rest = &json[start + 14..];
+    let prefix = "\"candidates\":[";
+    let start = match json.find(prefix) {
+        Some(p) => p + prefix.len(),
+        None => return result,
+    };
+    let rest = &json[start..];
     let end = rest.find(']').unwrap_or(rest.len());
     let inner = &rest[..end];
-    let mut i = 0;
-    while i < inner.len() {
-        if inner.as_bytes()[i] == b'"' {
-            i += 1;
-            if let Some(text) = extract_string(&inner[i..].trim_start_matches('"').to_string()
-                                                .chars()
-                                                .fold(format!("\"text\":\""), |mut s, c| { s.push(c); s }),
-                                               "\"text\":\"") {
-                result.push(text);
+    let mut chars = inner.chars().peekable();
+    while let Some(&c) = chars.peek() {
+        if c == '"' {
+            chars.next();
+            let mut s = String::new();
+            loop {
+                match chars.next() {
+                    None | Some('"') => break,
+                    Some('\\') => match chars.next() {
+                        Some('u') => {
+                            let hex: String = chars.by_ref().take(4).collect();
+                            if let Ok(n) = u32::from_str_radix(&hex, 16) {
+                                if let Some(ch) = char::from_u32(n) { s.push(ch); }
+                            }
+                        }
+                        Some('n') => s.push('\n'),
+                        Some('r') => s.push('\r'),
+                        Some('t') => s.push('\t'),
+                        Some(ch) => s.push(ch),
+                        None => break,
+                    },
+                    Some(ch) => s.push(ch),
+                }
             }
-            // Simple scan to next candidate
-            while i < inner.len() && inner.as_bytes()[i] != b'"' { i += 1; }
-            if i < inner.len() { i += 1; }
-            while i < inner.len() && inner.as_bytes()[i] != b',' && inner.as_bytes()[i] != b']' { i += 1; }
-            i += 1;
+            result.push(s);
         } else {
-            i += 1;
+            chars.next();
         }
     }
     result
