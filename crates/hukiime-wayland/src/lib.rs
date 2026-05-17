@@ -126,6 +126,7 @@ pub struct CandidateWindow {
     popup: Option<zwp_input_popup_surface_v2::ZwpInputPopupSurfaceV2>,
     selkeys: Vec<char>,
     space_is_index0: bool,
+    vertical: bool,
 }
 
 impl CandidateWindow {
@@ -137,11 +138,15 @@ impl CandidateWindow {
             popup: None,
             selkeys: vec!['\'', '[', ']', '-', '\\', '"', '{', '}', '_'],
             space_is_index0: true,
+            vertical: false,
         }
     }
     pub fn update_selkeys(&mut self, selkeys: Vec<char>, space_is_index0: bool) {
         self.selkeys = selkeys;
         self.space_is_index0 = space_is_index0;
+    }
+    pub fn update_layout(&mut self, vertical: bool) {
+        self.vertical = vertical;
     }
     fn create_popup(
         &mut self,
@@ -157,49 +162,83 @@ impl CandidateWindow {
         self.draw(shm, qh);
     }
 
+    fn selkey_for(&self, i: usize) -> String {
+        if i == 0 && self.space_is_index0 {
+            return '\u{2423}'.to_string(); // ␣ space selects index 0
+        }
+        let sel_i = if self.space_is_index0 { i - 1 } else { i };
+        self.selkeys.get(sel_i).map(|c| c.to_string()).unwrap_or_default()
+    }
+
     fn draw(&mut self, shm: &wl_shm::WlShm, qh: &QueueHandle<ImeState>) {
         let surface = match &self.surface {
             Some(s) => s.clone(),
             None => return,
         };
 
-        let mut text = String::new();
-        for (i, cand) in self.current_candidates.iter().take(10).enumerate() {
-            if i > 0 { text.push(' '); }
-            if i == 0 && self.space_is_index0 {
-                text.push('\u{2423}'); // space selects index 0
-            } else if i == 0 && !self.space_is_index0 {
-                if let Some(sel) = self.selkeys.get(0) {
-                    text.push(*sel);
-                }
-            } else if let Some(sel) = self.selkeys.get(if self.space_is_index0 { i - 1 } else { i }) {
-                text.push(*sel);
-            }
-            text.push_str(cand);
-        }
+        let n = self.current_candidates.len().min(10);
+        if n == 0 { return; }
 
-        let (width, height) = (400i32, 40i32);
-        let stride = width * 4;
-        let size = (stride * height) as usize;
+        let (width, height, stride, size) = if self.vertical {
+            let row_h = 28i32;
+            let w = 60i32;
+            let h = row_h * n as i32;
+            (w, h, w * 4, (w * 4 * h) as usize)
+        } else {
+            let w = 400i32;
+            let h = 40i32;
+            (w, h, w * 4, (w * 4 * h) as usize)
+        };
 
         let mut cairo_surface = ImageSurface::create(Format::ARgb32, width, height)
             .expect("failed to create cairo surface");
         {
             let cr = Context::new(&cairo_surface).expect("failed to create cairo context");
-            cr.set_source_rgba(0.0, 0.0, 0.0, 0.85);
-            cr.paint().ok();
-            cr.set_source_rgba(1.0, 1.0, 1.0, 1.0);
             cr.select_font_face("Noto Sans CJK TC", cairo::FontSlant::Normal, cairo::FontWeight::Normal);
             cr.set_font_size(20.0);
-            cr.move_to(10.0, 28.0);
-            cr.show_text(&text).ok();
+
+            if self.vertical {
+                let row_h = 28.0f64;
+                let baseline_offset = row_h - 7.0;
+                for (i, cand) in self.current_candidates.iter().take(10).enumerate() {
+                    // alternate row background
+                    if i % 2 == 0 {
+                        cr.set_source_rgba(0.0, 0.0, 0.0, 0.85);
+                    } else {
+                        cr.set_source_rgba(0.1, 0.1, 0.1, 0.90);
+                    }
+                    cr.rectangle(0.0, i as f64 * row_h, width as f64, row_h);
+                    cr.fill().ok();
+
+                    let y = i as f64 * row_h + baseline_offset;
+                    cr.set_source_rgba(1.0, 1.0, 1.0, 1.0);
+                    // selkey column (left-aligned at x=5)
+                    cr.move_to(5.0, y);
+                    cr.show_text(&self.selkey_for(i)).ok();
+                    // candidate column (left-aligned at x=24)
+                    cr.move_to(24.0, y);
+                    cr.show_text(cand).ok();
+                }
+            } else {
+                cr.set_source_rgba(0.0, 0.0, 0.0, 0.85);
+                cr.paint().ok();
+                cr.set_source_rgba(1.0, 1.0, 1.0, 1.0);
+                let mut text = String::new();
+                for (i, cand) in self.current_candidates.iter().take(10).enumerate() {
+                    if i > 0 { text.push(' '); }
+                    text.push_str(&self.selkey_for(i));
+                    text.push_str(cand);
+                }
+                cr.move_to(10.0, 28.0);
+                cr.show_text(&text).ok();
+            }
         }
         cairo_surface.flush();
 
         let data = cairo_surface.data().expect("failed to get cairo surface data");
 
-        use std::os::unix::io::AsFd;
         use std::io::Write;
+        use std::os::unix::io::AsFd;
         let mut tmp = tempfile::tempfile().expect("failed to create tempfile");
         tmp.write_all(&data).expect("failed to write tempfile");
 
@@ -770,8 +809,9 @@ pub fn run() -> anyhow::Result<()> {
                             }
                         }
                         ServerMessage::None => {}
-                        ServerMessage::Config { selkeys, space_is_index0 } => {
+                        ServerMessage::Config { selkeys, space_is_index0, candidate_layout_vertical } => {
                             state.candidate_window.update_selkeys(selkeys, space_is_index0);
+                            state.candidate_window.update_layout(candidate_layout_vertical);
                         }
                     }
                 }

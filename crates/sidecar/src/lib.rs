@@ -8,6 +8,29 @@ pub struct SidecarConfig {
     pub selection: SelectionConfig,
     pub commit: CommitConfig,
     pub switching: SwitchingConfig,
+    pub ui: UiConfig,
+}
+
+/// UI display configuration
+#[derive(Debug, Deserialize, Clone)]
+#[serde(default)]
+pub struct UiConfig {
+    /// Candidate window layout: "horizontal" (default) or "vertical"
+    pub candidate_layout: CandidateLayout,
+}
+
+#[derive(Debug, Deserialize, Default, PartialEq, Clone)]
+#[serde(rename_all = "lowercase")]
+pub enum CandidateLayout {
+    #[default]
+    Horizontal,
+    Vertical,
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self { candidate_layout: CandidateLayout::Horizontal }
+    }
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -89,6 +112,7 @@ impl Default for SidecarConfig {
             selection: SelectionConfig::default(),
             commit: CommitConfig::default(),
             switching: SwitchingConfig::default(),
+            ui: UiConfig::default(),
         }
     }
 }

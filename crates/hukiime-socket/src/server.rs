@@ -1,7 +1,7 @@
 use crate::switching::{SwitchResult, SwitchingManager};
 use crate::{ClientMessage, ServerMessage};
 use ime_core::{ImeEngine, ImeOutput};
-use sidecar::SwitchingConfig;
+use sidecar::{CandidateLayout, SwitchingConfig, UiConfig};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -10,15 +10,17 @@ pub struct ServerState {
     pub switching: SwitchingManager,
     pub candidate_page: usize,
     pub all_candidates: Vec<String>,
+    pub ui: UiConfig,
 }
 
 impl ServerState {
-    pub fn new(engine: Box<dyn ImeEngine + Send>, switching_config: SwitchingConfig) -> Self {
+    pub fn new(engine: Box<dyn ImeEngine + Send>, switching_config: SwitchingConfig, ui: UiConfig) -> Self {
         Self {
             engine,
             switching: SwitchingManager::new(switching_config),
             candidate_page: 0,
             all_candidates: Vec::new(),
+            ui,
         }
     }
 }
@@ -128,6 +130,7 @@ fn process_message(msg: ClientMessage, state: &Arc<Mutex<ServerState>>) -> Vec<S
                 ServerMessage::Config {
                     selkeys: state.engine.selkeys().to_vec(),
                     space_is_index0: state.engine.space_is_index0(),
+                    candidate_layout_vertical: state.ui.candidate_layout == CandidateLayout::Vertical,
                 },
             ];
         }
@@ -180,6 +183,7 @@ fn process_message(msg: ClientMessage, state: &Arc<Mutex<ServerState>>) -> Vec<S
                 ServerMessage::Config {
                     selkeys: state.engine.selkeys().to_vec(),
                     space_is_index0: state.engine.space_is_index0(),
+                    candidate_layout_vertical: state.ui.candidate_layout == CandidateLayout::Vertical,
                 },
             ]
         }

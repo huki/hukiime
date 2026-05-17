@@ -31,9 +31,10 @@ async fn main() -> anyhow::Result<()> {
         config.selection.space_is_index0 = space_style == 1;
     }
     let switching_config = config.switching.clone();
+    let ui_config = config.ui.clone();
     let engine: Box<dyn ime_core::ImeEngine + Send> = Box::new(TableEngine::new(table, config));
 
-    let state = Arc::new(Mutex::new(ServerState::new(engine, switching_config)));
+    let state = Arc::new(Mutex::new(ServerState::new(engine, switching_config, ui_config)));
 
     run_server(state).await
 }

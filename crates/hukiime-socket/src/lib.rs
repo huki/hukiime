@@ -25,9 +25,10 @@ pub enum ServerMessage {
     Reset,
     None,
     Config {
-    selkeys: Vec<char>,
-    space_is_index0: bool,
-},
+        selkeys: Vec<char>,
+        space_is_index0: bool,
+        candidate_layout_vertical: bool,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize, Default)]
