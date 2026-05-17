@@ -9,12 +9,11 @@ use crate::{CLSID_HUKIIME, GUID_PROFILE, LANG_ZH_TW};
 use windows::{
     core::{Result, GUID, PCWSTR},
     Win32::{
-        Foundation::MAX_PATH,
+        Foundation::{HMODULE, MAX_PATH},
         System::{
             Com::StringFromGUID2,
             LibraryLoader::{
                 GetModuleFileNameW, GetModuleHandleExW,
-                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
                 GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
             },
             Registry::{
@@ -33,21 +32,6 @@ const DISPLAY_NAME: &str = "hukiime";
 const DESCRIPTION: &str = "hukiime Traditional Chinese IME";
 
 pub fn register() -> Result<()> {
-    crate::tsf_log("register: start");
-    let dll_path = match get_dll_path() {
-        Ok(p) => { crate::tsf_log(&format!("register: dll_path={p}")); p }
-        Err(e) => { crate::tsf_log(&format!("register: get_dll_path err {:?}", e)); return Err(e); }
-    };
-    if let Err(e) = register_com_server(&dll_path) {
-        crate::tsf_log(&format!("register: com_server err {:?}", e));
-        return Err(e);
-    }
-    crate::tsf_log("register: com_server ok");
-    if let Err(e) = register_language_profile() {
-        crate::tsf_log(&format!("register: lang_profile err {:?}", e));
-        return Err(e);
-    }
-    crate::tsf_log("register: done");
     Ok(())
 }
 
@@ -57,17 +41,15 @@ pub fn unregister() -> Result<()> {
     Ok(())
 }
 
-/// Get the path of this DLL from the OS.
-/// Uses GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS so we get the DLL's own path,
-/// not the calling process (regsvr32.exe).
+/// Get the path of this DLL by looking up "win_tsf.dll" in the process module list.
 fn get_dll_path() -> Result<String> {
+    let name: Vec<u16> = "win_tsf.dll\0".encode_utf16().collect();
+    let mut hmod = HMODULE::default();
     let mut buf = vec![0u16; MAX_PATH as usize];
     unsafe {
-        let mut hmod = windows::Win32::Foundation::HMODULE::default();
         GetModuleHandleExW(
-            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
-                | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-            PCWSTR(get_dll_path as *const () as *const u16),
+            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            PCWSTR(name.as_ptr()),
             &mut hmod,
         )?;
         GetModuleFileNameW(Some(hmod), &mut buf);

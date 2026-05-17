@@ -50,7 +50,7 @@ pub(crate) fn tsf_log(msg: &str) {
     use std::io::Write;
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true).append(true)
-        .open("C:\\hukiime-tsf.log")
+        .open("C:\\Users\\Public\\hukiime-tsf.log")
     {
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -107,10 +107,20 @@ pub extern "system" fn DllCanUnloadNow() -> HRESULT {
 
 #[no_mangle]
 pub unsafe extern "system" fn DllRegisterServer() -> HRESULT {
-    match registration::register() {
-        Ok(()) => S_OK,
-        Err(e) => e.code(),
-    }
+    msgbox("step 1: before register");
+    let _ = registration::register();
+    msgbox("step 2: after register");
+    S_OK
+}
+
+unsafe fn msgbox(msg: &str) {
+    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_OK};
+    let text: Vec<u16> = msg.encode_utf16().chain(Some(0)).collect();
+    let cap: Vec<u16> = "hukiime\0".encode_utf16().collect();
+    let _ = MessageBoxW(None,
+        windows::core::PCWSTR(text.as_ptr()),
+        windows::core::PCWSTR(cap.as_ptr()),
+        MB_OK);
 }
 
 #[no_mangle]
