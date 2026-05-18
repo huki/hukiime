@@ -28,6 +28,7 @@ pub enum ServerMessage {
         selkeys: Vec<char>,
         space_is_index0: bool,
         candidate_layout_vertical: bool,
+        ime_name: String,
     },
 }
 

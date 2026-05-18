@@ -32,9 +32,12 @@ async fn main() -> anyhow::Result<()> {
     }
     let switching_config = config.switching.clone();
     let ui_config = config.ui.clone();
+    let ime_name = table.cname.clone()
+        .or_else(|| table.ename.clone())
+        .unwrap_or_default();
     let engine: Box<dyn ime_core::ImeEngine + Send> = Box::new(TableEngine::new(table, config));
 
-    let state = Arc::new(Mutex::new(ServerState::new(engine, switching_config, ui_config)));
+    let state = Arc::new(Mutex::new(ServerState::new(engine, switching_config, ui_config, ime_name)));
 
     run_server(state).await
 }

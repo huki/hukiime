@@ -58,7 +58,9 @@ use wayland_client::protocol::{wl_buffer, wl_shm_pool, wl_surface};
 use cairo::{Context, Format, ImageSurface};
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::AsFd;
+use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
+use std::time::Instant;
 use virtual_keyboard_v1::{
     zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1,
     zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1,
@@ -314,6 +316,108 @@ impl CandidateWindow {
 
 }
 
+pub struct ModePopup {
+    surface: Option<wl_surface::WlSurface>,
+    popup: Option<zwp_input_popup_surface_v2::ZwpInputPopupSurfaceV2>,
+    _prev_buffer: Option<wl_buffer::WlBuffer>,
+    _prev_pool: Option<wl_shm_pool::WlShmPool>,
+}
+
+impl ModePopup {
+    pub fn new() -> Self {
+        Self { surface: None, popup: None, _prev_buffer: None, _prev_pool: None }
+    }
+
+    pub fn show(
+        &mut self,
+        text: &str,
+        compositor: Option<&wl_compositor::WlCompositor>,
+        shm: Option<&wl_shm::WlShm>,
+        im: Option<&zwp_input_method_v2::ZwpInputMethodV2>,
+        qh: &QueueHandle<ImeState>,
+    ) {
+        if self.popup.is_none() {
+            if let (Some(c), Some(s), Some(i)) = (compositor, shm, im) {
+                let surface = c.create_surface(qh, ());
+                let popup = i.get_input_popup_surface(&surface, qh, ());
+                self.surface = Some(surface);
+                self.popup = Some(popup);
+            }
+        }
+        if let Some(shm) = shm {
+            self.draw(text, shm, qh);
+        }
+    }
+
+    fn draw(&mut self, text: &str, shm: &wl_shm::WlShm, qh: &QueueHandle<ImeState>) {
+        let surface = match &self.surface {
+            Some(s) => s.clone(),
+            None => return,
+        };
+
+        let font_size = 20.0f64;
+        let pad_x = 10.0f64;
+        let pad_y = 8.0f64;
+
+        // Measure text width with a temporary cairo surface
+        let text_w = {
+            let tmp = ImageSurface::create(Format::ARgb32, 1, 1).unwrap();
+            let cr = Context::new(&tmp).unwrap();
+            cr.select_font_face("Noto Sans CJK TC", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
+            cr.set_font_size(font_size);
+            cr.text_extents(text)
+                .map(|e| e.width())
+                .unwrap_or(font_size * text.chars().count() as f64)
+        };
+
+        let width = (text_w + pad_x * 2.0).ceil() as i32;
+        let height = (font_size + pad_y * 2.0).ceil() as i32;
+        let stride = width * 4;
+        let size = (stride * height) as usize;
+
+        let mut cairo_surface = ImageSurface::create(Format::ARgb32, width, height)
+            .expect("failed to create cairo surface");
+        {
+            let cr = Context::new(&cairo_surface).unwrap();
+            cr.select_font_face("Noto Sans CJK TC", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
+            cr.set_font_size(font_size);
+
+            // Background
+            cr.set_source_rgba(0.18, 0.18, 0.18, 0.92);
+            cr.paint().ok();
+
+            // Text
+            cr.set_source_rgba(1.0, 1.0, 1.0, 1.0);
+            cr.move_to(pad_x, font_size + pad_y - 2.0);
+            cr.show_text(text).ok();
+        }
+        cairo_surface.flush();
+
+        let data = cairo_surface.data().expect("failed to get cairo surface data");
+        let mut tmp = tempfile::tempfile().expect("failed to create tempfile");
+        tmp.write_all(&data).expect("failed to write tempfile");
+
+        let pool = shm.create_pool(tmp.as_fd(), size as i32, qh, ());
+        let buffer = pool.create_buffer(0, width, height, stride, wl_shm::Format::Argb8888, qh, ());
+
+        surface.attach(Some(&buffer), 0, 0);
+        surface.damage_buffer(0, 0, width, height);
+        surface.commit();
+
+        self._prev_buffer = Some(buffer);
+        self._prev_pool = Some(pool);
+    }
+
+    pub fn hide(&mut self) {
+        if let Some(surface) = &self.surface {
+            surface.attach(None, 0, 0);
+            surface.commit();
+        }
+        self._prev_buffer = None;
+        self._prev_pool = None;
+    }
+}
+
 pub struct ImeState {
     pub socket: Option<SocketClient>,
     pub im_manager: Option<zwp_input_method_manager_v2::ZwpInputMethodManagerV2>,
@@ -340,6 +444,9 @@ pub struct ImeState {
     pub vk: Option<ZwpVirtualKeyboardV1>,
     pub pending_forward: Vec<(u32, u32, u32, u32)>, // (time, key, state, mods_depressed)
     pub candidate_window: CandidateWindow,
+    pub mode_popup: ModePopup,
+    pub mode_popup_dismiss_at: Option<Instant>,
+    pub ime_name: String,
 }
 
 impl ImeState {
@@ -370,6 +477,9 @@ impl ImeState {
             vk: None,
             pending_forward: Vec::new(),
             candidate_window: CandidateWindow::new(),
+            mode_popup: ModePopup::new(),
+            mode_popup_dismiss_at: None,
+            ime_name: String::new(),
         }
     }
 }
@@ -776,8 +886,36 @@ pub fn run() -> anyhow::Result<()> {
     state.forwarded_keys.clear();
     state.keys_down.clear();
     loop {
-        event_queue.blocking_dispatch(&mut state)?;
+        // When mode popup is active, dispatch with a timeout so we can dismiss
+        // it after 1 second even with no incoming Wayland events.
+        event_queue.dispatch_pending(&mut state)?;
+        if let Some(guard) = event_queue.prepare_read() {
+            let timeout_ms: i32 = match state.mode_popup_dismiss_at {
+                Some(dismiss_at) => {
+                    let now = Instant::now();
+                    if now >= dismiss_at {
+                        0 // already expired; don't block at all
+                    } else {
+                        (dismiss_at - now).as_millis().min(i32::MAX as u128) as i32
+                    }
+                }
+                None => -1, // block indefinitely (original behaviour)
+            };
+            let raw_fd = guard.connection_fd().as_raw_fd();
+            let mut pfd = libc::pollfd { fd: raw_fd, events: libc::POLLIN, revents: 0 };
+            unsafe { libc::poll(&mut pfd, 1, timeout_ms); }
+            let _ = guard.read();
+        }
+        event_queue.dispatch_pending(&mut state)?;
         event_queue.flush()?;
+
+        // Dismiss mode popup when its timer expires
+        if let Some(dismiss_at) = state.mode_popup_dismiss_at {
+            if Instant::now() >= dismiss_at {
+                state.mode_popup.hide();
+                state.mode_popup_dismiss_at = None;
+            }
+        }
 
         let pending: Vec<(u32, ClientMessage)> = state.pending.drain(..).collect();
         let compositor_clone = state.compositor.clone();
@@ -826,6 +964,13 @@ pub fn run() -> anyhow::Result<()> {
                         }
                         ServerMessage::ModeChanged { chinese } => {
                             state.chinese_mode = chinese;
+                            let text = if chinese {
+                                if state.ime_name.is_empty() { "中".to_string() } else { state.ime_name.clone() }
+                            } else {
+                                "EN".to_string()
+                            };
+                            state.mode_popup.show(&text, compositor_clone.as_ref(), shm_clone.as_ref(), im_clone.as_ref(), &qh);
+                            state.mode_popup_dismiss_at = Some(Instant::now() + std::time::Duration::from_millis(400));
                         }
                         ServerMessage::ShowCandidates { candidates } => {
                             if !candidates.is_empty() {
@@ -835,9 +980,10 @@ pub fn run() -> anyhow::Result<()> {
                             }
                         }
                         ServerMessage::None => {}
-                        ServerMessage::Config { selkeys, space_is_index0, candidate_layout_vertical } => {
+                        ServerMessage::Config { selkeys, space_is_index0, candidate_layout_vertical, ime_name } => {
                             state.candidate_window.update_selkeys(selkeys, space_is_index0);
                             state.candidate_window.update_layout(candidate_layout_vertical);
+                            state.ime_name = ime_name;
                         }
                     }
                 }
