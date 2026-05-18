@@ -29,6 +29,8 @@ class RustEngine(cinContent: String, tomlContent: String) {
 
     fun spaceIsIndex0(): Boolean = spaceIsIndex0(ptr) != 0.toByte()
 
+    fun defaultChinese(): Boolean = defaultChinese(ptr) != 0.toByte()
+
     fun destroy() = destroy(ptr)
 
     private fun parseOutput(json: String): EngineOutput {
@@ -61,6 +63,7 @@ class RustEngine(cinContent: String, tomlContent: String) {
     private external fun reset(ptr: Long)
     private external fun getSelkeys(ptr: Long): String?
     private external fun spaceIsIndex0(ptr: Long): Byte
+    private external fun defaultChinese(ptr: Long): Byte
     private external fun destroy(ptr: Long)
 
     companion object {

@@ -5,6 +5,11 @@ use jni::sys::{jchar, jlong, jstring};
 use jni::JNIEnv;
 use sidecar::parse as parse_sidecar;
 
+struct AndroidEngine {
+    engine: Box<dyn ImeEngine + Send>,
+    default_chinese: bool,
+}
+
 // Engine is heap-allocated and passed to Kotlin as a raw pointer (jlong).
 // Kotlin must call destroy() when done to avoid a memory leak.
 
@@ -39,8 +44,9 @@ pub extern "C" fn Java_com_hukiime_ime_RustEngine_create(
         config.selection.space_is_index0 = space_style == 1;
     }
 
+    let default_chinese = config.switching.default_chinese;
     let engine: Box<dyn ImeEngine + Send> = Box::new(TableEngine::new(table, config));
-    Box::into_raw(Box::new(engine)) as jlong
+    Box::into_raw(Box::new(AndroidEngine { engine, default_chinese })) as jlong
 }
 
 #[no_mangle]
@@ -53,9 +59,9 @@ pub extern "C" fn Java_com_hukiime_ime_RustEngine_processKey(
     if ptr == 0 {
         return std::ptr::null_mut();
     }
-    let engine = unsafe { &mut *(ptr as *mut Box<dyn ImeEngine + Send>) };
+    let w = unsafe { &mut *(ptr as *mut AndroidEngine) };
     let ch = char::from_u32(key as u32).unwrap_or('\0');
-    let output = engine.process_key(ch);
+    let output = w.engine.process_key(ch);
     let json = output_to_json(&output);
     env.new_string(json).unwrap().into_raw()
 }
@@ -69,8 +75,8 @@ pub extern "C" fn Java_com_hukiime_ime_RustEngine_getPreedit(
     if ptr == 0 {
         return std::ptr::null_mut();
     }
-    let engine = unsafe { &*(ptr as *const Box<dyn ImeEngine + Send>) };
-    env.new_string(engine.preedit()).unwrap().into_raw()
+    let w = unsafe { &*(ptr as *const AndroidEngine) };
+    env.new_string(w.engine.preedit()).unwrap().into_raw()
 }
 
 #[no_mangle]
@@ -82,8 +88,8 @@ pub extern "C" fn Java_com_hukiime_ime_RustEngine_getCandidates(
     if ptr == 0 {
         return std::ptr::null_mut();
     }
-    let engine = unsafe { &*(ptr as *const Box<dyn ImeEngine + Send>) };
-    let json = serde_json::to_string(engine.candidates()).unwrap_or_default();
+    let w = unsafe { &*(ptr as *const AndroidEngine) };
+    let json = serde_json::to_string(w.engine.candidates()).unwrap_or_default();
     env.new_string(json).unwrap().into_raw()
 }
 
@@ -94,8 +100,8 @@ pub extern "C" fn Java_com_hukiime_ime_RustEngine_reset(
     ptr: jlong,
 ) {
     if ptr == 0 { return; }
-    let engine = unsafe { &mut *(ptr as *mut Box<dyn ImeEngine + Send>) };
-    engine.reset();
+    let w = unsafe { &mut *(ptr as *mut AndroidEngine) };
+    w.engine.reset();
 }
 
 #[no_mangle]
@@ -107,8 +113,8 @@ pub extern "C" fn Java_com_hukiime_ime_RustEngine_getSelkeys(
     if ptr == 0 {
         return std::ptr::null_mut();
     }
-    let engine = unsafe { &*(ptr as *const Box<dyn ImeEngine + Send>) };
-    let s: String = engine.selkeys().iter().collect();
+    let w = unsafe { &*(ptr as *const AndroidEngine) };
+    let s: String = w.engine.selkeys().iter().collect();
     env.new_string(s).unwrap().into_raw()
 }
 
@@ -119,8 +125,19 @@ pub extern "C" fn Java_com_hukiime_ime_RustEngine_spaceIsIndex0(
     ptr: jlong,
 ) -> u8 {
     if ptr == 0 { return 1; }
-    let engine = unsafe { &*(ptr as *const Box<dyn ImeEngine + Send>) };
-    engine.space_is_index0() as u8
+    let w = unsafe { &*(ptr as *const AndroidEngine) };
+    w.engine.space_is_index0() as u8
+}
+
+#[no_mangle]
+pub extern "C" fn Java_com_hukiime_ime_RustEngine_defaultChinese(
+    _env: JNIEnv,
+    _: JClass,
+    ptr: jlong,
+) -> u8 {
+    if ptr == 0 { return 0; }
+    let w = unsafe { &*(ptr as *const AndroidEngine) };
+    w.default_chinese as u8
 }
 
 #[no_mangle]
@@ -130,7 +147,7 @@ pub extern "C" fn Java_com_hukiime_ime_RustEngine_destroy(
     ptr: jlong,
 ) {
     if ptr == 0 { return; }
-    unsafe { drop(Box::from_raw(ptr as *mut Box<dyn ImeEngine + Send>)) };
+    unsafe { drop(Box::from_raw(ptr as *mut AndroidEngine)) };
 }
 
 fn output_to_json(output: &ImeOutput) -> String {

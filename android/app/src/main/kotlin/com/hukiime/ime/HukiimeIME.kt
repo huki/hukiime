@@ -36,6 +36,7 @@ class HukiimeIME : InputMethodService() {
         val tomlFile = File(filesDir, "input.toml")
         val toml = if (tomlFile.exists()) tomlFile.readText() else DEFAULT_TOML
         engine = RustEngine(cin, toml)
+        chineseMode = engine!!.defaultChinese()
         keyLabels = buildKeyLabels(engine!!)
         imeName = extractCinName(cin)
         keyboardView?.setImeName(imeName)
@@ -382,7 +383,7 @@ auto_full_up = true
 [switching]
 style = "standalone"
 toggle_key = "shift"
-default_chinese = false
+default_chinese = true
 """
     }
 }
