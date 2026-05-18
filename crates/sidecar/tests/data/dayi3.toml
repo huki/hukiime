@@ -14,3 +14,6 @@ space_in_ambiguous = "show_candidates"
 style = "standalone"
 toggle_key = "shift"
 default_chinese = false
+
+[ui]
+candidate_layout = "vertical"   # 每行一個候選字  

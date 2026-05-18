@@ -127,6 +127,10 @@ pub struct CandidateWindow {
     selkeys: Vec<char>,
     space_is_index0: bool,
     vertical: bool,
+    // Keep previous frame's buffer alive until after the next commit so the
+    // compositor is never reading a buffer we've already freed.
+    _prev_buffer: Option<wl_buffer::WlBuffer>,
+    _prev_pool: Option<wl_shm_pool::WlShmPool>,
 }
 
 impl CandidateWindow {
@@ -139,6 +143,8 @@ impl CandidateWindow {
             selkeys: vec!['\'', '[', ']', '-', '\\', '"', '{', '}', '_'],
             space_is_index0: true,
             vertical: false,
+            _prev_buffer: None,
+            _prev_pool: None,
         }
     }
     pub fn update_selkeys(&mut self, selkeys: Vec<char>, space_is_index0: bool) {
@@ -252,6 +258,11 @@ impl CandidateWindow {
         surface.attach(Some(&buffer), 0, 0);
         surface.damage_buffer(0, 0, width, height);
         surface.commit();
+
+        // Replace prev with current; old prev is dropped here (compositor has
+        // already processed the previous commit by the time we draw again).
+        self._prev_buffer = Some(buffer);
+        self._prev_pool = Some(pool);
     }
 
     pub fn show(
@@ -278,6 +289,21 @@ impl CandidateWindow {
 
     pub fn hide(&mut self) {
         self.visible = false;
+        // Unmap the surface by attaching a null buffer instead of destroying
+        // the popup object. Destroying and recreating on every hide/show causes
+        // the compositor to see rapid create/destroy cycles which leave residual
+        // windows and cause flickering during fast typing.
+        if let Some(surface) = &self.surface {
+            surface.attach(None, 0, 0);
+            surface.commit();
+        }
+        self._prev_buffer = None;
+        self._prev_pool = None;
+    }
+
+    pub fn cleanup(&mut self) {
+        self._prev_buffer = None;
+        self._prev_pool = None;
         if let Some(popup) = self.popup.take() {
             popup.destroy();
         }
