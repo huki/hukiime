@@ -3,7 +3,7 @@ pub mod switching;
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientMessage {
     KeyEvent { key: char, modifiers: Modifiers },
@@ -12,6 +12,7 @@ pub enum ClientMessage {
     SetChineseMode(bool),
     PageUp,
     PageDown,
+    GetStatus,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -30,9 +31,10 @@ pub enum ServerMessage {
         candidate_layout_vertical: bool,
         ime_name: String,
     },
+    Status { chinese: bool },
 }
 
-#[derive(Debug, Serialize, Deserialize, Default)]
+#[derive(Debug, Serialize, Deserialize, Default, PartialEq)]
 pub struct Modifiers {
     pub ctrl: bool,
     pub shift: bool,

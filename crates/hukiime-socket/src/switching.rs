@@ -62,7 +62,7 @@ impl SwitchingManager {
                 }
                 SwitchResult::Passthrough
             }
-            ClientMessage::PageUp | ClientMessage::PageDown => {
+            ClientMessage::PageUp | ClientMessage::PageDown | ClientMessage::GetStatus => {
                 SwitchResult::Passthrough
             }
             ClientMessage::Deactivate => {

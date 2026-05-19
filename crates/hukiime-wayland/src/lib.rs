@@ -979,7 +979,7 @@ pub fn run() -> anyhow::Result<()> {
                                 state.candidate_window.hide();
                             }
                         }
-                        ServerMessage::None => {}
+                        ServerMessage::None | ServerMessage::Status { .. } => {}
                         ServerMessage::Config { selkeys, space_is_index0, candidate_layout_vertical, ime_name } => {
                             state.candidate_window.update_selkeys(selkeys, space_is_index0);
                             state.candidate_window.update_layout(candidate_layout_vertical);

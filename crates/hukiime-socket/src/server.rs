@@ -106,6 +106,11 @@ fn page_candidates(all: &[String], page: usize) -> Vec<String> {
 }
 
 fn process_message(msg: ClientMessage, state: &Arc<Mutex<ServerState>>) -> Vec<ServerMessage> {
+    if msg == ClientMessage::GetStatus {
+        let state = state.lock().unwrap();
+        return vec![ServerMessage::Status { chinese: state.switching.chinese_mode }];
+    }
+
     let mut state = state.lock().unwrap();
 
     let switch_result = state.switching.handle(&msg);
@@ -349,5 +354,6 @@ fn process_message(msg: ClientMessage, state: &Arc<Mutex<ServerState>>) -> Vec<S
             }
         }
         ClientMessage::SetChineseMode(_) => vec![ServerMessage::None],
+        ClientMessage::GetStatus => vec![ServerMessage::None], // handled above, unreachable
     }
 }
