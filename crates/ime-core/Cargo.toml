@@ -1,0 +1,8 @@
+[package]
+name = "ime-core"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+cin-parser = { path = "../cin-parser" }
+sidecar = { path = "../sidecar" }

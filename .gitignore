@@ -1,0 +1,9 @@
+/target
+.aider*
+crates/qt-immodule/build/
+*.so
+*.a
+*.o
+*.dylib
+/icons/
+*.cin

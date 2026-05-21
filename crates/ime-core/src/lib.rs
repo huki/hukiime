@@ -1,0 +1,508 @@
+use cin_parser::CinTable;
+use sidecar::SidecarConfig;
+
+// ── State machine output ──────────────────────────────────────
+
+#[derive(Debug, PartialEq)]
+pub enum ImeOutput {
+    None,
+    UpdatePreedit(String),
+    ShowCandidates(Vec<String>),
+    Commit(String),
+    Reset,
+    /// Implicit selection: commit the first candidate, then begin composing with this key
+    CommitAndCompose(String, Box<ImeOutput>),
+}
+
+// ── ImeEngine trait ───────────────────────────────────────────
+
+/// All IME engines implement this trait.
+/// The Wayland layer only knows this interface and does not care about the underlying engine.
+pub trait ImeEngine: Send {
+    /// Process one key press and return what the UI should do
+    fn process_key(&mut self, key: char) -> ImeOutput;
+    fn candidates(&self) -> &[String];
+    fn buffer(&self) -> &[char];
+    /// Buffer formatted as human-readable preedit text (keynames where available)
+    fn preedit(&self) -> String;
+    fn reset(&mut self);
+    fn selkeys(&self) -> &[char];
+    fn space_is_index0(&self) -> bool;
+}
+
+// ── TableEngine: handles all .cin-based input methods ────────
+
+#[derive(Debug, PartialEq)]
+enum State {
+    Idle,
+    Composing,
+    Ambiguous,
+    CandidateOpen,
+}
+
+pub struct TableEngine {
+    table: CinTable,
+    config: SidecarConfig,
+    state: State,
+    buffer: Vec<char>,
+    candidates: Vec<String>,
+}
+
+impl TableEngine {
+    pub fn new(table: CinTable, config: SidecarConfig) -> Self {
+        Self {
+            table,
+            config,
+            state: State::Idle,
+            buffer: Vec::new(),
+            candidates: Vec::new(),
+        }
+    }
+
+    fn handle_idle(&mut self, key: char) -> ImeOutput {
+        if key == '\x1b' {
+            return ImeOutput::None;
+        }
+        if key == '\x08' {
+            return ImeOutput::Reset;
+        }
+        if self.is_mode_key(key) || self.table.keyname.contains_key(&key) {
+            self.buffer.push(key);
+            self.state = State::Composing;
+            return self.evaluate();
+        }
+        ImeOutput::None
+    }
+
+    fn handle_composing(&mut self, key: char) -> ImeOutput {
+        if key == '\x1b' {
+            return self.do_reset();
+        }
+        if key == '\x08' {
+            return self.handle_backspace();
+        }
+        if key == '\n' {
+            // Enter: commit raw key sequence as ASCII (fcitx5-compatible behavior)
+            let raw: String = self.buffer.iter().collect();
+            self.reset_silent();
+            return ImeOutput::Commit(raw);
+        }
+        if key == '\x7f' {
+            return ImeOutput::None; // Delete: absorb (buffer has no cursor concept)
+        }
+        if key == ' ' {
+            return self.handle_space_in_composing();
+        }
+        if !self.in_extend_mode() && self.is_selkey(key) {
+            return ImeOutput::None;
+        }
+        self.buffer.push(key);
+        self.evaluate()
+    }
+
+    fn handle_space_in_composing(&mut self) -> ImeOutput {
+        if self.buffer.is_empty() {
+            return ImeOutput::None;
+        }
+        let candidates = self.lookup_candidates();
+        if candidates.is_empty() {
+            return self.do_reset();
+        }
+        self.candidates = candidates;
+        self.state = State::CandidateOpen;
+        ImeOutput::ShowCandidates(self.candidates.clone())
+    }
+
+    fn handle_ambiguous(&mut self, key: char) -> ImeOutput {
+        if key == '\x1b' {
+            return self.do_reset();
+        }
+        if key == '\x08' {
+            return self.handle_backspace();
+        }
+        if key == '\n' {
+            let raw: String = self.buffer.iter().collect();
+            self.reset_silent();
+            return ImeOutput::Commit(raw);
+        }
+        if key == '\x7f' {
+            return ImeOutput::None;
+        }
+        if key == ' ' {
+            // space_is_index0: space selects index 0 (same as CandidateOpen)
+            if self.config.selection.space_is_index0 && !self.candidates.is_empty() {
+                return self.select_candidate(0);
+            }
+            // Without space_is_index0: confirm current prefix and open candidate window
+            if self.config.commit.auto_commit_single && self.candidates.len() == 1 {
+                let word = self.candidates[0].clone();
+                self.reset_silent();
+                return ImeOutput::Commit(word);
+            }
+            self.state = State::CandidateOpen;
+            return ImeOutput::ShowCandidates(self.candidates.clone());
+        }
+        // Selkeys select a candidate when not in extend mode.
+        // If the computed index is out of range, fall through to buffer extension
+        // (handles the case where a selkey is also a valid continuation key).
+        if !self.in_extend_mode() && !self.candidates.is_empty() {
+            if let Some(idx) = self.selkey_index(key) {
+                let actual = if self.config.selection.space_is_index0 { idx + 1 } else { idx };
+                if actual < self.candidates.len() {
+                    return self.select_candidate(actual);
+                }
+            }
+        }
+        // Root key or out-of-range selkey: extend the buffer
+        self.buffer.push(key);
+        self.state = State::Composing;
+        self.evaluate()
+    }
+
+    fn handle_candidate_open(&mut self, key: char) -> ImeOutput {
+        if key == '\x1b' {
+            return self.do_reset();
+        }
+        if key == '\x08' {
+            self.candidates.clear();
+            self.state = State::Composing;
+            return self.handle_backspace();
+        }
+        if key == '\n' {
+            let raw: String = self.buffer.iter().collect();
+            self.reset_silent();
+            return ImeOutput::Commit(raw);
+        }
+        if key == '\x7f' {
+            return ImeOutput::None;
+        }
+        // Space = select index 0
+        if key == ' ' && self.config.selection.space_is_index0 {
+            return self.select_candidate(0);
+        }
+        // Selection key
+        if let Some(idx) = self.selkey_index(key) {
+            let actual = if self.config.selection.space_is_index0 {
+                idx + 1
+            } else {
+                idx
+            };
+            return self.select_candidate(actual);
+        }
+        if self.table.keyname.contains_key(&key) || self.is_mode_key(key) {
+            if !self.candidates.is_empty() {
+                let word = self.candidates[0].clone();
+                self.reset_silent();
+                self.buffer.push(key);
+                self.state = State::Composing;
+                let next = self.evaluate();
+                return ImeOutput::CommitAndCompose(word, Box::new(next));
+            }
+        }
+        ImeOutput::None
+    }
+
+    fn evaluate(&mut self) -> ImeOutput {
+        let candidates = self.lookup_candidates();
+        let has_longer = self.table.trie.has_longer_prefix(&self.buffer);
+
+        match (candidates.is_empty(), has_longer) {
+            (false, true) => {
+                // Has candidates AND can still be extended: show candidates immediately.
+                // Do NOT auto_commit_single here — user might want the longer sequence.
+                self.candidates = candidates;
+                self.state = State::Ambiguous;
+                ImeOutput::ShowCandidates(self.candidates.clone())
+            }
+            (false, false) => {
+                if self.config.commit.auto_commit_single && candidates.len() == 1 {
+                    let word = candidates[0].clone();
+                    self.reset_silent();
+                    ImeOutput::Commit(word)
+                } else {
+                    self.candidates = candidates;
+                    self.state = State::CandidateOpen;
+                    ImeOutput::ShowCandidates(self.candidates.clone())
+                }
+            }
+            (true, true) => {
+                self.state = State::Composing;
+                ImeOutput::UpdatePreedit(self.format_preedit())
+            }
+            (true, false) => self.do_reset(),
+        }
+    }
+
+    fn lookup_candidates(&self) -> Vec<String> {
+        self.table.trie.get(&self.buffer).to_vec()
+    }
+
+    fn select_candidate(&mut self, idx: usize) -> ImeOutput {
+        if idx < self.candidates.len() {
+            let word = self.candidates[idx].clone();
+            self.reset_silent();
+            ImeOutput::Commit(word)
+        } else {
+            ImeOutput::None
+        }
+    }
+
+    fn handle_backspace(&mut self) -> ImeOutput {
+        self.buffer.pop();
+        if self.buffer.is_empty() {
+            self.candidates.clear();
+            self.state = State::Idle;
+            ImeOutput::Reset
+        } else {
+            self.state = State::Composing;
+            self.evaluate()
+        }
+    }
+
+    fn do_reset(&mut self) -> ImeOutput {
+        self.reset_silent();
+        ImeOutput::Reset
+    }
+
+    fn reset_silent(&mut self) {
+        self.buffer.clear();
+        self.candidates.clear();
+        self.state = State::Idle;
+    }
+
+    fn is_mode_key(&self, key: char) -> bool {
+        self.config.mode.mode_key == Some(key)
+    }
+
+    fn in_extend_mode(&self) -> bool {
+        self.config
+            .mode
+            .mode_key
+            .map(|mk| self.buffer.first() == Some(&mk))
+            .unwrap_or(false)
+    }
+
+    fn is_selkey(&self, key: char) -> bool {
+        self.config.selection.selkeys.contains(&key)
+    }
+
+    fn selkey_index(&self, key: char) -> Option<usize> {
+        self.config.selection.selkeys.iter().position(|&k| k == key)
+    }
+
+    fn format_preedit(&self) -> String {
+        self.buffer
+            .iter()
+            .map(|ch| match self.table.keyname.get(ch) {
+                Some(name) => name.clone(),
+                None => ch.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join("")
+    }
+}
+
+impl ImeEngine for TableEngine {
+    fn process_key(&mut self, key: char) -> ImeOutput {
+        match self.state {
+            State::Idle => self.handle_idle(key),
+            State::Composing => self.handle_composing(key),
+            State::Ambiguous => self.handle_ambiguous(key),
+            State::CandidateOpen => self.handle_candidate_open(key),
+        }
+    }
+
+    fn candidates(&self) -> &[String] {
+        &self.candidates
+    }
+
+    fn buffer(&self) -> &[char] {
+        &self.buffer
+    }
+
+    fn preedit(&self) -> String {
+        self.format_preedit()
+    }
+
+    fn selkeys(&self) -> &[char] {
+        &self.config.selection.selkeys
+    }
+
+    fn space_is_index0(&self) -> bool {
+        self.config.selection.space_is_index0
+    }
+
+    fn reset(&mut self) {
+        self.reset_silent();
+    }
+}
+
+// ── Tests ─────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cin_parser::parse as parse_cin;
+    use sidecar::parse as parse_sidecar;
+
+    fn make_engine() -> TableEngine {
+        let cin = include_str!("../tests/data/dayi3.cin");
+        let toml = include_str!("../tests/data/dayi3.toml");
+        let table = parse_cin(cin).unwrap();
+        let config = parse_sidecar(toml).unwrap();
+        TableEngine::new(table, config)
+    }
+
+    #[test]
+    fn test_extend_mode_enter() {
+        // '=' has candidate "區" AND longer sequences exist → Ambiguous, shows candidate immediately
+        let mut e = make_engine();
+        let out = e.process_key('=');
+        assert_eq!(out, ImeOutput::ShowCandidates(vec!["區".to_string()]));
+    }
+
+    #[test]
+    fn test_eq_apostrophe_shows_candidates_immediately() {
+        // Ambiguous state now shows candidates immediately without needing space
+        let mut e = make_engine();
+        e.process_key('=');
+        let out = e.process_key('\'');
+        assert_eq!(out, ImeOutput::ShowCandidates(vec!["′".to_string()]));
+    }
+
+    #[test]
+    fn test_eq_apostrophe_space_commits_first() {
+        // Space selects index 0 (space_is_index0 = true)
+        let mut e = make_engine();
+        e.process_key('=');
+        e.process_key('\'');
+        let out = e.process_key(' ');
+        assert_eq!(out, ImeOutput::Commit("′".to_string()));
+    }
+
+    #[test]
+    fn test_eq_apostrophe_apostrophe_commits() {
+        let mut e = make_engine();
+        e.process_key('=');
+        e.process_key('\'');
+        let out = e.process_key('\'');
+        assert_eq!(out, ImeOutput::Commit("\u{201D}".to_string()));
+    }
+
+    #[test]
+    fn test_esc_resets() {
+        let mut e = make_engine();
+        e.process_key('=');
+        e.process_key('\'');
+        let out = e.process_key('\x1b');
+        assert_eq!(out, ImeOutput::Reset);
+        assert!(e.buffer().is_empty());
+    }
+
+    #[test]
+    fn test_backspace() {
+        // After backspace, '=' alone is still Ambiguous (has candidate "區" + longer sequences)
+        let mut e = make_engine();
+        e.process_key('=');
+        e.process_key('a');
+        let out = e.process_key('\x08');
+        assert!(matches!(out, ImeOutput::ShowCandidates(_)));
+        assert_eq!(e.buffer(), &['=']);
+    }
+
+    // ── Enter behavior tests ──────────────────────────────────────────
+    // Enter with a buffer commits the raw key sequence as ASCII (fcitx5-compatible).
+    // Enter without a buffer is forwarded by the adapter layer, not sent to the daemon.
+
+    #[test]
+    fn test_enter_in_composing_commits_raw_buffer() {
+        let mut e = make_engine();
+        e.process_key('=');
+        e.process_key('a');
+        let out = e.process_key('\n');
+        assert_eq!(out, ImeOutput::Commit("=a".to_string()));
+        assert!(e.buffer().is_empty());
+    }
+
+    #[test]
+    fn test_enter_in_ambiguous_commits_raw_buffer() {
+        let mut e = make_engine();
+        e.process_key('=');
+        let out_ambiguous = e.process_key('\'');
+        assert!(matches!(out_ambiguous, ImeOutput::ShowCandidates(_)), "should show candidates in Ambiguous");
+        let out = e.process_key('\n');
+        assert_eq!(out, ImeOutput::Commit("='".to_string()));
+        assert!(e.buffer().is_empty());
+    }
+
+    #[test]
+    fn test_enter_in_candidate_open_commits_raw_buffer() {
+        // ;;; has multiple candidates and no longer prefix → reaches CandidateOpen directly
+        let mut e = make_engine();
+        e.process_key(';');
+        e.process_key(';');
+        let cand_open = e.process_key(';');
+        assert!(matches!(cand_open, ImeOutput::ShowCandidates(_)), ";;; should be CandidateOpen");
+        let out = e.process_key('\n');
+        assert_eq!(out, ImeOutput::Commit(";;;".to_string()));
+        assert!(e.buffer().is_empty());
+    }
+
+    #[test]
+    fn test_enter_in_idle_is_none() {
+        // In Idle (no buffer), Enter returns None; the adapter forwards it directly.
+        let mut e = make_engine();
+        let out = e.process_key('\n');
+        assert_eq!(out, ImeOutput::None);
+    }
+
+    // ── Delete behavior tests ─────────────────────────────────────────
+    // Delete with a buffer is absorbed (buffer has no cursor).
+    // Delete without a buffer is forwarded by the adapter layer.
+
+    #[test]
+    fn test_delete_in_composing_is_absorbed() {
+        let mut e = make_engine();
+        e.process_key('=');
+        e.process_key('a');
+        let buf_before: Vec<char> = e.buffer().to_vec();
+        let out = e.process_key('\x7f');
+        assert_eq!(out, ImeOutput::None);
+        assert_eq!(e.buffer(), buf_before.as_slice(), "buffer should not change");
+    }
+
+    #[test]
+    fn test_delete_in_ambiguous_is_absorbed() {
+        let mut e = make_engine();
+        e.process_key('=');
+        e.process_key('\'');
+        let buf_before: Vec<char> = e.buffer().to_vec();
+        let out = e.process_key('\x7f');
+        assert_eq!(out, ImeOutput::None);
+        assert_eq!(e.buffer(), buf_before.as_slice());
+    }
+
+    #[test]
+    fn test_delete_in_candidate_open_is_absorbed() {
+        let mut e = make_engine();
+        e.process_key('=');
+        e.process_key('\'');
+        e.process_key(' ');
+        let buf_before: Vec<char> = e.buffer().to_vec();
+        let out = e.process_key('\x7f');
+        assert_eq!(out, ImeOutput::None);
+        assert_eq!(e.buffer(), buf_before.as_slice());
+    }
+
+    /// Trait object test: verify the engine can be used via &mut dyn ImeEngine
+    #[test]
+    fn test_trait_object() {
+        let mut e = make_engine();
+        let engine: &mut dyn ImeEngine = &mut e;
+        engine.process_key('=');
+        engine.process_key('a');
+        assert_eq!(engine.buffer(), &['=', 'a']);
+        engine.reset();
+        assert!(engine.buffer().is_empty());
+    }
+}

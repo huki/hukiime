@@ -1,0 +1,22 @@
+[package]
+name = "hukiime-wayland"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+ime-core = { path = "../ime-core" }
+hukiime-socket = { path = "../hukiime-socket" }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["unstable"] }
+wayland-protocols-wlr = "0.3"
+wayland-backend = "0.3"
+wayland-scanner = "0.31"
+anyhow = "1"
+serde_json = "1.0.149"
+bitflags = "2.11.1"
+cairo-rs = { version = "0.22.0", default-features = false, features = ["png"] }
+memmap2 = "0.9.10"
+tempfile = "3.27.0"
+libc = "0.2"
+#smithay-client-toolkit = { version = "0.18", features = ["calloop", "xkbcommon"] }
+#cairo-rs = { version = "0.22", features = ["png"] }  # png feature 用來方便 debug，可移除

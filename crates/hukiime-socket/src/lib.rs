@@ -1,0 +1,72 @@
+pub mod server;
+pub mod switching;
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ClientMessage {
+    KeyEvent { key: char, modifiers: Modifiers },
+    Activate,
+    Deactivate,
+    SetChineseMode { chinese: bool },
+    PageUp,
+    PageDown,
+    GetStatus,
+    NextEngine,
+    GetEngines,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct EngineInfo {
+    pub index: usize,
+    pub ime_name: String,
+    pub icon: Option<String>,
+    pub active: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ServerMessage {
+    Commit { text: String },
+    Preedit { text: String },
+    ShowCandidates { candidates: Vec<String> },
+    ModeChanged { chinese: bool },
+    DeleteSurrounding { offset: i32, nchars: i32 },
+    Reset,
+    None,
+    Config {
+        selkeys: Vec<char>,
+        space_is_index0: bool,
+        candidate_layout_vertical: bool,
+        ime_name: String,
+    },
+    Status {
+        chinese: bool,
+        #[serde(default)]
+        engine_index: usize,
+        #[serde(default)]
+        ime_name: String,
+        #[serde(default)]
+        icon: Option<String>,
+    },
+    EngineList { engines: Vec<EngineInfo> },
+    EngineChanged {
+        index: usize,
+        ime_name: String,
+        chinese: bool,
+        icon: Option<String>,
+    },
+}
+
+#[derive(Debug, Serialize, Deserialize, Default, PartialEq)]
+pub struct Modifiers {
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+}
+
+pub fn socket_path() -> std::path::PathBuf {
+    let uid = unsafe { libc::getuid() };
+    std::path::PathBuf::from(format!("/run/user/{}/hukiime.sock", uid))
+}

@@ -1,0 +1,11 @@
+# Gradle build cache and outputs
+.gradle/
+app/build/
+build/
+
+# Local config (contains SDK path, not for VCS)
+local.properties
+
+# IDE
+.idea/
+*.iml
