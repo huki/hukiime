@@ -227,12 +227,20 @@ systemctl --user restart hukiimed hukiime-wayland
 systemctl --user status hukiimed hukiime-wayland
 
 # After release rebuild
-cargo build --release -p hukiime-cli
-systemctl --user restart hukiimed hukiime-wayland
+cargo build --release -p hukiime-cli -p hukiime-tray
+systemctl --user restart hukiimed hukiime-wayland hukiime-tray
+
+# Multi-engine setup
+hukiime-ctl add /path/to/dayi3.cin               # toml optional, uses built-in defaults
+hukiime-ctl add /path/to/dayi3.cin /path/to/dayi3.toml  # with explicit toml
+hukiime-ctl list
+hukiime-ctl add --portal   # GUI file picker via zenity (toml pick cancellable)
+hukiime-ctl remove 1
 
 # Service files
 ~/.config/systemd/user/hukiimed.service
 ~/.config/systemd/user/hukiime-wayland.service
+~/.config/systemd/user/hukiime-tray.service
 # hukiime-wayland.service has ExecStopPost=/bin/sleep 0.5 to let key events drain
 ```
 
@@ -337,10 +345,42 @@ systemctl --user restart hukiimed hukiime-wayland
   - `registration.rs`: registry + `ITfInputProcessorProfiles` registration for zh-TW (LCID 0x0404)
   - Preedit (`ITfComposition`) and candidate window (Win32 popup) are TODO stubs
 
+### Completed ✓ (2026-05-19)
+- [x] System tray icon (SNI via zbus): Cairo-rendered "中"/"EN" 22×22 icon, polls GetStatus every 250ms
+  - `crates/hukiime-tray/` + `~/.config/systemd/user/hukiime-tray.service`
+  - Left-click: toggle zh/en (SetChineseMode); Right-click: cycle engines (NextEngine)
+  - PNG icon support: looks for `~/.config/hukiime/icons/{stem}.png` then `~/Projects/hukiime/icons/{stem}.png`
+  - Falls back to text-rendered icon if PNG not found
+- [x] Multi-engine support
+  - `~/.config/hukiime/engines.toml`: `[[engine]]` array with `cin`, `toml`, `icon` fields
+  - `hukiimed` loads from `engines.toml` if it exists, else falls back to CLI args
+  - `ClientMessage::NextEngine` / `GetEngines`; `ServerMessage::EngineChanged` / `EngineList`
+  - `ServerMessage::Status` extended with `engine_index`, `ime_name`, `icon` (serde default = backwards compat)
+  - `ServerState` refactored to `Vec<EngineSlot>` with `current: usize`
+  - `SetChineseMode` now applies in all switching styles (fixes Ctrl+Space in Standalone mode)
+- [x] Ctrl+Shift = cycle engines (Wayland adapter)
+  - Detected in the `ctrl_held && is_shift_key` branch, before the generic `ctrl_held || alt_held` forward
+  - On press: sends `NextEngine`; on release: absorbed (no tap event)
+  - Limitation: Ctrl+Shift+T in Chinese mode loses Shift (sends Ctrl+T to app) — accepted trade-off
+- [x] `hukiime-ctl` CLI tool (add / list / remove engines)
+  - `add <cin> [toml]`: toml is optional — omit to use built-in defaults; appends to `~/.config/hukiime/engines.toml`, auto-detects icon from `icons_dirs()`
+  - `add --portal`: uses zenity GUI file picker; toml pick is cancellable (cancel = no toml)
+  - `list`: reads engines.toml, prints index/path/icon
+  - `remove <n>`: removes entry n from engines.toml
+- [x] `EngineEntry.toml` is `Option<PathBuf>` — engines.toml `toml` field optional; `hukiimed` uses empty string → default SidecarConfig when absent
+
+### Completed ✓ (2026-05-20)
+- [x] Ctrl+Space popup and tray update fixed
+  - Root cause: `ClientMessage::SetChineseMode(bool)` (newtype variant) could NOT be serialized by serde
+    internally-tagged enum — `serde_json::to_string()` returned Err, silently dropped, daemon never received it
+  - Fix: changed to `SetChineseMode { chinese: bool }` (struct variant) so serde produces valid JSON
+  - Mode popup now deferred (`pending_popup: Option<String>`) and shown after Ctrl is released,
+    because `zwp_input_popup_surface_v2` uses the text input cursor rectangle which is unreliable while Ctrl held
+  - ModePopup::show() always destroy-recreates surface to force compositor to reposition
+
 ### Medium Term
 - [ ] xkbcommon integration (currently hardcoded US keyboard layout)
 - [ ] GTK3 candidate window follows cursor
-- [ ] Multiple IME engines (TableEngine + ChewingEngine switchable at runtime)
 - [ ] XIM server support (for Wine/XWayland apps)
 - [ ] Android: build automation (cargo-ndk in Gradle, auto-copy .so)
 - [ ] Android: handle .cin/.toml reload without restarting IME
@@ -362,7 +402,7 @@ systemctl --user restart hukiimed hukiime-wayland
    Workaround: ensure no keys are held before restarting, or use
    `stop && sleep 2 && start` instead of `restart`.
    `ExecStopPost=/bin/sleep 0.5` in service file helps but doesn't fully prevent it.
-3. **Multiple IME engines**: current architecture supports only one engine at a time.
+3. **Multi-engine reload**: adding/removing engines via `hukiime-ctl` requires restarting hukiimed.
 4. **Wine/XWayland**: no XIM support, Chinese input not available in Wine apps.
 5. **Qt6 first Shift**: first Shift after focusing may not trigger mode switch;
    press any key first to initialize IM, then Shift works normally.
@@ -399,6 +439,15 @@ systemctl --user restart hukiimed hukiime-wayland
 16. mods_locked must be included in cur_mods for Caps Lock to work correctly
 17. Qt6 module: `setFocusObject` must call `QPlatformInputContext::setFocusObject` for proper IM init
 18. Temp files should go to `/tmp/ramdisk/` not `/tmp/`
+19. Multi-engine config: `~/.config/hukiime/engines.toml` takes priority over CLI args
+20. `EngineSlot` is the per-engine unit in `ServerState.slots`; `ServerState.current` = active index
+21. `SetChineseMode` uses struct variant `{ chinese: bool }` — serde internally-tagged enum cannot serialize newtype variants containing primitives (bool, int, etc.)
+22. Ctrl+Shift detection: in `ctrl_held && is_shift_key` branch, before `ctrl_held || alt_held` forward
+23. Tray SNI: left-click = toggle zh/en (SetChineseMode), right-click = NextEngine; icon from PNG or text fallback
+24. Icon search order: `~/.config/hukiime/icons/{stem}.png` → `~/Projects/hukiime/icons/{stem}.png`
+25. `hukiime-ctl add --portal` uses zenity (which wraps XDG portal on modern desktops)
+26. After release rebuild: `cargo build --release -p hukiime-cli -p hukiime-tray`; install hukiimed, hukiime-wayland, hukiime-ctl, hukiime-tray
+27. Mode popup (`pending_popup`) is deferred until Ctrl released — zwp_input_popup_surface_v2 needs valid cursor rect
 
 ### Windows-specific notes
 19. Windows TSF development is on branch `windows-dev`

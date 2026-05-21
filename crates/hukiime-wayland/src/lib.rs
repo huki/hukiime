@@ -336,8 +336,10 @@ impl ModePopup {
         im: Option<&zwp_input_method_v2::ZwpInputMethodV2>,
         qh: &QueueHandle<ImeState>,
     ) {
+        // Create once; reuse on subsequent shows to avoid the flicker/residual caused
+        // by rapid destroy-recreate cycles (same fix as CandidateWindow).
         if self.popup.is_none() {
-            if let (Some(c), Some(s), Some(i)) = (compositor, shm, im) {
+            if let (Some(c), Some(i)) = (compositor, im) {
                 let surface = c.create_surface(qh, ());
                 let popup = i.get_input_popup_surface(&surface, qh, ());
                 self.surface = Some(surface);
@@ -409,6 +411,8 @@ impl ModePopup {
     }
 
     pub fn hide(&mut self) {
+        // Unmap by attaching null buffer — don't destroy the popup object,
+        // to avoid residual windows and flickering from rapid create/destroy cycles.
         if let Some(surface) = &self.surface {
             surface.attach(None, 0, 0);
             surface.commit();
@@ -446,6 +450,7 @@ pub struct ImeState {
     pub candidate_window: CandidateWindow,
     pub mode_popup: ModePopup,
     pub mode_popup_dismiss_at: Option<Instant>,
+    pub pending_popup: Option<String>,
     pub ime_name: String,
 }
 
@@ -479,6 +484,7 @@ impl ImeState {
             candidate_window: CandidateWindow::new(),
             mode_popup: ModePopup::new(),
             mode_popup_dismiss_at: None,
+            pending_popup: None,
             ime_name: String::new(),
         }
     }
@@ -711,7 +717,25 @@ impl Dispatch<zwp_input_method_keyboard_grab_v2::ZwpInputMethodKeyboardGrabV2, (
                     // Ctrl+Space → toggle Chinese mode (exception to Rule 1)
                     if ctrl_held && ch == ' ' && pressed && !is_repeat {
                         state.chinese_mode = !state.chinese_mode;
-                        state.pending.push((serial, ClientMessage::SetChineseMode(state.chinese_mode)));
+                        state.pending.push((serial, ClientMessage::SetChineseMode { chinese: state.chinese_mode }));
+                        // Cancel queued Ctrl forward so the app never sees it.
+                        // Forwarding Ctrl to the app causes cursor-rectangle updates that
+                        // reposition the mode popup to an invisible location.
+                        state.pending_forward.retain(|(_, k, _, _)| *k != 29 && *k != 97);
+                        state.forwarded_keys.remove(&29);
+                        state.forwarded_keys.remove(&97);
+                        return;
+                    }
+                    // Ctrl+Shift → cycle engines
+                    if ctrl_held && is_shift_key {
+                        if pressed && !is_repeat {
+                            state.pending.push((serial, ClientMessage::NextEngine));
+                        }
+                        state.shift_pending = false;
+                        // Cancel queued Ctrl forward for the same reason as Ctrl+Space.
+                        state.pending_forward.retain(|(_, k, _, _)| *k != 29 && *k != 97);
+                        state.forwarded_keys.remove(&29);
+                        state.forwarded_keys.remove(&97);
                         return;
                     }
                     if ctrl_held || alt_held {
@@ -890,16 +914,20 @@ pub fn run() -> anyhow::Result<()> {
         // it after 1 second even with no incoming Wayland events.
         event_queue.dispatch_pending(&mut state)?;
         if let Some(guard) = event_queue.prepare_read() {
-            let timeout_ms: i32 = match state.mode_popup_dismiss_at {
-                Some(dismiss_at) => {
-                    let now = Instant::now();
-                    if now >= dismiss_at {
-                        0 // already expired; don't block at all
-                    } else {
-                        (dismiss_at - now).as_millis().min(i32::MAX as u128) as i32
+            let timeout_ms: i32 = if state.pending_popup.is_some() {
+                500 // safety: wait for Ctrl release (its key event will wake us)
+            } else {
+                match state.mode_popup_dismiss_at {
+                    Some(dismiss_at) => {
+                        let now = Instant::now();
+                        if now >= dismiss_at {
+                            0
+                        } else {
+                            (dismiss_at - now).as_millis().min(i32::MAX as u128) as i32
+                        }
                     }
+                    None => -1, // block indefinitely
                 }
-                None => -1, // block indefinitely (original behaviour)
             };
             let raw_fd = guard.connection_fd().as_raw_fd();
             let mut pfd = libc::pollfd { fd: raw_fd, events: libc::POLLIN, revents: 0 };
@@ -969,8 +997,7 @@ pub fn run() -> anyhow::Result<()> {
                             } else {
                                 "EN".to_string()
                             };
-                            state.mode_popup.show(&text, compositor_clone.as_ref(), shm_clone.as_ref(), im_clone.as_ref(), &qh);
-                            state.mode_popup_dismiss_at = Some(Instant::now() + std::time::Duration::from_millis(400));
+                            state.pending_popup = Some(text);
                         }
                         ServerMessage::ShowCandidates { candidates } => {
                             if !candidates.is_empty() {
@@ -979,15 +1006,34 @@ pub fn run() -> anyhow::Result<()> {
                                 state.candidate_window.hide();
                             }
                         }
-                        ServerMessage::None | ServerMessage::Status { .. } => {}
+                        ServerMessage::None | ServerMessage::Status { .. } | ServerMessage::EngineList { .. } => {}
                         ServerMessage::Config { selkeys, space_is_index0, candidate_layout_vertical, ime_name } => {
                             state.candidate_window.update_selkeys(selkeys, space_is_index0);
                             state.candidate_window.update_layout(candidate_layout_vertical);
                             state.ime_name = ime_name;
                         }
+                        ServerMessage::EngineChanged { index: _, ime_name, chinese, icon: _ } => {
+                            state.ime_name = ime_name.clone();
+                            state.chinese_mode = chinese;
+                            let text = if chinese {
+                                if ime_name.is_empty() { "中".to_string() } else { ime_name.clone() }
+                            } else {
+                                "EN".to_string()
+                            };
+                            state.pending_popup = Some(text);
+                        }
                     }
                 }
             }
+        }
+
+        // Show deferred mode popup once Ctrl is released.
+        // We defer because zwp_input_popup_surface_v2 is positioned by the compositor
+        // using the text input cursor rectangle, which may be (0,0,0,0) while Ctrl is held.
+        if state.pending_popup.is_some() && !state.ctrl_pressed {
+            let text = state.pending_popup.take().unwrap();
+            state.mode_popup.show(&text, compositor_clone.as_ref(), shm_clone.as_ref(), im_clone.as_ref(), &qh);
+            state.mode_popup_dismiss_at = Some(Instant::now() + std::time::Duration::from_millis(400));
         }
 
         // Forward keys via vk. Set the modifier state captured at event time before each key,

@@ -1,29 +1,50 @@
 use crate::switching::{SwitchResult, SwitchingManager};
-use crate::{ClientMessage, ServerMessage};
+use crate::{ClientMessage, EngineInfo, ServerMessage};
 use ime_core::{ImeEngine, ImeOutput};
 use sidecar::{CandidateLayout, SwitchingConfig, UiConfig};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-pub struct ServerState {
+pub struct EngineSlot {
     pub engine: Box<dyn ImeEngine + Send>,
     pub switching: SwitchingManager,
-    pub candidate_page: usize,
-    pub all_candidates: Vec<String>,
     pub ui: UiConfig,
     pub ime_name: String,
+    pub icon: Option<String>,
+}
+
+impl EngineSlot {
+    pub fn new(
+        engine: Box<dyn ImeEngine + Send>,
+        switching_config: SwitchingConfig,
+        ui: UiConfig,
+        ime_name: String,
+        icon: Option<String>,
+    ) -> Self {
+        Self { engine, switching: SwitchingManager::new(switching_config), ui, ime_name, icon }
+    }
+}
+
+pub struct ServerState {
+    pub slots: Vec<EngineSlot>,
+    pub current: usize,
+    pub candidate_page: usize,
+    pub all_candidates: Vec<String>,
 }
 
 impl ServerState {
-    pub fn new(engine: Box<dyn ImeEngine + Send>, switching_config: SwitchingConfig, ui: UiConfig, ime_name: String) -> Self {
-        Self {
-            engine,
-            switching: SwitchingManager::new(switching_config),
-            candidate_page: 0,
-            all_candidates: Vec::new(),
-            ui,
-            ime_name,
-        }
+    pub fn new_multi(slots: Vec<EngineSlot>) -> Self {
+        Self { slots, current: 0, candidate_page: 0, all_candidates: Vec::new() }
+    }
+
+    /// Convenience constructor for a single-engine setup.
+    pub fn new(
+        engine: Box<dyn ImeEngine + Send>,
+        switching_config: SwitchingConfig,
+        ui: UiConfig,
+        ime_name: String,
+    ) -> Self {
+        Self::new_multi(vec![EngineSlot::new(engine, switching_config, ui, ime_name, None)])
     }
 }
 
@@ -84,14 +105,12 @@ where
         let responses = process_message(msg, &state);
         for response in responses {
             if matches!(response, ServerMessage::None) {
-                continue; // None is the sentinel; skip intermediate Nones
+                continue;
             }
             let json = serde_json::to_string(&response)?;
             writer.write_all(json.as_bytes()).await?;
             writer.write_all(b"\n").await?;
         }
-        // Sentinel: always end each request's response sequence with None so clients
-        // can break immediately instead of waiting for a read timeout.
         writer.write_all(b"{\"type\":\"none\"}\n").await?;
     }
     eprintln!("client disconnected");
@@ -106,68 +125,125 @@ fn page_candidates(all: &[String], page: usize) -> Vec<String> {
 }
 
 fn process_message(msg: ClientMessage, state: &Arc<Mutex<ServerState>>) -> Vec<ServerMessage> {
+    // GetStatus: lock briefly, no mode change
     if msg == ClientMessage::GetStatus {
         let state = state.lock().unwrap();
-        return vec![ServerMessage::Status { chinese: state.switching.chinese_mode }];
+        let cur = state.current;
+        return vec![ServerMessage::Status {
+            chinese: state.slots[cur].switching.chinese_mode,
+            engine_index: cur,
+            ime_name: state.slots[cur].ime_name.clone(),
+            icon: state.slots[cur].icon.clone(),
+        }];
+    }
+
+    // GetEngines: return list of all loaded engines
+    if msg == ClientMessage::GetEngines {
+        let state = state.lock().unwrap();
+        let engines = state.slots.iter().enumerate().map(|(i, s)| EngineInfo {
+            index: i,
+            ime_name: s.ime_name.clone(),
+            icon: s.icon.clone(),
+            active: i == state.current,
+        }).collect();
+        return vec![ServerMessage::EngineList { engines }];
+    }
+
+    // NextEngine: cycle EN → Engine[0] ZH → Engine[1] ZH → … → EN
+    if msg == ClientMessage::NextEngine {
+        let mut state = state.lock().unwrap();
+        let cur = state.current;
+        let chinese = state.slots[cur].switching.chinese_mode;
+
+        // Commit any in-progress buffer before switching
+        let raw_buffer: String = state.slots[cur].engine.buffer().iter().collect();
+        state.slots[cur].engine.reset();
+        state.all_candidates.clear();
+        state.candidate_page = 0;
+
+        let (next_idx, next_chinese) = if !chinese {
+            // EN → Engine[0] in Chinese mode
+            (0, true)
+        } else if cur + 1 < state.slots.len() {
+            // ZH Engine[n] → ZH Engine[n+1]
+            (cur + 1, true)
+        } else {
+            // ZH last engine → EN, reset to Engine[0]
+            (0, false)
+        };
+
+        state.current = next_idx;
+        state.slots[next_idx].switching.chinese_mode = next_chinese;
+        state.slots[next_idx].engine.reset();
+
+        let config_msg = ServerMessage::Config {
+            selkeys: state.slots[next_idx].engine.selkeys().to_vec(),
+            space_is_index0: state.slots[next_idx].engine.space_is_index0(),
+            candidate_layout_vertical: state.slots[next_idx].ui.candidate_layout == CandidateLayout::Vertical,
+            ime_name: state.slots[next_idx].ime_name.clone(),
+        };
+        let engine_changed = ServerMessage::EngineChanged {
+            index: next_idx,
+            ime_name: state.slots[next_idx].ime_name.clone(),
+            chinese: next_chinese,
+            icon: state.slots[next_idx].icon.clone(),
+        };
+        let mut msgs = Vec::new();
+        if !raw_buffer.is_empty() {
+            msgs.push(ServerMessage::Commit { text: raw_buffer });
+        }
+        msgs.push(config_msg);
+        msgs.push(engine_changed);
+        return msgs;
     }
 
     let mut state = state.lock().unwrap();
+    let cur = state.current;
 
-    let switch_result = state.switching.handle(&msg);
+    let switch_result = state.slots[cur].switching.handle(&msg);
     if switch_result == SwitchResult::Switched {
-        let raw_buffer: String = state.engine.buffer().iter().collect();
-        state.engine.reset();
-        let mode_changed = ServerMessage::ModeChanged { chinese: state.switching.chinese_mode };
+        let raw_buffer: String = state.slots[cur].engine.buffer().iter().collect();
+        state.slots[cur].engine.reset();
+        let mode_changed = ServerMessage::ModeChanged { chinese: state.slots[cur].switching.chinese_mode };
         if !raw_buffer.is_empty() {
-            // If there was a buffer, commit the raw key sequence first, then send the mode change
-            // (matches fcitx5 behavior)
             return vec![ServerMessage::Commit { text: raw_buffer }, mode_changed];
         }
         return vec![mode_changed];
     }
 
-    // Activate/Deactivate are handled regardless of zh/en mode
+    // Activate/Deactivate handled regardless of zh/en mode
     match &msg {
         ClientMessage::Activate => {
-            state.engine.reset();
-            state.switching.chinese_mode = state.switching.default_chinese_mode();
+            state.slots[cur].engine.reset();
+            state.slots[cur].switching.chinese_mode = state.slots[cur].switching.default_chinese_mode();
             return vec![
                 ServerMessage::Reset,
-                ServerMessage::ModeChanged { chinese: state.switching.chinese_mode },
+                ServerMessage::ModeChanged { chinese: state.slots[cur].switching.chinese_mode },
                 ServerMessage::Config {
-                    selkeys: state.engine.selkeys().to_vec(),
-                    space_is_index0: state.engine.space_is_index0(),
-                    candidate_layout_vertical: state.ui.candidate_layout == CandidateLayout::Vertical,
-                    ime_name: state.ime_name.clone(),
+                    selkeys: state.slots[cur].engine.selkeys().to_vec(),
+                    space_is_index0: state.slots[cur].engine.space_is_index0(),
+                    candidate_layout_vertical: state.slots[cur].ui.candidate_layout == CandidateLayout::Vertical,
+                    ime_name: state.slots[cur].ime_name.clone(),
                 },
             ];
         }
         ClientMessage::Deactivate => {
-            state.engine.reset();
+            state.slots[cur].engine.reset();
             return vec![ServerMessage::Reset];
         }
         _ => {}
     }
 
     // English mode
-    if !state.switching.chinese_mode {
+    if !state.slots[cur].switching.chinese_mode {
         if let ClientMessage::KeyEvent { key, modifiers } = msg {
             return match key {
-                '\x00' => vec![ServerMessage::None], // lone Shift tap, already handled as toggle
-                '\x08' => vec![ServerMessage::DeleteSurrounding {
-                    offset: -1,
-                    nchars: 1,
-                }],
-                '\x1b' => vec![ServerMessage::None], // ESC passthrough
-                '\x7f' => vec![ServerMessage::DeleteSurrounding {
-                    offset: 0,
-                    nchars: 1,
-                }],
-                '\n' => vec![ServerMessage::Commit {
-                    text: "\n".to_string(),
-                }],
+                '\x00' => vec![ServerMessage::None],
+                '\x08' => vec![ServerMessage::DeleteSurrounding { offset: -1, nchars: 1 }],
+                '\x1b' => vec![ServerMessage::None],
+                '\x7f' => vec![ServerMessage::DeleteSurrounding { offset: 0, nchars: 1 }],
+                '\n' => vec![ServerMessage::Commit { text: "\n".to_string() }],
                 _ => {
-                    // Shift+letter → uppercase; Shift+symbol → corresponding symbol
                     let text = if modifiers.shift && key.is_ascii_lowercase() {
                         key.to_ascii_uppercase().to_string()
                     } else {
@@ -183,29 +259,27 @@ fn process_message(msg: ClientMessage, state: &Arc<Mutex<ServerState>>) -> Vec<S
     // Chinese mode
     match msg {
         ClientMessage::Activate => {
-            state.engine.reset();
-            state.switching.chinese_mode = state.switching.default_chinese_mode();
+            state.slots[cur].engine.reset();
+            state.slots[cur].switching.chinese_mode = state.slots[cur].switching.default_chinese_mode();
             vec![
                 ServerMessage::Reset,
-                ServerMessage::ModeChanged { chinese: state.switching.chinese_mode },
+                ServerMessage::ModeChanged { chinese: state.slots[cur].switching.chinese_mode },
                 ServerMessage::Config {
-                    selkeys: state.engine.selkeys().to_vec(),
-                    space_is_index0: state.engine.space_is_index0(),
-                    candidate_layout_vertical: state.ui.candidate_layout == CandidateLayout::Vertical,
-                    ime_name: state.ime_name.clone(),
+                    selkeys: state.slots[cur].engine.selkeys().to_vec(),
+                    space_is_index0: state.slots[cur].engine.space_is_index0(),
+                    candidate_layout_vertical: state.slots[cur].ui.candidate_layout == CandidateLayout::Vertical,
+                    ime_name: state.slots[cur].ime_name.clone(),
                 },
             ]
         }
         ClientMessage::Deactivate => {
-            state.engine.reset();
+            state.slots[cur].engine.reset();
             vec![ServerMessage::Reset]
         }
         ClientMessage::KeyEvent { key, .. } => {
-            // PgUp / PgDn → page through candidates
-            // If on page > 0, intercept selkey/space and apply page offset
             if state.candidate_page > 0 && !state.all_candidates.is_empty() {
-                let selkeys = state.engine.selkeys().to_vec();
-                let space_is_index0 = state.engine.space_is_index0();
+                let selkeys = state.slots[cur].engine.selkeys().to_vec();
+                let space_is_index0 = state.slots[cur].engine.space_is_index0();
                 let maybe_idx = if key == ' ' && space_is_index0 {
                     Some(0usize)
                 } else if let Some(i) = selkeys.iter().position(|&k| k == key) {
@@ -217,7 +291,7 @@ fn process_message(msg: ClientMessage, state: &Arc<Mutex<ServerState>>) -> Vec<S
                     let abs_idx = state.candidate_page * PAGE_SIZE + rel_idx;
                     if abs_idx < state.all_candidates.len() {
                         let text = state.all_candidates[abs_idx].clone();
-                        state.engine.reset();
+                        state.slots[cur].engine.reset();
                         state.all_candidates.clear();
                         state.candidate_page = 0;
                         return vec![ServerMessage::Commit { text }];
@@ -233,7 +307,7 @@ fn process_message(msg: ClientMessage, state: &Arc<Mutex<ServerState>>) -> Vec<S
                 return vec![ServerMessage::None];
             }
             if key == '\x0c' {
-                    if !state.all_candidates.is_empty() {
+                if !state.all_candidates.is_empty() {
                     let next = state.candidate_page + 1;
                     if next * PAGE_SIZE < state.all_candidates.len() {
                         state.candidate_page = next;
@@ -243,14 +317,13 @@ fn process_message(msg: ClientMessage, state: &Arc<Mutex<ServerState>>) -> Vec<S
                 }
                 return vec![ServerMessage::None];
             }
-            // ESC: always clear the buffer
             if key == '\x1b' {
-                state.engine.reset();
+                state.slots[cur].engine.reset();
                 return vec![ServerMessage::Reset];
             }
 
-            let has_buffer = !state.engine.buffer().is_empty();
-            let output = state.engine.process_key(key);
+            let has_buffer = !state.slots[cur].engine.buffer().is_empty();
+            let output = state.slots[cur].engine.process_key(key);
 
             match output {
                 ImeOutput::Commit(text) => {
@@ -262,17 +335,14 @@ fn process_message(msg: ClientMessage, state: &Arc<Mutex<ServerState>>) -> Vec<S
                 ImeOutput::ShowCandidates(candidates) => {
                     eprintln!(
                         "candidates: {}",
-                        candidates
-                            .iter()
-                            .enumerate()
+                        candidates.iter().enumerate()
                             .map(|(i, c)| format!("{}:{}", i, c))
-                            .collect::<Vec<_>>()
-                            .join("  ")
+                            .collect::<Vec<_>>().join("  ")
                     );
-                    let preedit_text = state.engine.preedit();
+                    let preedit_text = state.slots[cur].engine.preedit();
                     state.all_candidates = candidates;
                     state.candidate_page = 0;
-                    let page = page_candidates(&state.all_candidates, state.candidate_page);
+                    let page = page_candidates(&state.all_candidates, 0);
                     let mut msgs = Vec::new();
                     if !preedit_text.is_empty() {
                         msgs.push(ServerMessage::Preedit { text: preedit_text });
@@ -281,17 +351,14 @@ fn process_message(msg: ClientMessage, state: &Arc<Mutex<ServerState>>) -> Vec<S
                     msgs
                 }
                 ImeOutput::CommitAndCompose(text, next) => {
-                    // Commit first character, then send the state for the next composition
                     let next_msg = match *next {
                         ImeOutput::UpdatePreedit(t) => ServerMessage::Preedit { text: t },
                         ImeOutput::ShowCandidates(c) => {
                             eprintln!(
                                 "candidates: {}",
-                                c.iter()
-                                    .enumerate()
+                                c.iter().enumerate()
                                     .map(|(i, s)| format!("{}:{}", i, s))
-                                    .collect::<Vec<_>>()
-                                    .join("  ")
+                                    .collect::<Vec<_>>().join("  ")
                             );
                             state.all_candidates = c;
                             state.candidate_page = 0;
@@ -308,20 +375,14 @@ fn process_message(msg: ClientMessage, state: &Arc<Mutex<ServerState>>) -> Vec<S
                     state.all_candidates.clear();
                     state.candidate_page = 0;
                     if key == '\x08' && !has_buffer {
-                        // Buffer was already empty: Backspace should delete the preceding committed character
-                        vec![ServerMessage::DeleteSurrounding {
-                            offset: -1,
-                            nchars: 1,
-                        }]
+                        vec![ServerMessage::DeleteSurrounding { offset: -1, nchars: 1 }]
                     } else if !has_buffer && !matches!(key, '\x08' | '\n' | '\x1b' | '\x7f' | ' ' | '\x00') {
-                        // Non-root key pressed with empty buffer in Chinese mode → commit as-is
                         vec![ServerMessage::Commit { text: key.to_string() }]
                     } else {
                         vec![ServerMessage::Reset]
                     }
                 }
                 ImeOutput::None => {
-                    // Non-root, non-selkey key with empty buffer → commit as-is
                     if !has_buffer && !matches!(key, '\x08' | '\n' | '\x1b' | '\x7f' | ' ' | '\x00') {
                         vec![ServerMessage::Commit { text: key.to_string() }]
                     } else {
@@ -353,7 +414,9 @@ fn process_message(msg: ClientMessage, state: &Arc<Mutex<ServerState>>) -> Vec<S
                 vec![ServerMessage::None]
             }
         }
-        ClientMessage::SetChineseMode(_) => vec![ServerMessage::None],
-        ClientMessage::GetStatus => vec![ServerMessage::None], // handled above, unreachable
+        ClientMessage::SetChineseMode { .. } => vec![ServerMessage::None], // handled above via Switched
+        ClientMessage::GetStatus => vec![ServerMessage::None],         // handled at top
+        ClientMessage::NextEngine => vec![ServerMessage::None],        // handled at top
+        ClientMessage::GetEngines => vec![ServerMessage::None],        // handled at top
     }
 }

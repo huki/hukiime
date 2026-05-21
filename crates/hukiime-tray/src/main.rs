@@ -9,6 +9,9 @@ use zbus::zvariant::OwnedObjectPath;
 struct TrayState {
     chinese: bool,
     connected: bool,
+    engine_index: usize,
+    ime_name: String,
+    icon: Option<String>,
 }
 
 struct StatusNotifierItemImpl {
@@ -38,7 +41,7 @@ impl StatusNotifierItemImpl {
     #[zbus(property)]
     fn icon_pixmap(&self) -> Vec<(i32, i32, Vec<u8>)> {
         let s = self.state.lock().unwrap();
-        vec![(22, 22, render_icon(s.chinese, s.connected))]
+        vec![(22, 22, render_icon(&s))]
     }
 
     #[zbus(property)]
@@ -60,13 +63,13 @@ impl StatusNotifierItemImpl {
     fn tool_tip(&self) -> (String, Vec<(i32, i32, Vec<u8>)>, String, String) {
         let s = self.state.lock().unwrap();
         let desc = if !s.connected {
-            "hukiime: 未連線"
+            "hukiime: 未連線".to_string()
         } else if s.chinese {
-            "hukiime: 中文模式"
+            format!("hukiime: 中文模式 ({})", s.ime_name)
         } else {
-            "hukiime: 英文模式"
+            format!("hukiime: 英文模式 ({})", s.ime_name)
         };
-        (String::new(), vec![], "hukiime".to_string(), desc.to_string())
+        (String::new(), vec![], "hukiime".to_string(), desc)
     }
 
     #[zbus(property)]
@@ -77,9 +80,19 @@ impl StatusNotifierItemImpl {
         OwnedObjectPath::try_from("/").unwrap()
     }
 
-    async fn activate(&self, _x: i32, _y: i32) {}
+    /// Left-click: toggle Chinese/English
+    async fn activate(&self, _x: i32, _y: i32) {
+        let chinese = self.state.lock().unwrap().chinese;
+        let _ = send_daemon_msg(ClientMessage::SetChineseMode { chinese: !chinese }).await;
+    }
+
     async fn secondary_activate(&self, _x: i32, _y: i32) {}
-    async fn context_menu(&self, _x: i32, _y: i32) {}
+
+    /// Right-click: cycle engines
+    async fn context_menu(&self, _x: i32, _y: i32) {
+        let _ = send_daemon_msg(ClientMessage::NextEngine).await;
+    }
+
     async fn scroll(&self, _delta: i32, _orientation: String) {}
 
     #[zbus(signal)]
@@ -105,13 +118,67 @@ trait StatusNotifierWatcher {
     fn register_status_notifier_item(&self, service: &str) -> zbus::Result<()>;
 }
 
-fn render_icon(chinese: bool, connected: bool) -> Vec<u8> {
+// ── Icon rendering ────────────────────────────────────────────────────────
+
+fn render_icon(state: &TrayState) -> Vec<u8> {
+    if !state.connected {
+        return render_text_icon(false, false);
+    }
+    // Choose icon stem: "en" for English, engine icon for Chinese
+    let stem = if !state.chinese {
+        "en".to_string()
+    } else {
+        state.icon.clone().unwrap_or_default()
+    };
+    if !stem.is_empty() {
+        if let Some(data) = load_png_icon(&stem) {
+            return data;
+        }
+    }
+    render_text_icon(state.chinese, state.connected)
+}
+
+fn load_png_icon(stem: &str) -> Option<Vec<u8>> {
+    let candidates: Vec<_> = sidecar::icons_dirs()
+        .into_iter()
+        .map(|d| d.join(format!("{stem}.png")))
+        .collect();
+    for path in &candidates {
+        if let Ok(mut f) = std::fs::File::open(path) {
+            if let Ok(src) = ImageSurface::create_from_png(&mut f) {
+                if let Some(data) = scale_to_argb(src) {
+                    return Some(data);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn scale_to_argb(src: ImageSurface) -> Option<Vec<u8>> {
+    const SIZE: i32 = 22;
+    let mut out = ImageSurface::create(Format::ARgb32, SIZE, SIZE).ok()?;
+    {
+        let cr = Context::new(&out).ok()?;
+        let sw = src.width() as f64;
+        let sh = src.height() as f64;
+        if sw > 0.0 && sh > 0.0 {
+            cr.scale(SIZE as f64 / sw, SIZE as f64 / sh);
+        }
+        cr.set_source_surface(&src, 0.0, 0.0).ok()?;
+        cr.paint().ok()?;
+    }
+    out.flush();
+    let data = out.data().ok()?;
+    // Cairo ARGB32 LE (B,G,R,A) → SNI BE (A,R,G,B)
+    Some(data.chunks_exact(4).flat_map(|p| [p[3], p[2], p[1], p[0]]).collect())
+}
+
+fn render_text_icon(chinese: bool, connected: bool) -> Vec<u8> {
     const SIZE: i32 = 22;
     let mut surf = ImageSurface::create(Format::ARgb32, SIZE, SIZE).unwrap();
     {
         let cr = Context::new(&surf).unwrap();
-
-        // Background colour: blue=Chinese, grey=English, red=disconnected
         if !connected {
             cr.set_source_rgba(0.55, 0.1, 0.1, 0.95);
         } else if chinese {
@@ -120,9 +187,7 @@ fn render_icon(chinese: bool, connected: bool) -> Vec<u8> {
             cr.set_source_rgba(0.22, 0.22, 0.22, 0.95);
         }
         cr.paint().ok();
-
         cr.set_source_rgba(1.0, 1.0, 1.0, 1.0);
-
         let (font, size, text): (&str, f64, &str) = if !connected {
             ("sans-serif", 15.0, "?")
         } else if chinese {
@@ -130,7 +195,6 @@ fn render_icon(chinese: bool, connected: bool) -> Vec<u8> {
         } else {
             ("sans-serif", 11.0, "EN")
         };
-
         cr.select_font_face(font, cairo::FontSlant::Normal, cairo::FontWeight::Bold);
         cr.set_font_size(size);
         if let Ok(ext) = cr.text_extents(text) {
@@ -141,13 +205,13 @@ fn render_icon(chinese: bool, connected: bool) -> Vec<u8> {
         }
     }
     surf.flush();
-
     let data = surf.data().unwrap();
-    // Convert Cairo ARGB32 little-endian (B,G,R,A) → SNI big-endian (A,R,G,B)
     data.chunks_exact(4).flat_map(|p| [p[3], p[2], p[1], p[0]]).collect()
 }
 
-async fn query_mode() -> anyhow::Result<bool> {
+// ── Daemon communication ──────────────────────────────────────────────────
+
+async fn send_daemon_msg(msg: ClientMessage) -> anyhow::Result<()> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixStream;
 
@@ -155,10 +219,42 @@ async fn query_mode() -> anyhow::Result<bool> {
         Duration::from_millis(500),
         UnixStream::connect(socket_path()),
     ).await??;
-
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
+    let json = serde_json::to_string(&msg)?;
+    write_half.write_all(json.as_bytes()).await?;
+    write_half.write_all(b"\n").await?;
+    write_half.flush().await?;
+    // Drain until None sentinel
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match tokio::time::timeout(Duration::from_millis(500), reader.read_line(&mut line)).await {
+            Ok(Ok(0)) | Err(_) => break,
+            Ok(Err(_)) => break,
+            Ok(Ok(_)) => {
+                if matches!(
+                    serde_json::from_str::<ServerMessage>(line.trim()),
+                    Ok(ServerMessage::None)
+                ) {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
+}
 
+async fn query_status() -> anyhow::Result<TrayState> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixStream;
+
+    let stream = tokio::time::timeout(
+        Duration::from_millis(500),
+        UnixStream::connect(socket_path()),
+    ).await??;
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
     let msg = serde_json::to_string(&ClientMessage::GetStatus)?;
     write_half.write_all(msg.as_bytes()).await?;
     write_half.write_all(b"\n").await?;
@@ -169,7 +265,9 @@ async fn query_mode() -> anyhow::Result<bool> {
         line.clear();
         tokio::time::timeout(Duration::from_millis(500), reader.read_line(&mut line)).await??;
         match serde_json::from_str::<ServerMessage>(line.trim())? {
-            ServerMessage::Status { chinese } => return Ok(chinese),
+            ServerMessage::Status { chinese, engine_index, ime_name, icon } => {
+                return Ok(TrayState { chinese, connected: true, engine_index, ime_name, icon });
+            }
             ServerMessage::None => break,
             _ => {}
         }
@@ -177,9 +275,17 @@ async fn query_mode() -> anyhow::Result<bool> {
     anyhow::bail!("no status in response")
 }
 
+// ── Main ──────────────────────────────────────────────────────────────────
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let state = Arc::new(Mutex::new(TrayState { chinese: false, connected: false }));
+    let state = Arc::new(Mutex::new(TrayState {
+        chinese: false,
+        connected: false,
+        engine_index: 0,
+        ime_name: String::new(),
+        icon: None,
+    }));
     let sni_name = format!("org.kde.StatusNotifierItem-{}-1", std::process::id());
 
     let conn = Builder::session()?
@@ -188,27 +294,34 @@ async fn main() -> anyhow::Result<()> {
         .build()
         .await?;
 
-    // Register with the StatusNotifierWatcher (provided by waybar/eww tray)
     let watcher = StatusNotifierWatcherProxy::new(&conn).await?;
     if let Err(e) = watcher.register_status_notifier_item(&sni_name).await {
         eprintln!("hukiime-tray: StatusNotifierWatcher not available ({e}); is waybar running?");
     }
 
-    // Poll hukiime daemon mode and emit NewIcon / NewToolTip on change
+    // Poll daemon status and emit NewIcon/NewToolTip on change
     let state_bg = state.clone();
     let conn_bg = conn.clone();
     tokio::spawn(async move {
         loop {
-            let (chinese, connected) = match query_mode().await {
-                Ok(c) => (c, true),
-                Err(_) => (false, false),
+            let new_state = match query_status().await {
+                Ok(s) => s,
+                Err(_) => TrayState {
+                    chinese: false,
+                    connected: false,
+                    engine_index: 0,
+                    ime_name: String::new(),
+                    icon: None,
+                },
             };
 
             let changed = {
                 let mut s = state_bg.lock().unwrap();
-                let c = s.chinese != chinese || s.connected != connected;
-                s.chinese = chinese;
-                s.connected = connected;
+                let c = s.chinese != new_state.chinese
+                    || s.connected != new_state.connected
+                    || s.engine_index != new_state.engine_index
+                    || s.icon != new_state.icon;
+                *s = new_state;
                 c
             };
 
@@ -228,7 +341,6 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
-    // Keep process alive
     loop {
         tokio::time::sleep(Duration::from_secs(3600)).await;
     }

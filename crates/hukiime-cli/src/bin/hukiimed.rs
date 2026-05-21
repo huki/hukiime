@@ -1,43 +1,71 @@
 use cin_parser::parse as parse_cin;
-use hukiime_socket::server::{run_server, ServerState};
+use hukiime_socket::server::{run_server, EngineSlot, ServerState};
 use ime_core::TableEngine;
-use sidecar::parse as parse_sidecar;
-use std::{
-    fs,
-    path::PathBuf,
-    sync::{Arc, Mutex},
-};
+use sidecar::{load_engines, parse as parse_sidecar};
+use std::{path::PathBuf, sync::{Arc, Mutex}};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let args: Vec<String> = std::env::args().collect();
-    if args.len() < 3 {
-        eprintln!("usage: hukiimed <path/to/input.cin> <path/to/input.toml>");
-        std::process::exit(1);
-    }
+    let slots = load_slots()?;
+    let state = Arc::new(Mutex::new(ServerState::new_multi(slots)));
+    run_server(state).await
+}
 
-    let cin_str = fs::read_to_string(PathBuf::from(&args[1]))?;
-    let toml_str = fs::read_to_string(PathBuf::from(&args[2]))?;
+fn load_one_engine(cin_path: &PathBuf, toml_path: Option<&PathBuf>, icon: Option<String>) -> anyhow::Result<EngineSlot> {
+    // Auto-detect icon stem from .cin filename if not explicitly provided
+    let icon = icon.or_else(|| {
+        cin_path.file_stem()?.to_str().and_then(|stem| {
+            sidecar::icons_dirs().iter().any(|d| d.join(format!("{stem}.png")).exists())
+                .then(|| stem.to_string())
+        })
+    });
 
+    let cin_str = std::fs::read_to_string(cin_path)?;
+    let toml_str = match toml_path {
+        Some(p) => std::fs::read_to_string(p)?,
+        None => String::new(),
+    };
     let table = parse_cin(&cin_str).map_err(|e| anyhow::anyhow!("{e}"))?;
     let mut config = parse_sidecar(&toml_str)?;
-    if !table.selkey.is_empty() {
-        config.selection.selkeys = table.selkey.clone();
-    }
-    if !table.endkey.is_empty() {
-        config.selection.endkeys = table.endkey.clone();
-    }
-    if let Some(space_style) = table.space_style {
-        config.selection.space_is_index0 = space_style == 1;
-    }
+    if !table.selkey.is_empty() { config.selection.selkeys = table.selkey.clone(); }
+    if !table.endkey.is_empty() { config.selection.endkeys = table.endkey.clone(); }
+    if let Some(ss) = table.space_style { config.selection.space_is_index0 = ss == 1; }
+    let ime_name = table.cname.clone().or_else(|| table.ename.clone()).unwrap_or_default();
     let switching_config = config.switching.clone();
     let ui_config = config.ui.clone();
-    let ime_name = table.cname.clone()
-        .or_else(|| table.ename.clone())
-        .unwrap_or_default();
     let engine: Box<dyn ime_core::ImeEngine + Send> = Box::new(TableEngine::new(table, config));
+    Ok(EngineSlot::new(engine, switching_config, ui_config, ime_name, icon))
+}
 
-    let state = Arc::new(Mutex::new(ServerState::new(engine, switching_config, ui_config, ime_name)));
-
-    run_server(state).await
+fn load_slots() -> anyhow::Result<Vec<EngineSlot>> {
+    // engines.toml takes priority over CLI args
+    if let Ok(Some(cfg)) = load_engines() {
+        if !cfg.engine.is_empty() {
+            eprintln!("hukiimed: loading {} engine(s) from engines.toml", cfg.engine.len());
+            let mut slots = Vec::new();
+            for entry in &cfg.engine {
+                match load_one_engine(&entry.cin, entry.toml.as_ref(), entry.icon.clone()) {
+                    Ok(slot) => {
+                        eprintln!("  + {} ({})", slot.ime_name, entry.cin.display());
+                        slots.push(slot);
+                    }
+                    Err(e) => eprintln!("  ! skipping {:?}: {e}", entry.cin),
+                }
+            }
+            if !slots.is_empty() {
+                return Ok(slots);
+            }
+            eprintln!("hukiimed: all engines.toml entries failed, falling back to CLI args");
+        }
+    }
+    // Fall back to CLI args (single engine, backwards compat)
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() < 2 {
+        eprintln!("usage: hukiimed <path/to/input.cin> [path/to/input.toml]");
+        eprintln!("       or create ~/.config/hukiime/engines.toml");
+        std::process::exit(1);
+    }
+    let toml_path = args.get(2).map(PathBuf::from);
+    let slot = load_one_engine(&PathBuf::from(&args[1]), toml_path.as_ref(), None)?;
+    Ok(vec![slot])
 }

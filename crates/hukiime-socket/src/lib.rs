@@ -9,10 +9,20 @@ pub enum ClientMessage {
     KeyEvent { key: char, modifiers: Modifiers },
     Activate,
     Deactivate,
-    SetChineseMode(bool),
+    SetChineseMode { chinese: bool },
     PageUp,
     PageDown,
     GetStatus,
+    NextEngine,
+    GetEngines,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct EngineInfo {
+    pub index: usize,
+    pub ime_name: String,
+    pub icon: Option<String>,
+    pub active: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -31,7 +41,22 @@ pub enum ServerMessage {
         candidate_layout_vertical: bool,
         ime_name: String,
     },
-    Status { chinese: bool },
+    Status {
+        chinese: bool,
+        #[serde(default)]
+        engine_index: usize,
+        #[serde(default)]
+        ime_name: String,
+        #[serde(default)]
+        icon: Option<String>,
+    },
+    EngineList { engines: Vec<EngineInfo> },
+    EngineChanged {
+        index: usize,
+        ime_name: String,
+        chinese: bool,
+        icon: Option<String>,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize, Default, PartialEq)]

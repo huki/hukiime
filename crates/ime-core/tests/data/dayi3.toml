@@ -9,3 +9,11 @@ space_is_index0 = true
 auto_commit_single = true
 auto_full_up = true
 space_in_ambiguous = "show_candidates"
+
+[switching]
+style = "standalone"
+toggle_key = "shift"
+default_chinese = false
+
+[ui]
+candidate_layout = "vertical"   # 每行一個候選字  

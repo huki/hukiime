@@ -22,13 +22,10 @@ impl SwitchingManager {
     /// Process a ClientMessage and determine whether a zh/en switch should occur.
     pub fn handle(&mut self, msg: &ClientMessage) -> SwitchResult {
         match msg {
-            ClientMessage::SetChineseMode(mode) => {
-                // Framework mode: an external framework signals the switch
-                if self.config.style == SwitchingStyle::Framework {
-                    self.chinese_mode = *mode;
-                    return SwitchResult::Switched;
-                }
-                SwitchResult::Passthrough
+            ClientMessage::SetChineseMode { chinese } => {
+                // Always apply: both framework (external control) and standalone (Ctrl+Space / tray).
+                self.chinese_mode = *chinese;
+                SwitchResult::Switched
             }
             ClientMessage::KeyEvent { modifiers, key } => {
                 // Standalone mode: detect the toggle key ourselves
@@ -62,9 +59,11 @@ impl SwitchingManager {
                 }
                 SwitchResult::Passthrough
             }
-            ClientMessage::PageUp | ClientMessage::PageDown | ClientMessage::GetStatus => {
-                SwitchResult::Passthrough
-            }
+            ClientMessage::PageUp
+            | ClientMessage::PageDown
+            | ClientMessage::GetStatus
+            | ClientMessage::NextEngine
+            | ClientMessage::GetEngines => SwitchResult::Passthrough,
             ClientMessage::Deactivate => {
                 // Framework mode: Deactivate means leaving Chinese mode
                 if self.config.style == SwitchingStyle::Framework {

@@ -602,6 +602,7 @@ dependencies = [
  "cairo-rs",
  "hukiime-socket",
  "serde_json",
+ "sidecar",
  "tokio",
  "zbus",
 ]
@@ -1112,6 +1113,7 @@ checksum = "0fda2ff0d084019ba4d7c6f371c95d8fd75ce3524c3cb8fb653a3023f6323e64"
 name = "sidecar"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "serde",
  "toml 0.8.23",
 ]

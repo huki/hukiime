@@ -1,4 +1,5 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 
 /// IME behavior configuration (corresponds to a .toml sidecar file)
 #[derive(Debug, Deserialize)]
@@ -152,6 +153,61 @@ impl Default for SwitchingConfig {
         }
     }
 }
+
+// ── Multi-engine config (engines.toml) ────────────────────────────────────
+
+/// One engine entry in engines.toml: [[engine]] table array.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct EngineEntry {
+    pub cin: PathBuf,
+    /// Optional sidecar config; defaults to built-in defaults when omitted.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub toml: Option<PathBuf>,
+    /// Icon stem (e.g. "dayi3" → looks for dayi3.png in icons dirs).
+    pub icon: Option<String>,
+}
+
+/// Top-level structure of ~/.config/hukiime/engines.toml.
+#[derive(Debug, Serialize, Deserialize, Default)]
+pub struct EnginesConfig {
+    #[serde(default)]
+    pub engine: Vec<EngineEntry>,
+}
+
+pub fn config_dir() -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+    PathBuf::from(home).join(".config").join("hukiime")
+}
+
+/// Directory where icon PNG files should be installed.
+pub fn icons_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(home) = std::env::var("HOME") {
+        dirs.push(PathBuf::from(home).join(".config").join("hukiime").join("icons"));
+    }
+    dirs
+}
+
+pub fn load_engines() -> anyhow::Result<Option<EnginesConfig>> {
+    let path = config_dir().join("engines.toml");
+    if !path.exists() {
+        return Ok(None);
+    }
+    let content = std::fs::read_to_string(&path)?;
+    let config: EnginesConfig = toml::from_str(&content)?;
+    Ok(Some(config))
+}
+
+pub fn save_engines(config: &EnginesConfig) -> anyhow::Result<()> {
+    let dir = config_dir();
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join("engines.toml");
+    let content = toml::to_string(config).map_err(|e| anyhow::anyhow!("{e}"))?;
+    std::fs::write(path, content)?;
+    Ok(())
+}
+
+// ──────────────────────────────────────────────────────────────────────────
 
 /// Parse a TOML string into a SidecarConfig.
 pub fn parse(input: &str) -> Result<SidecarConfig, toml::de::Error> {
