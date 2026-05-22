@@ -974,8 +974,10 @@ pub fn run() -> anyhow::Result<()> {
                             state.candidate_window.hide();
                         }
                         ServerMessage::Reset => {
-                            im.set_preedit_string(String::new(), 0, 0);
-                            im.commit(state.serial);
+                            if state.composing {
+                                im.set_preedit_string(String::new(), 0, 0);
+                                im.commit(state.serial);
+                            }
                             state.candidate_window.hide();
                             state.composing = false;
                         }
