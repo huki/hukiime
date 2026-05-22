@@ -11,4 +11,4 @@ RestartSec=3
 ExecStopPost=/bin/sleep 0.5
 
 [Install]
-WantedBy=default.target
+WantedBy=graphical-session.target
