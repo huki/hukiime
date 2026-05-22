@@ -49,8 +49,24 @@ fn do_add(cin: PathBuf, toml: Option<PathBuf>) -> anyhow::Result<()> {
     let cin = cin.canonicalize().unwrap_or(cin);
     let toml = toml.map(|p| p.canonicalize().unwrap_or(p));
 
+    let config_dir = sidecar::config_dir();
+    std::fs::create_dir_all(&config_dir)?;
+
+    // Copy .cin into config dir
+    let cin_dest = config_dir.join(cin.file_name().ok_or_else(|| anyhow::anyhow!("invalid cin path"))?);
+    std::fs::copy(&cin, &cin_dest)
+        .map_err(|e| anyhow::anyhow!("failed to copy {}: {e}", cin.display()))?;
+
+    // Copy .toml into config dir (optional)
+    let toml_dest = toml.as_ref().map(|src| -> anyhow::Result<PathBuf> {
+        let dest = config_dir.join(src.file_name().ok_or_else(|| anyhow::anyhow!("invalid toml path"))?);
+        std::fs::copy(src, &dest)
+            .map_err(|e| anyhow::anyhow!("failed to copy {}: {e}", src.display()))?;
+        Ok(dest)
+    }).transpose()?;
+
     // Auto-detect icon stem from .cin filename
-    let icon = cin.file_stem()
+    let icon = cin_dest.file_stem()
         .and_then(|s| s.to_str())
         .and_then(|stem| {
             for dir in icons_dirs() {
@@ -62,10 +78,10 @@ fn do_add(cin: PathBuf, toml: Option<PathBuf>) -> anyhow::Result<()> {
         });
 
     let mut cfg = load_engines()?.unwrap_or_default();
-    cfg.engine.push(EngineEntry { cin: cin.clone(), toml, icon });
+    cfg.engine.push(EngineEntry { cin: cin_dest.clone(), toml: toml_dest, icon });
     save_engines(&cfg)?;
 
-    println!("Added: {}", cin.display());
+    println!("Added: {}", cin_dest.display());
     println!("Restart hukiimed for changes to take effect.");
     Ok(())
 }
