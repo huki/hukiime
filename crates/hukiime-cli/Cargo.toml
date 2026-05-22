@@ -2,6 +2,26 @@
 name = "hukiime-cli"
 version = "0.1.0"
 edition = "2021"
+description = "Standalone Taiwanese IME for Linux Wayland"
+
+[package.metadata.deb]
+name = "hukiime"
+maintainer = "Huki <huki.tw@gmail.com>"
+copyright = "2026, Huki"
+license-file = ["../../LICENSE", "0"]
+depends = "$auto, libcairo2"
+extended-description = "Standalone Taiwanese IME for Linux Wayland. Supports Dayi, Cangjie, and other .cin-format input methods."
+section = "utils"
+priority = "optional"
+assets = [
+    { source = "../../target/release/hukiimed",           dest = "/usr/bin/hukiimed",           mode = "755" },
+    { source = "../../target/release/hukiime-wayland",    dest = "/usr/bin/hukiime-wayland",    mode = "755" },
+    { source = "../../target/release/hukiime-ctl",        dest = "/usr/bin/hukiime-ctl",        mode = "755" },
+    { source = "../../target/release/hukiime-tray",       dest = "/usr/bin/hukiime-tray",       mode = "755" },
+    { source = "../../pkg/systemd/hukiimed.service",      dest = "/usr/lib/systemd/user/hukiimed.service",         mode = "644" },
+    { source = "../../pkg/systemd/hukiime-wayland.service", dest = "/usr/lib/systemd/user/hukiime-wayland.service", mode = "644" },
+    { source = "../../pkg/systemd/hukiime-tray.service",  dest = "/usr/lib/systemd/user/hukiime-tray.service",     mode = "644" },
+]
 
 [dependencies]
 ime-core = { path = "../ime-core" }
