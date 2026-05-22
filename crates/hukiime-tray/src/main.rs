@@ -295,9 +295,20 @@ async fn main() -> anyhow::Result<()> {
         .await?;
 
     let watcher = StatusNotifierWatcherProxy::new(&conn).await?;
-    if let Err(e) = watcher.register_status_notifier_item(&sni_name).await {
-        eprintln!("hukiime-tray: StatusNotifierWatcher not available ({e}); is waybar running?");
+    // Retry registration until the tray host (e.g. waybar) is ready.
+    let mut registered = false;
+    for attempt in 1..=20 {
+        match watcher.register_status_notifier_item(&sni_name).await {
+            Ok(_) => { registered = true; break; }
+            Err(_) => {
+                if attempt == 20 {
+                    eprintln!("hukiime-tray: StatusNotifierWatcher not available after 20 attempts");
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
     }
+    let _ = registered;
 
     // Poll daemon status and emit NewIcon/NewToolTip on change
     let state_bg = state.clone();

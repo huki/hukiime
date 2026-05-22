@@ -1,6 +1,5 @@
 [Unit]
 Description=hukiime system tray icon
-After=hukiimed.service graphical-session.target
 Requires=hukiimed.service
 
 [Service]
@@ -10,4 +9,4 @@ Restart=on-failure
 RestartSec=3
 
 [Install]
-WantedBy=graphical-session.target
+WantedBy=default.target
