@@ -5,6 +5,7 @@ Requires=hukiimed.service
 
 [Service]
 Type=simple
+ExecStartPre=/bin/sleep 2
 ExecStart=/usr/bin/hukiime-tray
 Restart=on-failure
 RestartSec=3
