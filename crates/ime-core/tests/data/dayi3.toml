@@ -2,13 +2,11 @@
 mode_key = "="
 
 [selection]
-selkeys = ["'", "[", "]", "-", "\\", "\"", "{", "}", "_"]
 space_is_index0 = true
 
 [commit]
 auto_commit_single = true
 auto_full_up = true
-space_in_ambiguous = "show_candidates"
 
 [switching]
 style = "standalone"

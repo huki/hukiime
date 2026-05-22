@@ -99,6 +99,7 @@ struct _HukiimeIMContext {
     GdkWindow   *client_window;
     GdkRectangle cursor_area;      /* screen coordinates */
     gboolean has_cursor_area;
+    guint deactivate_timer;        /* debounce: pending focus_out timer id */
 };
 
 struct _HukiimeIMContextClass
@@ -432,11 +433,16 @@ static void hukiime_im_context_init(HukiimeIMContext *ctx)
     ctx->client_window = NULL;
     memset(&ctx->cursor_area, 0, sizeof(ctx->cursor_area));
     ctx->has_cursor_area = FALSE;
+    ctx->deactivate_timer = 0;
 }
 
 static void hukiime_im_context_finalize(GObject *obj)
 {
     HukiimeIMContext *ctx = HUKIIME_IM_CONTEXT(obj);
+    if (ctx->deactivate_timer) {
+        g_source_remove(ctx->deactivate_timer);
+        ctx->deactivate_timer = 0;
+    }
     disconnect_from_daemon(ctx);
     if (ctx->client_window) { g_object_unref(ctx->client_window); ctx->client_window = NULL; }
     g_free(ctx->preedit);
@@ -495,9 +501,25 @@ static void hukiime_im_context_set_cursor_location(GtkIMContext *im_ctx, GdkRect
     }
 }
 
+static gboolean deactivate_timeout(gpointer user_data)
+{
+    HukiimeIMContext *ctx = HUKIIME_IM_CONTEXT(user_data);
+    ctx->deactivate_timer = 0;
+    send_message(ctx, "{\"type\":\"deactivate\"}");
+    candidate_window_hide();
+    disconnect_from_daemon(ctx);
+    return G_SOURCE_REMOVE;
+}
+
 static void hukiime_im_context_focus_in(GtkIMContext *im_ctx)
 {
     HukiimeIMContext *ctx = HUKIIME_IM_CONTEXT(im_ctx);
+    if (ctx->deactivate_timer) {
+        /* focus came back before deactivate fired — cancel it */
+        g_source_remove(ctx->deactivate_timer);
+        ctx->deactivate_timer = 0;
+        return;
+    }
     connect_to_daemon(ctx);
     send_message(ctx, "{\"type\":\"activate\"}");
 }
@@ -505,9 +527,10 @@ static void hukiime_im_context_focus_in(GtkIMContext *im_ctx)
 static void hukiime_im_context_focus_out(GtkIMContext *im_ctx)
 {
     HukiimeIMContext *ctx = HUKIIME_IM_CONTEXT(im_ctx);
-    send_message(ctx, "{\"type\":\"deactivate\"}");
-    candidate_window_hide();
-    disconnect_from_daemon(ctx);
+    if (ctx->deactivate_timer)
+        g_source_remove(ctx->deactivate_timer);
+    /* debounce: send deactivate only if focus doesn't return within 80ms */
+    ctx->deactivate_timer = g_timeout_add(80, deactivate_timeout, ctx);
 }
 
 static void hukiime_im_context_reset(GtkIMContext *im_ctx)

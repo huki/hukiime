@@ -562,9 +562,7 @@ impl Dispatch<zwp_input_method_v2::ZwpInputMethodV2, ()> for ImeState {
                 state.active = false;
                 state.keys_down.clear();
                 state.shift_pending = false;
-                state
-                    .pending
-                    .push((state.serial, ClientMessage::Deactivate));
+                state.pending.push((state.serial, ClientMessage::Deactivate));
                 // Keep the keyboard grab active across Deactivate/Activate cycles.
                 // Releasing it creates a timing window where physical key events (e.g. F2)
                 // bypass the grab and may be dropped or arrive at the wrong target.
@@ -915,7 +913,7 @@ pub fn run() -> anyhow::Result<()> {
         event_queue.dispatch_pending(&mut state)?;
         if let Some(guard) = event_queue.prepare_read() {
             let timeout_ms: i32 = if state.pending_popup.is_some() {
-                500 // safety: wait for Ctrl release (its key event will wake us)
+                500
             } else {
                 match state.mode_popup_dismiss_at {
                     Some(dismiss_at) => {
@@ -926,7 +924,7 @@ pub fn run() -> anyhow::Result<()> {
                             (dismiss_at - now).as_millis().min(i32::MAX as u128) as i32
                         }
                     }
-                    None => -1, // block indefinitely
+                    None => -1,
                 }
             };
             let raw_fd = guard.connection_fd().as_raw_fd();
