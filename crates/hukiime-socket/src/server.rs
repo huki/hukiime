@@ -215,7 +215,6 @@ fn process_message(msg: ClientMessage, state: &Arc<Mutex<ServerState>>) -> Vec<S
     match &msg {
         ClientMessage::Activate => {
             state.slots[cur].engine.reset();
-            state.slots[cur].switching.chinese_mode = state.slots[cur].switching.default_chinese_mode();
             return vec![
                 ServerMessage::Reset,
                 ServerMessage::ModeChanged { chinese: state.slots[cur].switching.chinese_mode },
@@ -260,7 +259,6 @@ fn process_message(msg: ClientMessage, state: &Arc<Mutex<ServerState>>) -> Vec<S
     match msg {
         ClientMessage::Activate => {
             state.slots[cur].engine.reset();
-            state.slots[cur].switching.chinese_mode = state.slots[cur].switching.default_chinese_mode();
             vec![
                 ServerMessage::Reset,
                 ServerMessage::ModeChanged { chinese: state.slots[cur].switching.chinese_mode },
