@@ -49,17 +49,17 @@ fn do_add(cin: PathBuf, toml: Option<PathBuf>) -> anyhow::Result<()> {
     let cin = cin.canonicalize().unwrap_or(cin);
     let toml = toml.map(|p| p.canonicalize().unwrap_or(p));
 
-    let config_dir = sidecar::config_dir();
-    std::fs::create_dir_all(&config_dir)?;
+    let tables_dir = sidecar::tables_dir();
+    std::fs::create_dir_all(&tables_dir)?;
 
-    // Copy .cin into config dir
-    let cin_dest = config_dir.join(cin.file_name().ok_or_else(|| anyhow::anyhow!("invalid cin path"))?);
+    // Copy .cin into tables dir
+    let cin_dest = tables_dir.join(cin.file_name().ok_or_else(|| anyhow::anyhow!("invalid cin path"))?);
     std::fs::copy(&cin, &cin_dest)
         .map_err(|e| anyhow::anyhow!("failed to copy {}: {e}", cin.display()))?;
 
-    // Copy .toml into config dir (optional)
+    // Copy .toml into tables dir (optional)
     let toml_dest = toml.as_ref().map(|src| -> anyhow::Result<PathBuf> {
-        let dest = config_dir.join(src.file_name().ok_or_else(|| anyhow::anyhow!("invalid toml path"))?);
+        let dest = tables_dir.join(src.file_name().ok_or_else(|| anyhow::anyhow!("invalid toml path"))?);
         std::fs::copy(src, &dest)
             .map_err(|e| anyhow::anyhow!("failed to copy {}: {e}", src.display()))?;
         Ok(dest)

@@ -179,6 +179,10 @@ pub fn config_dir() -> PathBuf {
     PathBuf::from(home).join(".config").join("hukiime")
 }
 
+pub fn tables_dir() -> PathBuf {
+    config_dir().join("tables")
+}
+
 /// Directory where icon PNG files should be installed.
 pub fn icons_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
