@@ -12,7 +12,7 @@
 |---|---|---|---|
 | B1 | `crate::PORT` 未定義（Windows 編譯斷裂） | [x] | `lib.rs` 加 `pub const PORT: u16 = 51423;`；Linux 編譯驗證通過 |
 | B2 | 失焦/聚焦/切換不清分頁狀態 → 舊候選被 commit | [x] | `ServerState::reset_composition()` 三處統一 |
-| B3 | page>0 selkey 越界錯 commit | [ ] | daemon 直接回 None |
+| B3 | page>0 selkey 越界錯 commit | [x] | 越界直接回 None 吞掉 |
 | B4 | Composing 吞 selkey/root 衝突鍵 | [ ] | 比照 handle_ambiguous，救活 `is_valid_prefix` |
 | B5 | Qt6 Ctrl+Space 送 NUL 而非 SetChineseMode | [ ] | 順手補 mode_changed 分支 |
 | B6 | Wayland adapter 無 socket 重連 | [ ] | 對齊 GTK3/Qt6 |

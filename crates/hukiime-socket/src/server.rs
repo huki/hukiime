@@ -282,6 +282,10 @@ fn process_message(msg: ClientMessage, state: &Arc<Mutex<ServerState>>) -> Vec<S
                         state.candidate_page = 0;
                         return vec![ServerMessage::Commit { text }];
                     }
+                    // Out-of-range selkey on a later page: swallow it.
+                    // Falling through to the engine would commit a page-0
+                    // candidate from its stale full list.
+                    return vec![ServerMessage::None];
                 }
             }
             if key == '\x0b' {
