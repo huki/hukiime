@@ -147,7 +147,7 @@ impl TableEngine {
         // (handles the case where a selkey is also a valid continuation key).
         if !self.in_extend_mode() && !self.candidates.is_empty() {
             if let Some(idx) = self.selkey_index(key) {
-                let actual = if self.config.selection.space_is_index0 { idx + 1 } else { idx };
+                let actual = self.config.selection.abs_index(idx);
                 if actual < self.candidates.len() {
                     return self.select_candidate(actual);
                 }
@@ -182,12 +182,7 @@ impl TableEngine {
         }
         // Selection key
         if let Some(idx) = self.selkey_index(key) {
-            let actual = if self.config.selection.space_is_index0 {
-                idx + 1
-            } else {
-                idx
-            };
-            return self.select_candidate(actual);
+            return self.select_candidate(self.config.selection.abs_index(idx));
         }
         if self.table.keyname.contains_key(&key) || self.is_mode_key(key) {
             if !self.candidates.is_empty() {

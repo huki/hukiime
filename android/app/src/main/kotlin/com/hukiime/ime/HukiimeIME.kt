@@ -219,6 +219,7 @@ class HukiimeIME : InputMethodService() {
 
     private fun resolveSelkey(eng: RustEngine, key: Char, page: Int): Int? {
         val selkeys = eng.selkeys()
+        // Mirror of sidecar::abs_index (Kotlin cannot share the Rust helper)
         val relIdx = if (eng.spaceIsIndex0()) {
             when (key) {
                 ' ' -> 0

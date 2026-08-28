@@ -11,7 +11,7 @@
 | ID | 項目 | 狀態 | 備註 |
 |---|---|---|---|
 | B1 | `crate::PORT` 未定義（Windows 編譯斷裂） | [x] | `lib.rs` 加 `pub const PORT: u16 = 51423;`；Linux 編譯驗證通過 |
-| B2 | 失焦/聚焦/切換不清分頁狀態 → 舊候選被 commit | [ ] | 抽 `reset_composition()` helper |
+| B2 | 失焦/聚焦/切換不清分頁狀態 → 舊候選被 commit | [x] | `ServerState::reset_composition()` 三處統一 |
 | B3 | page>0 selkey 越界錯 commit | [ ] | daemon 直接回 None |
 | B4 | Composing 吞 selkey/root 衝突鍵 | [ ] | 比照 handle_ambiguous，救活 `is_valid_prefix` |
 | B5 | Qt6 Ctrl+Space 送 NUL 而非 SetChineseMode | [ ] | 順手補 mode_changed 分支 |
@@ -24,7 +24,7 @@
 | B8 | engine 不特判 `'\x00'` 哨兵 | [ ] | |
 | B9 | 英文模式 commit 垂直 tab 字元 | [ ] | |
 | B10 | SetChineseMode 同值重送仍清 buffer | [ ] | |
-| B11 | selkey index 公式 ×4 處 | [ ] | 抽 `abs_index()` |
+| B11 | selkey index 公式 ×4 處 | [x] | `sidecar::abs_index()`；Kotlin 端加鏡像註記 |
 | B12 | hukiime-socket 多餘依賴 | [ ] | |
 | B13 | load_slots 吞掉 toml 解析錯誤 | [ ] | |
 | B14 | hukiime-ctl 重複 add / remove 殘留 | [ ] | |

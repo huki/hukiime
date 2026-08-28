@@ -84,6 +84,19 @@ pub struct SelectionConfig {
     pub endkeys: Vec<char>,
 }
 
+impl SelectionConfig {
+    /// Convert a selkey list index to the actual candidate index.
+    /// With space_is_index0, space takes slot 0 and selkeys shift by one.
+    pub fn abs_index(&self, selkey_idx: usize) -> usize {
+        abs_index(self.space_is_index0, selkey_idx)
+    }
+}
+
+/// Free-function form for callers without a SelectionConfig instance.
+pub fn abs_index(space_is_index0: bool, selkey_idx: usize) -> usize {
+    if space_is_index0 { selkey_idx + 1 } else { selkey_idx }
+}
+
 /// Commit behavior configuration
 #[derive(Debug, Deserialize)]
 #[serde(default)]

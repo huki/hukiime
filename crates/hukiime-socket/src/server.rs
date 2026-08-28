@@ -1,7 +1,7 @@
 use crate::switching::{SwitchResult, SwitchingManager};
 use crate::{ClientMessage, EngineInfo, ServerMessage};
 use ime_core::{ImeEngine, ImeOutput};
-use sidecar::{CandidateLayout, SwitchingConfig, UiConfig};
+use sidecar::{abs_index, CandidateLayout, SwitchingConfig, UiConfig};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -269,7 +269,7 @@ fn process_message(msg: ClientMessage, state: &Arc<Mutex<ServerState>>) -> Vec<S
                 let maybe_idx = if key == ' ' && space_is_index0 {
                     Some(0usize)
                 } else if let Some(i) = selkeys.iter().position(|&k| k == key) {
-                    Some(if space_is_index0 { i + 1 } else { i })
+                    Some(abs_index(space_is_index0, i))
                 } else {
                     None
                 };
