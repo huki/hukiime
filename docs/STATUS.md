@@ -13,7 +13,7 @@
 | B1 | `crate::PORT` 未定義（Windows 編譯斷裂） | [x] | `lib.rs` 加 `pub const PORT: u16 = 51423;`；Linux 編譯驗證通過 |
 | B2 | 失焦/聚焦/切換不清分頁狀態 → 舊候選被 commit | [x] | `ServerState::reset_composition()` 三處統一 |
 | B3 | page>0 selkey 越界錯 commit | [x] | 越界直接回 None 吞掉 |
-| B4 | Composing 吞 selkey/root 衝突鍵 | [ ] | 比照 handle_ambiguous，救活 `is_valid_prefix` |
+| B4 | Composing 吞 selkey/root 衝突鍵 | [x] | `handle_composing` selkey 分支先用 `is_valid_prefix` 嘗試延長；ime-core 加 2 個單測（B4 場景 + selkey 無延長吞掉）；16/16 通過（**未 commit**） |
 | B5 | Qt6 Ctrl+Space 送 NUL 而非 SetChineseMode | [ ] | 順手補 mode_changed 分支 |
 | B6 | Wayland adapter 無 socket 重連 | [ ] | 對齊 GTK3/Qt6 |
 
@@ -39,7 +39,7 @@
 | B19 | %selkey 解析未過濾空白 | [ ] | |
 | B20 | 無 active-client 追蹤 | [ ] | 多 client 架構 |
 | B21 | config_dir() fallback /tmp | [ ] | |
-| B22 | ime-core 無單測 | [ ] | 純 Rust，可先補 |
+| B22 | ime-core 無單測 | [x] (partial) | 16 個單測已補（B4 場景 + enter/delete/backspace/trait object）|
 | B23 | Android 多 ABI / loadLibrary 防錯 | [ ] | |
 
 ## 已完成（2026-08-28 session）

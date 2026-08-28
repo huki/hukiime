@@ -94,6 +94,16 @@ impl TableEngine {
             return self.handle_space_in_composing();
         }
         if !self.in_extend_mode() && self.is_selkey(key) {
+            // Selkey/root conflict: if this key starts a valid longer entry,
+            // let it form a longer key name (e.g. Dayi's ' = selkey AND 號
+            // root); otherwise swallow it (no candidates yet, and a longer
+            // prefix through this key does not exist).
+            let mut extended = self.buffer.clone();
+            extended.push(key);
+            if self.table.trie.is_valid_prefix(&extended) {
+                self.buffer.push(key);
+                return self.evaluate();
+            }
             return ImeOutput::None;
         }
         self.buffer.push(key);
@@ -499,5 +509,68 @@ mod tests {
         assert_eq!(engine.buffer(), &['=', 'a']);
         engine.reset();
         assert!(engine.buffer().is_empty());
+    }
+
+    /// B4: in Composing (no candidates yet, but a longer prefix exists), a
+    /// selkey that continues a valid prefix must extend the buffer instead
+    /// of being swallowed ("a": structural prefix → "a'" commits 丁).
+    #[test]
+    fn test_composing_selkey_root_conflict_extends() {
+        let cin = r#"%ename conflict
+%cname Conflict
+%selkey '[]-\"{}_
+%keyname begin
+a 甲
+%keyname end
+%chardef begin
+a' 丁
+b 乙
+%chardef end
+"#;
+        let toml = include_str!("../tests/data/dayi3.toml");
+        let table = parse_cin(cin).unwrap();
+        let config = parse_sidecar(toml).unwrap();
+        let mut e = TableEngine::new(table, config);
+
+        // "a" → no candidates, has longer prefix → Composing
+        let out_a = e.process_key('a');
+        assert!(matches!(out_a, ImeOutput::UpdatePreedit(_)),
+                "'a' should be Composing, got {:?}", out_a);
+
+        // "'" is a selkey AND a valid continuation → must extend, not swallow.
+        // Old code absorbed it (ImeOutput::None); fix pushes it and commits 丁.
+        let out = e.process_key('\'');
+        assert!(matches!(out, ImeOutput::Commit(ref t) if t == "丁"),
+                "pressing ' after a should extend and commit 丁, got {:?}", out);
+    }
+
+    /// B4 companion: a selkey with no valid continuation in Composing is
+    /// swallowed (ImeOutput::None), and the buffer stays untouched.
+    #[test]
+    fn test_composing_selkey_without_extension_swallowed() {
+        let cin = r#"%ename conflict2
+%cname Conflict2
+%selkey '[]-\"{}_
+%keyname begin
+a 甲
+%keyname end
+%chardef begin
+ab 丁
+%chardef end
+"#;
+        let toml = include_str!("../tests/data/dayi3.toml");
+        let table = parse_cin(cin).unwrap();
+        let config = parse_sidecar(toml).unwrap();
+        let mut e = TableEngine::new(table, config);
+
+        // "a" → no candidates, has longer prefix "ab" → Composing
+        let out_a = e.process_key('a');
+        assert!(matches!(out_a, ImeOutput::UpdatePreedit(_)),
+                "'a' should be Composing, got {:?}", out_a);
+
+        // "'" is not the start of any longer entry → swallow, buffer unchanged
+        let out = e.process_key('\'');
+        assert_eq!(out, ImeOutput::None, "unextendable selkey must be swallowed");
+        assert_eq!(e.buffer(), &['a'], "buffer must stay 'a'");
     }
 }
