@@ -40,7 +40,7 @@ pub struct SwitchingConfig {
     /// standalone = IME manages zh/en switching itself
     /// framework  = switching is managed by an external framework
     pub style: SwitchingStyle,
-    /// Toggle key: shift / ctrl+space / alt
+    /// Toggle key: shift / ctrl+space
     pub toggle_key: ToggleKey,
     /// Whether to start in Chinese mode by default
     pub default_chinese: bool,
@@ -59,7 +59,6 @@ pub enum SwitchingStyle {
 pub enum ToggleKey {
     Shift,
     CtrlSpace,
-    Alt,
 }
 
 /// Mode key configuration

@@ -23,7 +23,12 @@ impl SwitchingManager {
     pub fn handle(&mut self, msg: &ClientMessage) -> SwitchResult {
         match msg {
             ClientMessage::SetChineseMode { chinese } => {
-                // Always apply: both framework (external control) and standalone (Ctrl+Space / tray).
+                // Only act on an actual change (framework / standalone / tray may all send this).
+                // Resending the same value is a no-op: no buffer clear, no ModeChanged, so
+                // adapters can safely re-assert the current mode (B10).
+                if self.chinese_mode == *chinese {
+                    return SwitchResult::Passthrough;
+                }
                 self.chinese_mode = *chinese;
                 SwitchResult::Switched
             }
@@ -38,7 +43,6 @@ impl SwitchingManager {
                                 && Self::is_shift_only(*key)
                         }
                         ToggleKey::CtrlSpace => modifiers.ctrl && *key == ' ',
-                        ToggleKey::Alt => modifiers.alt && !modifiers.ctrl && !modifiers.shift,
                     };
 
                     if is_toggle {
@@ -87,4 +91,52 @@ pub enum SwitchResult {
     Switched,
     /// Not a toggle key; continue normal processing
     Passthrough,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn manager(default_chinese: bool) -> SwitchingManager {
+        let mut config = SwitchingConfig::default();
+        config.default_chinese = default_chinese;
+        SwitchingManager::new(config)
+    }
+
+    /// B10: resending the same mode is a no-op — no Switch, so the server does
+    /// not clear the buffer and does not emit ModeChanged.
+    #[test]
+    fn set_same_value_is_passthrough() {
+        let mut m = manager(true);
+        assert!(m.chinese_mode);
+        assert_eq!(
+            m.handle(&ClientMessage::SetChineseMode { chinese: true }),
+            SwitchResult::Passthrough
+        );
+        assert!(m.chinese_mode, "chinese_mode must be preserved");
+    }
+
+    #[test]
+    fn set_opposite_value_switches() {
+        let mut m = manager(true);
+        assert_eq!(
+            m.handle(&ClientMessage::SetChineseMode { chinese: false }),
+            SwitchResult::Switched
+        );
+        assert!(!m.chinese_mode);
+    }
+
+    /// A solo Shift tap ('\x00' sentinel) toggles the mode when toggle_key = shift.
+    #[test]
+    fn shift_sentinel_toggles_in_standalone() {
+        let mut m = manager(false);
+        assert_eq!(
+            m.handle(&ClientMessage::KeyEvent {
+                key: '\x00',
+                modifiers: crate::Modifiers { ctrl: false, shift: true, alt: false },
+            }),
+            SwitchResult::Switched
+        );
+        assert!(m.chinese_mode);
+    }
 }

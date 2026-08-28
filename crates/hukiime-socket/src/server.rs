@@ -248,12 +248,18 @@ fn process_message(msg: ClientMessage, state: &Arc<Mutex<ServerState>>) -> Vec<S
                 '\x7f' => vec![ServerMessage::DeleteSurrounding { offset: 0, nchars: 1 }],
                 '\n' => vec![ServerMessage::Commit { text: "\n".to_string() }],
                 _ => {
-                    let text = if modifiers.shift && key.is_ascii_lowercase() {
-                        key.to_ascii_uppercase().to_string()
+                    // Control chars (not already handled above, e.g. vertical tab \x0b,
+                    // form feed, \r) must not be committed as literal text (B9).
+                    if key.is_ascii_control() {
+                        vec![ServerMessage::None]
                     } else {
-                        key.to_string()
-                    };
-                    vec![ServerMessage::Commit { text }]
+                        let text = if modifiers.shift && key.is_ascii_lowercase() {
+                            key.to_ascii_uppercase().to_string()
+                        } else {
+                            key.to_string()
+                        };
+                        vec![ServerMessage::Commit { text }]
+                    }
                 }
             };
         }

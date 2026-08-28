@@ -389,10 +389,10 @@ hukiime-ctl remove 1
 - [x] **B6**: **Wayland adapter socket reconnect**: `SocketClient::reconnect()` on write failure (retry once, GTK3/Qt6 parity); pending loop lazily reconnects when socket is None; next `Activate` resyncs Config
 
 **Medium:**
-- [ ] **B7**: `ToggleKey::Alt` switches on *any* Alt+key, not lone Alt tap (unlike Shift which uses the NUL sentinel check) — needs equivalent for Alt
-- [ ] **B8**: engine states don't special-case `'\x00'` — in Framework style a Shift-tap sentinel can leak into buffer as NUL garbage
-- [ ] **B9**: English-mode `KeyEvent` catch-all commits raw `\x1b`-adjacent control chars (e.g. vertical tab `\x0b`) — should return None
-- [ ] **B10**: `SetChineseMode` with same value still clears buffer + sends ModeChanged; should check for actual change first
+- [x] **B7**: **Removed the `ToggleKey::Alt` option** (YAGNI). Alt was never wired in any adapter (all forward `alt` to the app), so the daemon branch was dead code and setting `toggle_key="alt"` was a silent no-op. Wiring it would mean editing 3 languages (Wayland/C/Qt6) and risks swallowing app `Alt+key` shortcuts + Hyprland window ops. Removed the enum variant (`sidecar`) and the `switching.rs` arm; supported toggles are now `shift` / `ctrl+space` only
+- [x] **B8**: engine no longer lets `'\x00'` (solo-modifier sentinel) leak into the buffer — `TableEngine::process_key()` absorbs it in every state before dispatch (was NUL garbage in Framework style)
+- [x] **B9**: English-mode `KeyEvent` catch-all now returns `None` for `is_ascii_control()` keys (e.g. vertical tab `\x0b`) instead of committing them as literal text
+- [x] **B10**: `SetChineseMode` with the same value is now a no-op (returns `Passthrough`) — no buffer clear, no `ModeChanged`
 - [x] **B11**: selkey index formula `space_is_index0 ? idx+1 : idx` duplicated in 4 places — extracted to `sidecar::abs_index()` + `SelectionConfig::abs_index()`; Kotlin side has mirror note
 - [ ] **B12**: `hukiime-socket` Cargo.toml: `cin-parser` dep unused, `libc` should be unix-only
 - [ ] **B13**: `load_slots` silently swallows engines.toml parse errors

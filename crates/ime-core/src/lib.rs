@@ -309,6 +309,12 @@ impl TableEngine {
 
 impl ImeEngine for TableEngine {
     fn process_key(&mut self, key: char) -> ImeOutput {
+        // The adapter sends '\x00' as a solo-modifier tap sentinel (Shift mode toggle).
+        // It must be absorbed in every state, never pushed into the buffer (B8) —
+        // previously it leaked as NUL garbage into the buffer in Framework style.
+        if key == '\x00' {
+            return ImeOutput::None;
+        }
         match self.state {
             State::Idle => self.handle_idle(key),
             State::Composing => self.handle_composing(key),
@@ -572,5 +578,26 @@ ab 丁
         let out = e.process_key('\'');
         assert_eq!(out, ImeOutput::None, "unextendable selkey must be swallowed");
         assert_eq!(e.buffer(), &['a'], "buffer must stay 'a'");
+    }
+
+    /// B8: the '\x00' solo-modifier sentinel must be absorbed in every state and
+    /// never pushed into the buffer (it leaked as NUL garbage otherwise).
+    #[test]
+    fn test_nul_sentinel_absorbed_idle() {
+        let mut e = make_engine();
+        let out = e.process_key('\x00');
+        assert_eq!(out, ImeOutput::None);
+        assert!(e.buffer().is_empty(), "idle buffer must stay empty");
+    }
+
+    #[test]
+    fn test_nul_sentinel_absorbed_composing() {
+        let mut e = make_engine();
+        e.process_key('=');
+        e.process_key('a');
+        assert!(!e.buffer().is_empty(), "precondition: composing with buffer");
+        let out = e.process_key('\x00');
+        assert_eq!(out, ImeOutput::None);
+        assert_eq!(e.buffer(), &['=', 'a'], "sentinel must not enter composing buffer");
     }
 }

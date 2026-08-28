@@ -20,10 +20,10 @@
 ### 中優先
 | ID | 項目 | 狀態 | 備註 |
 |---|---|---|---|
-| B7 | Alt 風格未判定「單獨 Alt」 | [ ] | |
-| B8 | engine 不特判 `'\x00'` 哨兵 | [ ] | |
-| B9 | 英文模式 commit 垂直 tab 字元 | [ ] | |
-| B10 | SetChineseMode 同值重送仍清 buffer | [ ] | |
+| B7 | Alt 風格未判定「單獨 Alt」 | [x] | 移除 `ToggleKey::Alt` 選項（YAGNI）；adapter 從未接線、接通需改 3 支語言；支援 `shift`/`ctrl+space` |
+| B8 | engine 不特判 `'\x00'` 哨兵 | [x] | `TableEngine::process_key()` 入口吸收；ime-core 加 2 個單測 |
+| B9 | 英文模式 commit 垂直 tab 字元 | [x] | catch-all 對 `is_ascii_control()` 回傳 `None` |
+| B10 | SetChineseMode 同值重送仍清 buffer | [x] | `switching.rs` 同值回 `Passthrough`（no-op）；加 3 個單測 |
 | B11 | selkey index 公式 ×4 處 | [x] | `sidecar::abs_index()`；Kotlin 端加鏡像註記 |
 | B12 | hukiime-socket 多餘依賴 | [ ] | |
 | B13 | load_slots 吞掉 toml 解析錯誤 | [ ] | |
@@ -47,3 +47,4 @@
 - [x] 上述 bug 逐一驗證（非推測）
 - [x] `CLAUDE.md` → `AGENTS.md`（`CLAUDE.md` 改為 symlink）
 - [x] 本檔建立
+- [x] B7–B10 修復（移除 `ToggleKey::Alt`、`'\x00'` 哨兵、英文模式控制字元、SetChineseMode 同值 no-op），含新增單測
