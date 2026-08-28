@@ -92,18 +92,6 @@ pub struct CommitConfig {
     pub auto_commit_single: bool,
     /// Auto-commit when the maximum key length is reached
     pub auto_full_up: bool,
-    /// Space key behavior in the ambiguous state
-    pub space_in_ambiguous: SpaceAmbiguousAction,
-}
-
-#[derive(Debug, Deserialize, Default, PartialEq, Clone)]
-#[serde(rename_all = "snake_case")]
-pub enum SpaceAmbiguousAction {
-    /// Space confirms the key sequence and shows the candidate window
-    #[default]
-    ShowCandidates,
-    /// Space commits the first candidate directly (skips candidate window)
-    CommitFirst,
 }
 
 impl Default for SidecarConfig {
@@ -139,7 +127,6 @@ impl Default for CommitConfig {
         Self {
             auto_commit_single: true,
             auto_full_up: true,
-            space_in_ambiguous: SpaceAmbiguousAction::default(),
         }
     }
 }
@@ -235,7 +222,6 @@ space_is_index0 = true
 [commit]
 auto_commit_single = true
 auto_full_up = true
-space_in_ambiguous = "show_candidates"
 "#;
         let config = parse(toml_str).unwrap();
 
@@ -244,10 +230,6 @@ space_in_ambiguous = "show_candidates"
         assert!(config.selection.space_is_index0);
         assert!(config.commit.auto_commit_single);
         assert!(config.commit.auto_full_up);
-        assert_eq!(
-            config.commit.space_in_ambiguous,
-            SpaceAmbiguousAction::ShowCandidates
-        );
     }
 
     #[test]

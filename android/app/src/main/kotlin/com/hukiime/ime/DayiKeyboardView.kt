@@ -221,7 +221,6 @@ class DayiKeyboardView(
     private val keyRect = RectF()
     private val shadowRect = RectF()
     private var importBtnRect = RectF()
-    private var modeBarRect = RectF()
 
     override fun onDraw(canvas: Canvas) {
         if (!engineReady) {
@@ -318,28 +317,6 @@ class DayiKeyboardView(
             importBtnTextPaint)
     }
 
-    private fun drawCompactMode(canvas: Canvas) {
-        canvas.drawColor(Color.parseColor("#D1D5DB"))
-        val barTop = candidateBar.measuredHeight.toFloat()
-        val barH = (height - barTop)
-        val radius = 5f * dp
-        val pad = 3f * dp
-        val btnW = barH * 2.8f
-        bgPaint.color = if (chineseMode) Color.parseColor("#546E7A") else Color.parseColor("#8899AA")
-        modeBarRect.set(pad, barTop + pad, btnW - pad, height - pad)
-        canvas.drawRoundRect(modeBarRect, radius, radius, bgPaint)
-        mainPaint.textSize = barH * 0.50f
-        mainPaint.color = Color.WHITE
-        val modeLabel = if (chineseMode) "中" else "EN"
-        val labelY = barTop + barH / 2 - (mainPaint.descent() + mainPaint.ascent()) / 2
-        canvas.drawText(modeLabel, modeBarRect.centerX(), labelY, mainPaint)
-        if (chineseMode && imeName.isNotEmpty()) {
-            mainPaint.textSize = barH * 0.38f
-            mainPaint.color = Color.parseColor("#37474F")
-            val nameX = btnW + (width - btnW) / 2
-            canvas.drawText(imeName, nameX, labelY, mainPaint)
-        }
-    }
 
     // --- touch ---
 

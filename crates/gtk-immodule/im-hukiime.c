@@ -82,6 +82,42 @@ candidate_window_hide (void)
         gtk_widget_hide (g_candidate_window);
 }
 
+/* Append JSON string content (up to closing quote) to text with \uXXXX unescaping.
+ * Advances *pp past the closing quote on success. */
+static void
+json_append_unescaped (GString *text, const gchar **pp)
+{
+    const gchar *p = *pp;
+    while (*p && *p != '"')
+    {
+        if (p[0] == '\\' && p[1] == 'u' && strlen(p) >= 6)
+        {
+            gunichar uc = 0;
+            for (int i = 2; i < 6; i++)
+            {
+                uc <<= 4;
+                char c = p[i];
+                if (c >= '0' && c <= '9')      uc += c - '0';
+                else if (c >= 'a' && c <= 'f') uc += c - 'a' + 10;
+                else if (c >= 'A' && c <= 'F') uc += c - 'A' + 10;
+            }
+            gchar utf8[7];
+            gint len = g_unichar_to_utf8 (uc, utf8);
+            if (len > 0)
+                g_string_append_len (text, utf8, len);
+            p += 6;
+        }
+        else
+        {
+            g_string_append_c (text, *p);
+            p++;
+        }
+    }
+    if (*p == '"')
+        p++;
+    *pp = p;
+}
+
 #define HUKIIME_TYPE_IM_CONTEXT (hukiime_im_context_get_type())
 #define HUKIIME_IM_CONTEXT(obj) (G_TYPE_CHECK_INSTANCE_CAST((obj), HUKIIME_TYPE_IM_CONTEXT, HukiimeIMContext))
 
@@ -96,6 +132,8 @@ struct _HukiimeIMContext {
     gchar selkeys[32];
     gboolean space_is_index0;
     gboolean shift_pending;
+    gboolean chinese_mode;      /* local mirror of daemon's mode (synced via mode_changed) */
+    gboolean composing;         /* daemon has an active buffer / candidates (synced via preedit) */
     GdkWindow   *client_window;
     GdkRectangle cursor_area;      /* screen coordinates */
     gboolean has_cursor_area;
@@ -250,31 +288,7 @@ static void handle_response(HukiimeIMContext *ctx, const gchar *json)
         {
             p += 8;
             GString *text = g_string_new(NULL);
-            while (*p && *p != '"')
-            {
-                if (p[0] == '\\' && p[1] == 'u' && strlen(p) >= 6)
-                {
-                    gunichar uc = 0;
-                    for (int i = 2; i < 6; i++)
-                    {
-                        uc <<= 4;
-                        char c = p[i];
-                        if (c >= '0' && c <= '9')      uc += c - '0';
-                        else if (c >= 'a' && c <= 'f') uc += c - 'a' + 10;
-                        else if (c >= 'A' && c <= 'F') uc += c - 'A' + 10;
-                    }
-                    gchar utf8[7];
-                    gint len = g_unichar_to_utf8(uc, utf8);
-                    utf8[len] = '\0';
-                    g_string_append(text, utf8);
-                    p += 6;
-                }
-                else
-                {
-                    g_string_append_c(text, *p);
-                    p++;
-                }
-            }
+            json_append_unescaped(text, &p);
             g_signal_emit_by_name(ctx, "commit", text->str);
             g_string_free(text, TRUE);
         }
@@ -291,31 +305,7 @@ static void handle_response(HukiimeIMContext *ctx, const gchar *json)
         {
             p += 8;
             GString *text = g_string_new(NULL);
-            while (*p && *p != '"')
-            {
-                if (p[0] == '\\' && p[1] == 'u' && strlen(p) >= 6)
-                {
-                    gunichar uc = 0;
-                    for (int i = 2; i < 6; i++)
-                    {
-                        uc <<= 4;
-                        char c = p[i];
-                        if (c >= '0' && c <= '9')      uc += c - '0';
-                        else if (c >= 'a' && c <= 'f') uc += c - 'a' + 10;
-                        else if (c >= 'A' && c <= 'F') uc += c - 'A' + 10;
-                    }
-                    gchar utf8[7];
-                    gint len = g_unichar_to_utf8(uc, utf8);
-                    utf8[len] = '\0';
-                    g_string_append(text, utf8);
-                    p += 6;
-                }
-                else
-                {
-                    g_string_append_c(text, *p);
-                    p++;
-                }
-            }
+            json_append_unescaped(text, &p);
             ctx->preedit = g_strdup(text->str);
             g_string_free(text, TRUE);
         }
@@ -323,6 +313,7 @@ static void handle_response(HukiimeIMContext *ctx, const gchar *json)
         {
             ctx->preedit = g_strdup("");
         }
+        ctx->composing = ctx->preedit && ctx->preedit[0] != '\0';
         g_signal_emit_by_name(ctx, "preedit-changed");
     }
     else if (strstr(json, "\"type\":\"reset\""))
@@ -342,6 +333,10 @@ static void handle_response(HukiimeIMContext *ctx, const gchar *json)
     }
     else if (strstr(json, "\"type\":\"mode_changed\""))
     {
+        if (strstr(json, "\"chinese\":true"))
+            ctx->chinese_mode = TRUE;
+        else if (strstr(json, "\"chinese\":false"))
+            ctx->chinese_mode = FALSE;
     }
     else if (strstr(json, "\"type\":\"config\""))
     {
@@ -385,8 +380,6 @@ static void handle_response(HukiimeIMContext *ctx, const gchar *json)
             while (*p && *p != ']' && idx < 10) {
                 if (*p == '"') {
                     p++;
-                    const gchar *end = strchr(p, '"');
-                    if (!end) break;
                     if (idx > 0) g_string_append_c(text, ' ');
                     /* first slot: ␣ if space_is_index0, else selkeys[0] */
                     if (idx == 0 && ctx->space_is_index0) {
@@ -399,8 +392,7 @@ static void handle_response(HukiimeIMContext *ctx, const gchar *json)
                         if (sk_idx < (int)strlen(selkeys))
                             g_string_append_c(text, selkeys[sk_idx]);
                     }
-                    g_string_append_len(text, p, end - p);
-                    p = end + 1;
+                    json_append_unescaped(text, &p);
                     idx++;
                 } else {
                     p++;
@@ -430,6 +422,8 @@ static void hukiime_im_context_init(HukiimeIMContext *ctx)
     strncpy(ctx->selkeys, "'[]-\\\"{}_ ", sizeof(ctx->selkeys) - 1);
     ctx->space_is_index0 = TRUE;
     ctx->shift_pending = FALSE;
+    ctx->chinese_mode = FALSE;
+    ctx->composing = FALSE;
     ctx->client_window = NULL;
     memset(&ctx->cursor_area, 0, sizeof(ctx->cursor_area));
     ctx->has_cursor_area = FALSE;
@@ -598,14 +592,26 @@ static gboolean hukiime_im_context_filter_keypress(
 
     /* Ctrl+Space → toggle Chinese mode */
     if (ctrl && keyval == GDK_KEY_space) {
-        send_message(ctx,
-            "{\"type\":\"key_event\",\"key\":\"\\u0000\","
-            "\"modifiers\":{\"ctrl\":false,\"shift\":true,\"alt\":false}}");
+        gchar *json = g_strdup_printf(
+            "{\"type\":\"set_chinese_mode\",\"chinese\":%s}",
+            ctx->chinese_mode ? "false" : "true");
+        send_message(ctx, json);
+        g_free(json);
         return TRUE;
     }
 
     /* Ctrl/Alt combos pass through */
     if (ctrl || alt) return FALSE;
+
+    /* Enter/ESC/Delete while idle go straight to the app (avoids daemon
+     * swallowing the event; matches Wayland adapter routing). */
+    if (keyval == GDK_KEY_Return || keyval == GDK_KEY_KP_Enter ||
+        keyval == GDK_KEY_Escape || keyval == GDK_KEY_Delete ||
+        keyval == GDK_KEY_BackSpace)
+    {
+        if (!(ctx->chinese_mode && ctx->composing))
+            return FALSE;
+    }
 
     if      (keyval == GDK_KEY_space)                          key_char = ' ';
     else if (keyval == GDK_KEY_BackSpace)                      key_char = '\x08';

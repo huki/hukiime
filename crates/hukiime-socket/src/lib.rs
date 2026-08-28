@@ -66,6 +66,7 @@ pub struct Modifiers {
     pub alt: bool,
 }
 
+#[cfg(unix)]
 pub fn socket_path() -> std::path::PathBuf {
     let uid = unsafe { libc::getuid() };
     std::path::PathBuf::from(format!("/run/user/{}/hukiime.sock", uid))

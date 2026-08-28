@@ -257,23 +257,6 @@ fn process_message(msg: ClientMessage, state: &Arc<Mutex<ServerState>>) -> Vec<S
 
     // Chinese mode
     match msg {
-        ClientMessage::Activate => {
-            state.slots[cur].engine.reset();
-            vec![
-                ServerMessage::Reset,
-                ServerMessage::ModeChanged { chinese: state.slots[cur].switching.chinese_mode },
-                ServerMessage::Config {
-                    selkeys: state.slots[cur].engine.selkeys().to_vec(),
-                    space_is_index0: state.slots[cur].engine.space_is_index0(),
-                    candidate_layout_vertical: state.slots[cur].ui.candidate_layout == CandidateLayout::Vertical,
-                    ime_name: state.slots[cur].ime_name.clone(),
-                },
-            ]
-        }
-        ClientMessage::Deactivate => {
-            state.slots[cur].engine.reset();
-            vec![ServerMessage::Reset]
-        }
         ClientMessage::KeyEvent { key, .. } => {
             if state.candidate_page > 0 && !state.all_candidates.is_empty() {
                 let selkeys = state.slots[cur].engine.selkeys().to_vec();
@@ -349,8 +332,13 @@ fn process_message(msg: ClientMessage, state: &Arc<Mutex<ServerState>>) -> Vec<S
                     msgs
                 }
                 ImeOutput::CommitAndCompose(text, next) => {
-                    let next_msg = match *next {
-                        ImeOutput::UpdatePreedit(t) => ServerMessage::Preedit { text: t },
+                    state.all_candidates.clear();
+                    state.candidate_page = 0;
+                    let mut msgs = vec![ServerMessage::Commit { text }];
+                    match *next {
+                        ImeOutput::UpdatePreedit(t) => {
+                            msgs.push(ServerMessage::Preedit { text: t });
+                        }
                         ImeOutput::ShowCandidates(c) => {
                             eprintln!(
                                 "candidates: {}",
@@ -358,30 +346,33 @@ fn process_message(msg: ClientMessage, state: &Arc<Mutex<ServerState>>) -> Vec<S
                                     .map(|(i, s)| format!("{}:{}", i, s))
                                     .collect::<Vec<_>>().join("  ")
                             );
+                            let preedit_text = state.slots[cur].engine.preedit();
                             state.all_candidates = c;
-                            state.candidate_page = 0;
                             let page = page_candidates(&state.all_candidates, 0);
-                            ServerMessage::ShowCandidates { candidates: page }
+                            if !preedit_text.is_empty() {
+                                msgs.push(ServerMessage::Preedit { text: preedit_text });
+                            }
+                            msgs.push(ServerMessage::ShowCandidates { candidates: page });
                         }
-                        ImeOutput::Commit(t) => ServerMessage::Commit { text: t },
-                        ImeOutput::Reset => ServerMessage::Reset,
-                        _ => ServerMessage::None,
-                    };
-                    return vec![ServerMessage::Commit { text }, next_msg];
+                        ImeOutput::Commit(t) => msgs.push(ServerMessage::Commit { text: t }),
+                        ImeOutput::Reset => msgs.push(ServerMessage::Reset),
+                        _ => {}
+                    }
+                    return msgs;
                 }
                 ImeOutput::Reset => {
                     state.all_candidates.clear();
                     state.candidate_page = 0;
                     if key == '\x08' && !has_buffer {
                         vec![ServerMessage::DeleteSurrounding { offset: -1, nchars: 1 }]
-                    } else if !has_buffer && !matches!(key, '\x08' | '\n' | '\x1b' | '\x7f' | ' ' | '\x00') {
+                    } else if !has_buffer && !matches!(key, '\x08' | '\n' | '\x1b' | '\x7f' | '\x00') {
                         vec![ServerMessage::Commit { text: key.to_string() }]
                     } else {
                         vec![ServerMessage::Reset]
                     }
                 }
                 ImeOutput::None => {
-                    if !has_buffer && !matches!(key, '\x08' | '\n' | '\x1b' | '\x7f' | ' ' | '\x00') {
+                    if !has_buffer && !matches!(key, '\x08' | '\n' | '\x1b' | '\x7f' | '\x00') {
                         vec![ServerMessage::Commit { text: key.to_string() }]
                     } else {
                         vec![ServerMessage::None]
@@ -413,6 +404,7 @@ fn process_message(msg: ClientMessage, state: &Arc<Mutex<ServerState>>) -> Vec<S
             }
         }
         ClientMessage::SetChineseMode { .. } => vec![ServerMessage::None], // handled above via Switched
+        ClientMessage::Activate | ClientMessage::Deactivate => vec![ServerMessage::None], // handled at top
         ClientMessage::GetStatus => vec![ServerMessage::None],         // handled at top
         ClientMessage::NextEngine => vec![ServerMessage::None],        // handled at top
         ClientMessage::GetEngines => vec![ServerMessage::None],        // handled at top

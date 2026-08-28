@@ -31,6 +31,15 @@ class HukiimeIME : InputMethodService() {
 
     private fun tryLoadEngine() {
         val cinFile = File(filesDir, "input.cin")
+        if (!cinFile.exists()) {
+            // Auto-import from /sdcard/ (useful on Android TV where file picker is unavailable)
+            val sdCin = File("/sdcard/input.cin")
+            if (sdCin.exists()) {
+                sdCin.copyTo(cinFile, overwrite = true)
+                val sdToml = File("/sdcard/input.toml")
+                if (sdToml.exists()) sdToml.copyTo(File(filesDir, "input.toml"), overwrite = true)
+            }
+        }
         if (!cinFile.exists()) return
         val cin = cinFile.readText()
         val tomlFile = File(filesDir, "input.toml")
