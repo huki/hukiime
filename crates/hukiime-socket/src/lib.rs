@@ -1,6 +1,8 @@
 pub mod server;
 pub mod switching;
 
+pub const PORT: u16 = 51423;
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
