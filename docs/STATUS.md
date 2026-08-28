@@ -14,8 +14,8 @@
 | B2 | 失焦/聚焦/切換不清分頁狀態 → 舊候選被 commit | [x] | `ServerState::reset_composition()` 三處統一 |
 | B3 | page>0 selkey 越界錯 commit | [x] | 越界直接回 None 吞掉 |
 | B4 | Composing 吞 selkey/root 衝突鍵 | [x] | `handle_composing` selkey 分支先用 `is_valid_prefix` 嘗試延長；ime-core 加 2 個單測（B4 場景 + selkey 無延長吞掉）；16/16 通過（**未 commit**） |
-| B5 | Qt6 Ctrl+Space 送 NUL 而非 SetChineseMode | [ ] | 順手補 mode_changed 分支 |
-| B6 | Wayland adapter 無 socket 重連 | [ ] | 對齊 GTK3/Qt6 |
+| B5 | Qt6 Ctrl+Space 送 NUL 而非 SetChineseMode | [x] | Ctrl+Space 改送 `set_chinese_mode`；補 `mode_changed` 分支；候選首槽依 `space_is_index0` 顯示（␣ 或 selkey0）；C++ build 通過（**未 commit**）|
+| B6 | Wayland adapter 無 socket 重連 | [x] | `SocketClient` 加 `reconnect()`，write 失敗重連+retry；pending 迴圈 lazy connect；重連後依 Activate 重新同步 Config（**未 commit**）|
 
 ### 中優先
 | ID | 項目 | 狀態 | 備註 |

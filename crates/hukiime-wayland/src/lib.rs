@@ -95,7 +95,13 @@ impl SocketClient {
             Err(_) => return vec![],
         };
         if writeln!(self.writer, "{}", json).is_err() {
-            return vec![];
+            // Daemon may have restarted — reconnect and retry once (GTK3/Qt6 parity).
+            if !self.reconnect() {
+                return vec![];
+            }
+            if writeln!(self.writer, "{}", json).is_err() {
+                return vec![];
+            }
         }
         let _ = self.writer.flush();
         let mut responses = Vec::new();
@@ -118,6 +124,17 @@ impl SocketClient {
             }
         }
         responses
+    }
+
+    fn reconnect(&mut self) -> bool {
+        match Self::connect() {
+            Ok(fresh) => {
+                self.writer = fresh.writer;
+                self.reader = fresh.reader;
+                true
+            }
+            Err(_) => false,
+        }
     }
 }
 
@@ -949,6 +966,9 @@ pub fn run() -> anyhow::Result<()> {
         let im_clone = state.im.clone();
         let qh = event_queue.handle();
         for (_serial, msg) in pending {
+            if state.socket.is_none() {
+                state.socket = SocketClient::connect().ok();
+            }
             let responses = if let Some(socket) = &mut state.socket {
                 socket.send(msg)
             } else {

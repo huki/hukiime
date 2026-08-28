@@ -29,6 +29,7 @@ private:
     QString m_preedit;
     QByteArray m_selkeys;
     bool m_space_is_index0 = true;
+    bool m_chinese_mode = false;
     bool m_shift_pending = false;
     bool m_composing = false;
 

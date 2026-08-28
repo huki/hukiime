@@ -385,8 +385,8 @@ hukiime-ctl remove 1
 - [x] **B2**: `Deactivate`/`Activate`/mode-switch paths in `server.rs` never clear `all_candidates`/`candidate_page` (only `NextEngine` did) → paginating to page 2, losing + regaining focus, pressing selkey commits **stale candidates**. Fixed: `ServerState::reset_composition()` called on all three paths
 - [x] **B3**: page>0 selkey out-of-range fell through to engine, whose `candidates` is the full list → commits wrong (page 0) candidate. Fixed: daemon returns `None` and swallows
 - [x] **B4**: Composing state swallowed selkey unconditionally (`handle_composing`) — broke Dayi's `'` (selkey AND root 號) when prefix has no candidates yet but a longer prefix exists. Fixed: `is_valid_prefix` extension check before swallowing (reactivated `TrieNode::is_valid_prefix`); 16 ime-core tests pass
-- [ ] **B5**: **Qt6 inconsistency**: Ctrl+Space sends Shift-tap NUL sentinel instead of `SetChineseMode` (copy-paste leftover); `handleResponse` lacks `mode_changed` branch; candidate display ignores `space_is_index0`
-- [ ] **B6**: **Wayland adapter has no socket reconnect** (GTK3/Qt6 both have it; daemon restart kills adapter silently)
+- [x] **B5**: **Qt6 inconsistency**: Ctrl+Space now sends `SetChineseMode` (was Shift-tap NUL sentinel); `handleResponse` has `mode_changed` branch; candidate display respects `space_is_index0`
+- [x] **B6**: **Wayland adapter socket reconnect**: `SocketClient::reconnect()` on write failure (retry once, GTK3/Qt6 parity); pending loop lazily reconnects when socket is None; next `Activate` resyncs Config
 
 **Medium:**
 - [ ] **B7**: `ToggleKey::Alt` switches on *any* Alt+key, not lone Alt tap (unlike Shift which uses the NUL sentinel check) — needs equivalent for Alt

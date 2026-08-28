@@ -155,6 +155,10 @@ void HukiimeInputContext::handleResponse(const QString &json)
             }
             m_composing = false;
         } else if (line.contains("\"type\":\"config\"")) {
+        } else if (line.contains("\"type\":\"mode_changed\"")) {
+            m_chinese_mode = line.contains("\"chinese\":true");
+            hideCandidates();
+        } else if (line.contains("\"type\":\"config\"")) {
             int sk = line.indexOf("\"selkeys\":[");
             if (sk >= 0) {
                 m_selkeys.clear();
@@ -188,9 +192,16 @@ void HukiimeInputContext::handleResponse(const QString &json)
                         int end = line.indexOf('"', i);
                         if (end < 0) break;
                         if (idx > 0) text += ' ';
-                        if (idx == 0) text += QChar(0x2423); // ␣
-                        else if (idx - 1 < m_selkeys.size())
-                            text += QChar(m_selkeys.at(idx - 1));
+                        if (m_space_is_index0) {
+                            // slot 0 = space (␣); selkey k displayed at slot k+1
+                            if (idx == 0) text += QChar(0x2423); // ␣
+                            else if (idx - 1 < m_selkeys.size())
+                                text += QChar(m_selkeys.at(idx - 1));
+                        } else {
+                            // slot 0 = selkey 0; no space slot
+                            if (idx < m_selkeys.size())
+                                text += QChar(m_selkeys.at(idx));
+                        }
                         text += line.mid(i, end - i);
                         i = end + 1;
                         idx++;
@@ -268,11 +279,12 @@ bool HukiimeInputContext::filterEvent(const QEvent *event)
     }
     if (!is_shift) m_shift_pending = false;
     if (!pressed) return false;
-    // Ctrl+Space → toggle Chinese mode
+    // Ctrl+Space → toggle Chinese mode (send SetChineseMode, not a NUL sentinel)
     if (ctrl && key == Qt::Key_Space) {
+        m_chinese_mode = !m_chinese_mode;
         handleResponse(sendMessage(
-            "{\"type\":\"key_event\",\"key\":\"\\u0000\","
-            "\"modifiers\":{\"ctrl\":false,\"shift\":true,\"alt\":false}}"));
+            QString("{\"type\":\"set_chinese_mode\",\"chinese\":%1}")
+                .arg(m_chinese_mode ? "true" : "false")));
         return true;
     }
     if (ctrl || alt) return false;
