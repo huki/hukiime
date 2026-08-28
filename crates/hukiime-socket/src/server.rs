@@ -37,6 +37,13 @@ impl ServerState {
         Self { slots, current: 0, candidate_page: 0, all_candidates: Vec::new() }
     }
 
+    /// Clear the engine buffer and all pagination state.
+    pub fn reset_composition(&mut self) {
+        self.slots[self.current].engine.reset();
+        self.all_candidates.clear();
+        self.candidate_page = 0;
+    }
+
     /// Convenience constructor for a single-engine setup.
     pub fn new(
         engine: Box<dyn ImeEngine + Send>,
@@ -157,9 +164,7 @@ fn process_message(msg: ClientMessage, state: &Arc<Mutex<ServerState>>) -> Vec<S
 
         // Commit any in-progress buffer before switching
         let raw_buffer: String = state.slots[cur].engine.buffer().iter().collect();
-        state.slots[cur].engine.reset();
-        state.all_candidates.clear();
-        state.candidate_page = 0;
+        state.reset_composition();
 
         let (next_idx, next_chinese) = if !chinese {
             // EN → Engine[0] in Chinese mode
@@ -203,7 +208,7 @@ fn process_message(msg: ClientMessage, state: &Arc<Mutex<ServerState>>) -> Vec<S
     let switch_result = state.slots[cur].switching.handle(&msg);
     if switch_result == SwitchResult::Switched {
         let raw_buffer: String = state.slots[cur].engine.buffer().iter().collect();
-        state.slots[cur].engine.reset();
+        state.reset_composition();
         let mode_changed = ServerMessage::ModeChanged { chinese: state.slots[cur].switching.chinese_mode };
         if !raw_buffer.is_empty() {
             return vec![ServerMessage::Commit { text: raw_buffer }, mode_changed];
@@ -214,7 +219,7 @@ fn process_message(msg: ClientMessage, state: &Arc<Mutex<ServerState>>) -> Vec<S
     // Activate/Deactivate handled regardless of zh/en mode
     match &msg {
         ClientMessage::Activate => {
-            state.slots[cur].engine.reset();
+            state.reset_composition();
             return vec![
                 ServerMessage::Reset,
                 ServerMessage::ModeChanged { chinese: state.slots[cur].switching.chinese_mode },

@@ -378,6 +378,72 @@ hukiime-ctl remove 1
     because `zwp_input_popup_surface_v2` uses the text input cursor rectangle which is unreliable while Ctrl held
   - ModePopup::show() always destroy-recreates surface to force compositor to reposition
 
+### Pending Fixes (verified 2026-08-28, see docs/STATUS.md for progress)
+
+**High priority:**
+- [ ] **B1**: `server.rs:75` references `crate::PORT` but it is **not defined anywhere** — Windows build of `hukiime-socket` fails. Add `pub const PORT: u16 = 51423;` in `hukiime-socket/src/lib.rs`
+- [ ] **B2**: `Deactivate`/`Activate`/mode-switch paths in `server.rs` never clear `all_candidates`/`candidate_page` (only `NextEngine` does) → paginating to page 2, losing + regaining focus, pressing selkey commits **stale candidates**. Fix: add `ServerState::reset_composition()` helper, call on all three paths
+- [ ] **B3**: page>0 selkey out-of-range falls through to engine, whose `candidates` is the full list → commits wrong (page 0) candidate. Daemon should return `None` instead of falling through
+- [ ] **B4**: Composing state swallows selkey unconditionally (`ime-core:96`) — breaks Dayi's `'` (selkey AND root 號) when prefix has no candidates yet but a longer prefix exists. Mirror `handle_ambiguous` logic: try buffer extension first (can also reactivate dead API `TrieNode::is_valid_prefix`)
+- [ ] **Qt6 inconsistency**: Ctrl+Space sends Shift-tap NUL sentinel instead of `SetChineseMode` (copy-paste leftover); `handleResponse` lacks `mode_changed` branch; candidate display ignores `space_is_index0`
+- [ ] **Wayland adapter has no socket reconnect** (GTK3/Qt6 both have it; daemon restart kills adapter silently)
+
+**Medium:**
+- [ ] **B6**: `ToggleKey::Alt` switches on *any* Alt+key, not lone Alt tap (unlike Shift which uses the NUL sentinel check) — needs equivalent for Alt
+- [ ] **B7**: engine states don't special-case `'\x00'` — in Framework style a Shift-tap sentinel can leak into buffer as NUL garbage
+- [ ] **B9**: English-mode `KeyEvent` catch-all commits raw `\x0b`/`\x0c` chars (vertical tabs) — should return None
+- [ ] **B11**: `SetChineseMode` with same value still clears buffer + sends ModeChanged; should check for actual change first
+- [ ] selkey index formula `space_is_index0 ? idx+1 : idx` duplicated in 4 places — extract `SelectionConfig::abs_index(idx)`
+- [ ] `hukiime-socket` Cargo.toml: `cin-parser` dep unused, `libc` should be unix-only
+- [ ] `load_slots` silently swallows engines.toml parse errors
+- [ ] `hukiime-ctl`: duplicate `add` overwrites table files + appends duplicate entries; `remove` leaves files in tables dir
+- [ ] `eprintln!` candidate logging in production path (server.rs:317)
+- [ ] Dead config: `CinTable.maxkey`, `CommitConfig.auto_full_up`, `SelectionConfig.endkeys` — implement or remove
+- [ ] Android: RustEngine needs `Closeable + Cleaner` (double-free risk from raw ptr); `System.loadLibrary` unguarded; only arm64-v8a built (add x86_64 for emulator)
+- [ ] Android: `/sdcard/input.cin` auto-import broken on API 33+ (permission dead); consider SAF (`ACTION_OPEN_DOCUMENT`)
+
+**Low / robustness:**
+- [ ] CinParser `%selkey`/`%endkey` parsing should filter whitespace chars
+- [ ] Multi-client: no active-client tracking; two focused apps share one global buffer — add `active_client_id` concept
+- [ ] `config_dir()` falls back to `/tmp` when HOME missing — should error
+- [ ] ime-core has no unit tests (pure Rust, easy to add; cover B2/B4 scenarios)
+
+### Architecture Quick-Reference
+
+```
+cin-parser (zero-dep) ─┐
+sidecar (TOML schema) ──┼→ ime-core (ImeEngine trait + TableEngine state machine)
+                        │         ↓
+                  hukiime-socket (protocol + tokio server + multi-engine + SwitchingManager)
+                        ↓
+        ┌──────────────┼──────────────┬──────────────┐
+  hukiimed/ctl   hukiime-wayland    GTK3 (.c)       Qt6 (.cpp)
+                   (zwp_ime +         (GtkIMContext)  (QPlatformInput)
+                    virtual_kbd)
+  hukiime-tray (SNI, polls GetStatus 250ms)
+  hukiime-test (socket integration test)
+
+  Bypass: hukiime-android (JNI cdylib, engine runs inside IME process, no daemon)
+```
+
+Key code locations:
+| Topic | Location |
+|---|---|
+| State machine enum + evaluate() quad-split | `crates/ime-core/src/lib.rs:36,205` |
+| Ambiguous selection (selkey/root conflict) | `crates/ime-core/src/lib.rs:116-160` |
+| `CommitAndCompose` (implicit select) | `crates/ime-core/src/lib.rs:7` (def), `:192` (trigger) |
+| process_message main state machine | `crates/hukiime-socket/src/server.rs:127` |
+| Pagination interception (page>0 selkey) | `crates/hukiime-socket/src/server.rs:261-281` |
+| NextEngine cycle | `crates/hukiime-socket/src/server.rs:152-198` |
+| Shift-tap NUL sentinel | `crates/hukiime-socket/src/switching.rs:78` |
+| Wayland key routing (14 branches) | `crates/hukiime-wayland/src/lib.rs:630-805` |
+| Sticky routing (forwarded_keys) | `crates/hukiime-wayland/src/lib.rs:556,692-702` |
+| Candidate popup (double-buffer, hide=attach null) | `crates/hukiime-wayland/src/lib.rs:124-317` |
+| Android JNI bridge | `crates/hukiime-android/src/lib.rs` (9 static natives) |
+| IME service + key handling | `android/app/src/main/java/com/hukiime/ime/HukiimeIME.kt` |
+| Touch keyboard (canvas) | `android/app/.../DayiKeyboardView.kt` |
+| Candidate bar (swipe paging) | `android/app/.../CandidateBarView.kt` |
+
 ### Medium Term
 - [ ] xkbcommon integration (currently hardcoded US keyboard layout)
 - [ ] GTK3 candidate window follows cursor
@@ -419,7 +485,7 @@ hukiime-ctl remove 1
 
 ---
 
-## Notes for Claude Code
+## Notes for AI assistants
 
 1. After changing C (`im-hukiime.c`): `make && sudo install` + update immodules cache
 2. After changing Rust: `cargo build` to verify before continuing
