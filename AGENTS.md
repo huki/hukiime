@@ -400,7 +400,7 @@ hukiime-ctl remove 1
 - [x] **B10**: `SetChineseMode` with the same value is now a no-op (returns `Passthrough`) — no buffer clear, no `ModeChanged`
 - [x] **B11**: selkey index formula `space_is_index0 ? idx+1 : idx` duplicated in 4 places — extracted to `sidecar::abs_index()` + `SelectionConfig::abs_index()`; Kotlin side has mirror note
 - [x] **B12**: `hukiime-socket` Cargo.toml: `cin-parser` dep moved to `[dev-dependencies]` (only tests use it); `libc` moved to `[target.'cfg(unix)'.dependencies]` (getuid path only)
-- [ ] **B13**: `load_slots` silently swallows engines.toml parse errors
+- [x] **B13**: `load_slots` silently swallows engines.toml parse errors — now a hard error (file is authoritative); empty engines.toml / all-entries-failed also bail instead of silently falling back to CLI args
 - [ ] **B14**: `hukiime-ctl`: duplicate `add` overwrites table files + appends duplicate entries; `remove` leaves files in tables dir
 - [x] **B15**: `eprintln!` candidate logging in production path (server.rs) — removed (both ShowCandidates sites); connection/parse operational logs kept
 - [x] **B16**: Dead config: `CinTable.maxkey`, `CommitConfig.auto_full_up`, `SelectionConfig.endkeys` — removed (all parsed but never used by engine; `%maxkey`/`%endkey` directives now ignored, existing keys in toml still parse and are dropped)
