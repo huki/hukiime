@@ -179,7 +179,9 @@ fn parse_header_line(line: &str, _lineno: usize, table: &mut CinTable) -> Result
             }
         }
         "%selkey" => {
-            table.selkey = rest.chars().collect();
+            // Filter whitespace: a space in the selkey list would collide with
+            // the space_is_index0 convention and the lone-Shift toggle sentinel.
+            table.selkey = rest.chars().filter(|c| !c.is_whitespace()).collect();
         }
         "%space_style" => {
             table.space_style = rest.parse::<u8>().ok();
@@ -345,5 +347,13 @@ z 心
         let input = "# this is a comment\n%ename test\n%chardef begin\na 字\n%chardef end\n";
         let table = parse(input).unwrap();
         assert_eq!(table.ename.as_deref(), Some("test"));
+    }
+
+    #[test]
+    fn test_selkey_filters_whitespace() {
+        // A stray space (or tab) in the %selkey value must not become a selkey.
+        let input = "%ename t\n%selkey ' [ ] a\tb\n%chardef begin\na 字\n%chardef end\n";
+        let table = parse(input).unwrap();
+        assert_eq!(table.selkey, vec!['\'', '[', ']', 'a', 'b']);
     }
 }

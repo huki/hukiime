@@ -408,7 +408,7 @@ hukiime-ctl remove 1
 - [ ] **B18**: Android: `/sdcard/input.cin` auto-import broken on API 33+ (permission dead); consider SAF (`ACTION_OPEN_DOCUMENT`)
 
 **Low / robustness:**
-- [ ] **B19**: CinParser `%selkey`/`%endkey` parsing should filter whitespace chars
+- [x] **B19**: CinParser `%selkey` parsing filters whitespace (`%endkey` was removed in B16); a stray space/tab in the value no longer becomes a selkey
 - [ ] **B20**: Multi-client: no active-client tracking; two focused apps share one global buffer — add `active_client_id` concept
 - [ ] **B21**: `config_dir()` falls back to `/tmp` when HOME missing — should error
 - [x] **B22** (partial): ime-core unit tests — 16 tests covering B4 (selkey/root conflict in Composing), enter/delete/backspace, trait object

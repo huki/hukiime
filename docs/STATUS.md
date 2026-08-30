@@ -36,7 +36,7 @@
 ### 低優先
 | ID | 項目 | 狀態 | 備註 |
 |---|---|---|---|
-| B19 | %selkey 解析未過濾空白 | [ ] | |
+| B19 | %selkey 解析未過濾空白 | [x] | `rest.chars().filter(!is_whitespace)`；加 1 個單測（`%endkey` 已於 B16 移除，不適用） |
 | B20 | 無 active-client 追蹤 | [ ] | 多 client 架構 |
 | B21 | config_dir() fallback /tmp | [ ] | |
 | B22 | ime-core 無單測 | [x] (partial) | 16 個單測已補（B4 場景 + enter/delete/backspace/trait object）|
