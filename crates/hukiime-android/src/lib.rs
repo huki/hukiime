@@ -1,9 +1,18 @@
+use std::collections::HashSet;
+use std::sync::Mutex;
+
 use cin_parser::parse as parse_cin;
 use ime_core::{ImeEngine, ImeOutput, TableEngine};
 use jni::objects::{JClass, JString};
 use jni::sys::{jchar, jlong, jstring};
 use jni::JNIEnv;
 use sidecar::parse as parse_sidecar;
+
+// 已釋放引擎指標的紀錄，使釋放冪等：同一指標重複釋放時只處理一次，
+// 避免 Kotlin 手動 close() 與 Cleaner 兜底同時觸發造成 double-free。
+// IME 生命週期中引擎建立/釋放次數極少，此集合無需清理。
+static FREED: std::sync::LazyLock<Mutex<HashSet<usize>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashSet::new()));
 
 struct AndroidEngine {
     engine: Box<dyn ImeEngine + Send>,
@@ -141,13 +150,19 @@ pub extern "C" fn Java_com_hukiime_ime_RustEngine_defaultChinese(
 }
 
 #[no_mangle]
-pub extern "C" fn Java_com_hukiime_ime_RustEngine_destroy(
+pub extern "C" fn Java_com_hukiime_ime_RustEngine_destroyNative(
     _env: JNIEnv,
     _: JClass,
     ptr: jlong,
 ) {
     if ptr == 0 { return; }
-    unsafe { drop(Box::from_raw(ptr as *mut AndroidEngine)) };
+    let key = ptr as usize;
+    let mut freed = FREED.lock().unwrap();
+    if !freed.insert(key) {
+        return; // 已釋放過，直接忽略
+    }
+    drop(freed);
+    unsafe { drop(Box::from_raw(key as *mut AndroidEngine)) };
 }
 
 fn output_to_json(output: &ImeOutput) -> String {

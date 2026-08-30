@@ -388,6 +388,13 @@ hukiime-ctl remove 1
   - Fix (ime-core): removed both gates and the now-dead `in_extend_mode()`; selkey now selects whenever index is in range (all states); out-of-range selkey extends the buffer only if `is_valid_prefix` (B4 parity) else swallowed with buffer preserved — never Reset (was: `=1{` cleared buffer, now: buffer kept)
   - Acceptable trade-off: `=``'` now commits 區 (selkey index 0) instead of resetting; `=--`+`'` commits ＿ (dayi3 table has no `=x{`/`=x}`/`=x_`-third-key entries, so no real entries sacrificed)
   - ime-core tests 20/20 pass (18 prior + 2 new B24); full workspace build + tests green
+- [x] **B17**: Android JNI double-free fixed
+  - Rust side (`hukiime-android`): `FREED: LazyLock<Mutex<HashSet<usize>>>` records freed pointers → `destroy` idempotent (double-free safe)
+  - Kotlin side: `RustEngine` implements `AutoCloseable`; `Cleaner.create().register(this) { cleanerHolder.clean() }` with **holder pattern** (action captures `CleanerHolder(ptr)`, never `this`); `close()` = idempotent `cleanable.clean()`
+  - JNI release moved to **static** `companion object` external `destroyNative` (nested class can't reach private instance externals) — Rust fn renamed to `Java_com_hukiime_ime_RustEngine_destroyNative`
+- [x] **B23**: Android multi-ABI + `loadLibrary` guard
+  - jniLibs now ships arm64-v8a, armeabi-v7a, **x86_64** (emulator); all minSdk 21, consistent with app minSdk 26
+  - `System.loadLibrary` wrapped in try/catch (fail deferred to first JNI call); `HukiimeIME.tryLoadEngine()` catches via `rustEngineOrNull()` → engine stays null, keyboard shows "not ready" hint, no crash in `onCreate`
 
 ### Pending Fixes (B 編號與 docs/STATUS.md 一致)
 
@@ -410,7 +417,7 @@ hukiime-ctl remove 1
 - [x] **B14**: `hukiime-ctl`: duplicate `add` overwrites table files + appends duplicate entries — now bails with `already registered as engine [i]; use hukiime-ctl remove {i} first`; `remove` deletes the table files but only inside the tables dir and only when no other registered engine references them (user's original .cin is never touched)
 - [x] **B15**: `eprintln!` candidate logging in production path (server.rs) — removed (both ShowCandidates sites); connection/parse operational logs kept
 - [x] **B16**: Dead config: `CinTable.maxkey`, `CommitConfig.auto_full_up`, `SelectionConfig.endkeys` — removed (all parsed but never used by engine; `%maxkey`/`%endkey` directives now ignored, existing keys in toml still parse and are dropped)
-- [ ] **B17**: Android: RustEngine needs `Closeable + Cleaner` (double-free risk from raw ptr)
+- [x] **B17**: Android JNI double-free fixed — see 2026-08-30 (afternoon) session below
 - [ ] **B18**: Android: `/sdcard/input.cin` auto-import broken on API 33+ (permission dead); consider SAF (`ACTION_OPEN_DOCUMENT`)
 
 **Low / robustness:**
@@ -418,7 +425,7 @@ hukiime-ctl remove 1
 - [ ] **B20**: Multi-client: no active-client tracking; two focused apps share one global buffer — add `active_client_id` concept
 - [x] **B21**: `config_dir()` / `tables_dir()` now return `anyhow::Result<PathBuf>` and error when HOME is unset (was silently falling back to `/tmp`)
 - [x] **B22** (partial): ime-core unit tests — 16 tests covering B4 (selkey/root conflict in Composing), enter/delete/backspace, trait object
-- [ ] **B23**: Android: `System.loadLibrary` unguarded; only arm64-v8a built (add x86_64 for emulator)
+- [x] **B23**: Android multi-ABI + `loadLibrary` guard — see 2026-08-30 (afternoon) session
 
 ### Architecture Quick-Reference
 

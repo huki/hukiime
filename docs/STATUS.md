@@ -1,6 +1,6 @@
 # 開發狀態追蹤
 
-更新時間：2026-08-30（B24 extend-mode selkey 修復）
+更新時間：2026-08-30（B17 Android 防 double-free + B23 多 ABI / loadLibrary 防錯）
 
 > 完整 bug 說明與修復建議見 `AGENTS.md` 的「Pending Fixes」章節。
 > 此檔只記錄**進度**：`[ ]` 待做 / `[~]` 進行中 / `[x]` 完成 / `[!]` 擱置（附原因）
@@ -31,7 +31,7 @@
 | B14 | hukiime-ctl 重複 add / remove 殘留 | [x] | `add` 偵測已註冊同路徑 → bail 提示 remove；`remove` 只刪 tables dir 內且未被其他 engine 引用的檔案（原始 .cin 不刪） |
 | B15 | 生產路徑 eprintln! 候選日誌 | [x] | 移除 ShowCandidates 兩處 dump；連線/解析等維運日誌保留 |
 | B16 | 死配置（maxkey/auto_full_up/endkeys） | [x] | 三者解析後從未使用：移除字段+解析+接線；`%maxkey`/`%endkey` 改忽略，既有 toml 鍵仍正常解析（serde 預設忽略未知鍵） |
-| B17 | Android JNI double-free 風險 | [ ] | Closeable + Cleaner |
+| B17 | Android JNI double-free 風險 | [x] | Rust 端 `FREED` 記錄已釋放指標使 destroy 冪等；Kotlin `RustEngine` 改 `AutoCloseable`，`Cleaner`（Holder 模式）GC 兜底 + `CleanerHolder→Companion.destroyNative` 靜態釋放；`close()`/Cleaner 雙路徑皆安全 |
 | B18 | Android /sdcard auto-import 失效 | [ ] | API 33+ 需 SAF |
 
 ### 低優先
@@ -41,9 +41,14 @@
 | B20 | 無 active-client 追蹤 | [ ] | 多 client 架構 |
 | B21 | config_dir() fallback /tmp | [x] | `config_dir()`/`tables_dir()` 改回 `anyhow::Result`；HOME 未設時明確報錯（不再靜默 fallback /tmp） |
 | B22 | ime-core 無單測 | [x] (partial) | 16 個單測已補（B4 場景 + enter/delete/backspace/trait object）|
-| B23 | Android 多 ABI / loadLibrary 防錯 | [ ] | |
+| B23 | Android 多 ABI / loadLibrary 防錯 | [x] | 補建 x86_64（模擬器）+ 重編 arm64-v8a/armeabi-v7a（minSdk 26→21 一致化），jniLibs 三 ABI 齊備；`loadLibrary` try/catch 延遲失敗 + `HukiimeIME` 以 `rustEngineOrNull` 包住 JNI 呼叫，.so 缺失不再 onCreate 崩潰 |
 
-## 已完成（2026-08-30 session）
+## 已完成（2026-08-30 session, 下午）
+- [x] B17 Android JNI double-free（Rust `FREED` 冪等 + Kotlin Cleaner/Closeable，實測 JNI 符號綁定）
+- [x] B23 多 ABI（x86_64 補建，三 ABI jniLibs）+ `loadLibrary` 防錯 + `rustEngineOrNull` 防崩潰
+
+## 待做
+- [ ] B18 Android /sdcard auto-import → SAF（API 33+）— 需實機驗證
 - [x] B24 extend-mode（`=` 開頭）selkey 選不到候選 → 清空 buffer（`=1`/`=2`/`=3`/`=8` 等；`ime-core` 移除 `in_extend_mode()` 守門 + 死代碼，out-of-range selkey 吞掉保留 buffer；含實測 + 2 個單測）
 - [x] B14 `hukiime-ctl` 重複 `add` / `remove` 殘留（含實測：重複 add 被擋、外部 .cin 不受 remove 影響）
 

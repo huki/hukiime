@@ -3,6 +3,7 @@ package com.hukiime.ime
 import android.content.res.Configuration
 import android.inputmethodservice.InputMethodService
 import android.os.SystemClock
+import android.util.Log
 import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import android.view.View
@@ -44,12 +45,23 @@ class HukiimeIME : InputMethodService() {
         val cin = cinFile.readText()
         val tomlFile = File(filesDir, "input.toml")
         val toml = if (tomlFile.exists()) tomlFile.readText() else DEFAULT_TOML
-        engine = RustEngine(cin, toml)
-        chineseMode = engine!!.defaultChinese()
-        keyLabels = buildKeyLabels(engine!!)
+        val eng = rustEngineOrNull(cin, toml)
+        if (eng == null) return
+        engine = eng
+        chineseMode = eng.defaultChinese()
+        keyLabels = buildKeyLabels(eng)
         imeName = extractCinName(cin)
         keyboardView?.setImeName(imeName)
     }
+
+    /** 建立 native 引擎；.so 未載入、解析失敗等任何錯誤都回傳 null（不崩潰）。 */
+    private fun rustEngineOrNull(cin: String, toml: String): RustEngine? =
+        try {
+            RustEngine(cin, toml)
+        } catch (t: Throwable) {
+            Log.w(TAG, "failed to init RustEngine", t)
+            null
+        }
 
     private fun extractCinName(cin: String): String {
         var cname = ""
@@ -365,11 +377,13 @@ class HukiimeIME : InputMethodService() {
     }
 
     override fun onDestroy() {
-        engine?.destroy()
+        engine?.close()
         super.onDestroy()
     }
 
     companion object {
+        private const val TAG = "HukiimeIME"
+
         private val NAV_KEYCODES = setOf(
             KeyEvent.KEYCODE_DPAD_LEFT,  KeyEvent.KEYCODE_DPAD_RIGHT,
             KeyEvent.KEYCODE_DPAD_UP,    KeyEvent.KEYCODE_DPAD_DOWN,
