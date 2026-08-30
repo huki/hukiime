@@ -152,22 +152,22 @@ impl TableEngine {
             self.state = State::CandidateOpen;
             return ImeOutput::ShowCandidates(self.candidates.clone());
         }
-        // Selkeys select a candidate when one is in range. If the computed
-        // index is out of range, the selkey extends the buffer only when the
-        // extended sequence is valid (B4 parity: a selkey that cannot continue
-        // the sequence is swallowed and must never clear the buffer).
+        // B25: extension-first, parity with B4 (Composing). A selkey that
+        // continues a valid longer entry must extend the buffer — Dayi's `-`
+        // is selkey index 3 AND the root of `=--`, so `=--` must be typable
+        // from an Ambiguous `=-`. Only when no extension exists does the
+        // selkey select an in-range candidate; otherwise it is swallowed and
+        // the buffer is preserved (never Reset).
         if let Some(idx) = self.selkey_index(key) {
-            if !self.candidates.is_empty() {
-                let actual = self.config.selection.abs_index(idx);
-                if actual < self.candidates.len() {
-                    return self.select_candidate(actual);
-                }
-            }
             let mut extended = self.buffer.clone();
             extended.push(key);
             if self.table.trie.is_valid_prefix(&extended) {
                 self.buffer.push(key);
                 return self.evaluate();
+            }
+            let actual = self.config.selection.abs_index(idx);
+            if actual < self.candidates.len() {
+                return self.select_candidate(actual);
             }
             return ImeOutput::None;
         }
@@ -645,6 +645,99 @@ x 甲
         let out = e.process_key('{');
         assert_eq!(out, ImeOutput::None, "out-of-range selkey must be swallowed");
         assert_eq!(e.buffer(), &['=', 'x'], "buffer must be preserved");
+    }
+
+    /// B25: in an Ambiguous extend-mode state (buffer `=-`), a selkey that
+    /// continues a valid longer entry must EXTEND the buffer instead of
+    /// selecting a candidate. Dayi's `-` is selkey index 3 AND the root of
+    /// `=--`, so `=-` then `-` must advance to `=--` and show its candidates.
+    /// (Old bug: selection-first committed `=-`'s slot-4 candidate `│`.)
+    #[test]
+    fn test_extend_mode_ambiguous_selkey_extends() {
+        let cin = r#"%ename b25
+%cname B25
+%selkey '[]-\"{}_
+%keyname begin
+x 甲
+%keyname end
+%chardef begin
+= 區
+=- ─
+=- └
+=- ┴
+=- ┘
+=- ├
+=- │
+=- ┤
+=- ┐
+=-- ˍ
+=-- ＿
+%chardef end
+"#;
+        let toml = include_str!("../tests/data/dayi3.toml"); // space_is_index0, mode_key = "="
+        let table = parse_cin(cin).unwrap();
+        let config = parse_sidecar(toml).unwrap();
+        let mut e = TableEngine::new(table, config);
+
+        // '=' → only candidate "區", no longer prefix → auto_commit_single
+        // would commit, so use a buffer that lands in Ambiguous: `=-` has
+        // candidates AND a longer entry `=--`.
+        e.process_key('=');
+        e.process_key('-'); // `=-` → candidates + `=--` exists → Ambiguous
+        assert!(!e.candidates().is_empty(), "'=-' must be Ambiguous with candidates");
+
+        // '-' is selkey index 3 → abs_index 4, in range of `=-`'s candidates.
+        // But `=--` is a valid extension → must EXTEND, not select (B25).
+        let out = e.process_key('-');
+        assert!(
+            matches!(out, ImeOutput::ShowCandidates(_))
+                && e.buffer() == &['=', '-', '-'],
+            "pressing '-' after '=-' must extend to '=--' and show its candidates, got {:?}, buffer {:?}",
+            out, e.buffer()
+        );
+    }
+
+    /// B25 companion: in the same Ambiguous extend-mode state (buffer `=-`),
+    /// a selkey that does NOT continue a valid entry must still SELECT its
+    /// in-range candidate (selection must keep working, B4 must not regress).
+    #[test]
+    fn test_extend_mode_ambiguous_selkey_without_extension_selects() {
+        let cin = r#"%ename b25b
+%cname B25b
+%selkey '[]-\"{}_
+%keyname begin
+x 甲
+%keyname end
+%chardef begin
+= 區
+=- ─
+=- └
+=- ┴
+=- ┘
+=- ├
+=- │
+=- ┤
+=- ┐
+=-- ˍ
+=-- ＿
+%chardef end
+"#;
+        let toml = include_str!("../tests/data/dayi3.toml");
+        let table = parse_cin(cin).unwrap();
+        let config = parse_sidecar(toml).unwrap();
+        let mut e = TableEngine::new(table, config);
+
+        e.process_key('=');
+        e.process_key('-'); // `=-` → Ambiguous
+        // `'` (selkey 0 → abs 1 → `└`) does not start a valid extension of
+        // `=-` (`='` is not a prefix here) → select, not swallow / extend.
+        let out = e.process_key('\'');
+        assert!(
+            matches!(out, ImeOutput::Commit(ref t) if t == "└"),
+            "pressing ' after '=-' must select candidate index 1 (└), got {:?}",
+            out
+        );
+        assert!(e.buffer().is_empty(), "buffer must be cleared after commit");
     }
 
     /// B8: the '\x00' solo-modifier sentinel must be absorbed in every state and

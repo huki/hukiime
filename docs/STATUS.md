@@ -1,6 +1,6 @@
 # 開發狀態追蹤
 
-更新時間：2026-08-30（B18 改用 app externalFilesDir auto-import）
+更新時間：2026-08-30（B25 修復 `=--` Ambiguous selkey 續接衝突）
 
 > 完整 bug 說明與修復建議見 `AGENTS.md` 的「Pending Fixes」章節。
 > 此檔只記錄**進度**：`[ ]` 待做 / `[~]` 進行中 / `[x]` 完成 / `[!]` 擱置（附原因）
@@ -17,6 +17,7 @@
 | B5 | Qt6 Ctrl+Space 送 NUL 而非 SetChineseMode | [x] | Ctrl+Space 改送 `set_chinese_mode`；補 `mode_changed` 分支；候選首槽依 `space_is_index0` 顯示（␣ 或 selkey0）；C++ build 通過（**未 commit**）|
 | B6 | Wayland adapter 無 socket 重連 | [x] | `SocketClient` 加 `reconnect()`，write 失敗重連+retry；pending 迴圈 lazy connect；重連後依 Activate 重新同步 Config（**未 commit**）|
 | B24 | extend-mode（`=` 開頭）selkey 選不到候選 → 清空 buffer | [x] | `ime-core` 移除 `handle_ambiguous()`/`handle_composing()` 的 `!in_extend_mode()` 守門 + 死代碼 `in_extend_mode()`；out-of-range selkey 改「可延長才延長、否則吞掉（保留 buffer）」；`=1`/`=2`/`=3`/`=8`+`'`/`[`/`]`/`-`/`\"` 復選到候選；加 2 個單測；ime-core 20/20、workspace build+test 全綠 |
+| B25 | `=--` 打不出 — Ambiguous 的 selkey 優先「選字」而非「續接」 | [x] | `=-`（10 候選）按第二個 `-`（selkey 3→abs 4）落在 10 候選內→選字送出第 5 候選，無法續接 `=--`。`handle_ambiguous()` 把 selkey 選字放在續接前，與 `handle_composing()`（B4 續接優先）相反。修法：改「先續接、無效才選字、皆無則吞掉保留 buffer」，與 B4 一致；`=-`+`-`→延長到 `=--`、`=-`+`'` 仍選字不回歸；加 2 個單測；ime-core 22/22、workspace build+test 全綠 |
 
 ### 中優先
 | ID | 項目 | 狀態 | 備註 |
@@ -47,6 +48,9 @@
 - [x] B17 Android JNI double-free（Rust `FREED` 冪等 + Kotlin Cleaner/Closeable，實測 JNI 符號綁定）
 - [x] B23 多 ABI（x86_64 補建，三 ABI jniLibs）+ `loadLibrary` 防錯 + `rustEngineOrNull` 防崩潰
 - [x] B18 Android auto-import 改讀 `getExternalFilesDir(null)`（TV `adb push` 仍可用；移除 `READ_EXTERNAL_STORAGE`）
+
+## 已完成（2026-08-30 session, 下午 2）
+- [x] B25 `=--` 打不出（Ambiguous selkey 選字優先 → 改續接優先，與 B4 一致；含實測推導 + 2 個單測）
 
 ## 已完成（2026-08-30 session）
 - [x] B24 extend-mode（`=` 開頭）selkey 選不到候選 → 清空 buffer（`=1`/`=2`/`=3`/`=8` 等；`ime-core` 移除 `in_extend_mode()` 守門 + 死代碼，out-of-range selkey 吞掉保留 buffer；含實測 + 2 個單測）

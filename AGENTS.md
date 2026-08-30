@@ -122,7 +122,7 @@ default_chinese = false
 1. **Extended mode**: `=` key enters extended mode (`selkeys` stay active as selectors)
 2. **Ambiguity**: candidates exist AND longer prefix exists → wait, Space confirms sequence
 3. **Implicit selection**: when candidate window open, pressing a root key auto-selects first candidate, that key starts next character
-4. **selkey/root conflict**: `'` is both selkey(index 1) and root key (號), selkey takes priority
+4. **selkey/root conflict**: `'` is both selkey(index 1) and root key (號); a selkey that can form a valid longer entry **extends the buffer first** (extension wins, B4/B25 — gcin/xcin/PIME convention), it only selects a candidate when no extension exists
 
 ### ImeEngine State Machine
 
@@ -315,7 +315,7 @@ hukiime-ctl remove 1
 - [x] Android: landscape mode keyboard height increased from 35% to 58% of screen height, so keys are ~1.6× taller in landscape
 - [x] ime-core: Ambiguous state now shows candidates immediately (was waiting for space)
   - `evaluate()` `(false, true)` case returns `ShowCandidates` instead of `UpdatePreedit`
-  - `handle_ambiguous()`: space_is_index0 → space commits first candidate; selkeys select candidate (index out-of-range falls through to buffer extension, handles selkey/root conflict); root keys still extend buffer
+  - `handle_ambiguous()`: space_is_index0 → space commits first candidate; selkeys select candidate (index out-of-range falls through to buffer extension, handles selkey/root conflict); root keys still extend buffer — (B25, 2026-08-30) selkeys now extend the buffer when a valid longer entry exists **before** selecting a candidate, so `=--` is typable; the selection-falls-through-to-extension wording above is superseded by B25's extension-first ordering
   - `ImeEngine` trait gains `preedit() -> String` method; `TableEngine::preedit()` renamed to `format_preedit()` internally
   - server.rs: removed redundant single-candidate auto-commit from `ShowCandidates` handler (engine already handles via `auto_commit_single`); also sends `Preedit` alongside `ShowCandidates` so desktop composing text stays visible
 - [x] Android: `preedit()` JNI method added; `handleOutput(Candidates)` syncs preedit so Ambiguous state shows buffer keynames in composing region
@@ -384,6 +384,10 @@ hukiime-ctl remove 1
   - Adapters keep sending shifted symbols with `modifiers.shift: true` on the daemon path (GTK3 `im-hukiime.c` + Qt6 `hukiime_input_context.cpp` already did); Wayland adapter now carries `effective_shift` in the daemon-bound KeyEvent (was hardcoded `shift: false`)
 
 ### Completed ✓ (2026-08-30)
+- [x] **B25**: `=--` untypeable — Ambiguous selkeys were selection-first, the inverse of B4's Composing (extension-first). `=-` (10 candidates: `─└┴┘├│┤┌┬┐`) is Ambiguous (it also has the longer entry `=--`); pressing `-` again (selkey 3, `space_is_index0` → abs 4, in range) selected the 5th `=-` candidate (┤) and committed, never extending. Root cause: `handle_ambiguous()` tested selkey-selection **before** buffer-extension, while `handle_composing()` (B4) tests it **after** — inconsistent between the two states.
+  - Fix (ime-core): reorder the `handle_ambiguous()` selkey branch to **extension-first** — extend if `is_valid_prefix(buffer + key)`, else select an in-range candidate, else swallow (buffer preserved, never Reset). Parity with B4 now holds across Composing / Ambiguous / CandidateOpen.
+  - Why `=-` itself still worked: `=` has one candidate `區`, so `-` (abs 4) was out of range and fell through to extension; only once the buffer was `=-` (10 candidates) did `-` land in range and the bug surface.
+  - ime-core tests 22/22 (adds 2 B25 cases: `=-`+`-` now extends, `=-`+`'` still selects); full workspace build + tests green
 - [x] **B24**: Extend-mode (`=`-led buffer) selkeys selected no candidates — `=1` → `[１,Ⅰ,〡,①,⑴,⒈,ⅰ]` then `'`/`[`/`]`/`-`/`\"` (and every `=`+digit variant like `=2`,`=3`,`=8`) returned **Reset and cleared the buffer**. Root cause: `TableEngine` had `!self.in_extend_mode()` gates in `handle_ambiguous()`/`handle_composing()` that forbade selkey selection when the buffer led with `mode_key`, then swallowed the key → `do_reset()`. `CandidateOpen` had no such gate (why `=11`+`'` worked but `=1`+`'` didn't — inconsistent).
   - Fix (ime-core): removed both gates and the now-dead `in_extend_mode()`; selkey now selects whenever index is in range (all states); out-of-range selkey extends the buffer only if `is_valid_prefix` (B4 parity) else swallowed with buffer preserved — never Reset (was: `=1{` cleared buffer, now: buffer kept)
   - Acceptable trade-off: `=``'` now commits 區 (selkey index 0) instead of resetting; `=--`+`'` commits ＿ (dayi3 table has no `=x{`/`=x}`/`=x_`-third-key entries, so no real entries sacrificed)
