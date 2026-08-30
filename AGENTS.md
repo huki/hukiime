@@ -110,7 +110,6 @@ space_is_index0 = true
 
 [commit]
 auto_commit_single = true
-auto_full_up = true
 
 [switching]
 style = "standalone"
@@ -404,7 +403,7 @@ hukiime-ctl remove 1
 - [ ] **B13**: `load_slots` silently swallows engines.toml parse errors
 - [ ] **B14**: `hukiime-ctl`: duplicate `add` overwrites table files + appends duplicate entries; `remove` leaves files in tables dir
 - [ ] **B15**: `eprintln!` candidate logging in production path (server.rs)
-- [ ] **B16**: Dead config: `CinTable.maxkey`, `CommitConfig.auto_full_up`, `SelectionConfig.endkeys` — implement or remove
+- [x] **B16**: Dead config: `CinTable.maxkey`, `CommitConfig.auto_full_up`, `SelectionConfig.endkeys` — removed (all parsed but never used by engine; `%maxkey`/`%endkey` directives now ignored, existing keys in toml still parse and are dropped)
 - [ ] **B17**: Android: RustEngine needs `Closeable + Cleaner` (double-free risk from raw ptr)
 - [ ] **B18**: Android: `/sdcard/input.cin` auto-import broken on API 33+ (permission dead); consider SAF (`ACTION_OPEN_DOCUMENT`)
 

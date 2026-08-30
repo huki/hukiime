@@ -29,7 +29,7 @@
 | B13 | load_slots 吞掉 toml 解析錯誤 | [ ] | |
 | B14 | hukiime-ctl 重複 add / remove 殘留 | [ ] | |
 | B15 | 生產路徑 eprintln! 候選日誌 | [ ] | |
-| B16 | 死配置（maxkey/auto_full_up/endkeys） | [ ] | 實作或刪除 |
+| B16 | 死配置（maxkey/auto_full_up/endkeys） | [x] | 三者解析後從未使用：移除字段+解析+接線；`%maxkey`/`%endkey` 改忽略，既有 toml 鍵仍正常解析（serde 預設忽略未知鍵） |
 | B17 | Android JNI double-free 風險 | [ ] | Closeable + Cleaner |
 | B18 | Android /sdcard auto-import 失效 | [ ] | API 33+ 需 SAF |
 

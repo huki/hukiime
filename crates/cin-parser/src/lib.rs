@@ -1,7 +1,7 @@
 /// Parse .cin input method table files.
 ///
 /// The .cin format consists of three sections:
-///   1. Header: directives starting with % (ename, cname, selkey, maxkey, ...)
+///   1. Header: directives starting with % (ename, cname, selkey, space_style, ...)
 ///   2. Keyname: key character → display name mapping
 ///   3. Chardef: key sequence → candidate characters (same sequence may appear
 ///      multiple times to provide multiple candidates)
@@ -15,12 +15,8 @@ pub struct CinTable {
     /// Selection key order, index 0 = first selection key.
     /// Note: space key is not here; it is controlled by the sidecar config.
     pub selkey: Vec<char>,
-    /// Maximum key length (%maxkey), 0 means not set
-    pub maxkey: usize,
     /// Space key behavior hint (%space_style)
     pub space_style: Option<u8>,
-    /// End keys (%endkey) — pressing these keys commits index 0 candidate immediately
-    pub endkey: Vec<char>,
     /// keyname: single character key → display name for the root/component
     pub keyname: std::collections::HashMap<char, String>,
     /// chardef trie root node
@@ -185,14 +181,8 @@ fn parse_header_line(line: &str, _lineno: usize, table: &mut CinTable) -> Result
         "%selkey" => {
             table.selkey = rest.chars().collect();
         }
-        "%maxkey" => {
-            table.maxkey = rest.parse::<usize>().unwrap_or(0);
-        }
         "%space_style" => {
             table.space_style = rest.parse::<u8>().ok();
-        }
-        "%endkey" => {
-            table.endkey = rest.chars().collect();
         }
         // Other directives (%gen_inp, %encoding, %keep_key_case, ...) are ignored
         _ => {}

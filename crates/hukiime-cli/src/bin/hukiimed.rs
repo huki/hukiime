@@ -28,7 +28,6 @@ fn load_one_engine(cin_path: &PathBuf, toml_path: Option<&PathBuf>, icon: Option
     let table = parse_cin(&cin_str).map_err(|e| anyhow::anyhow!("{e}"))?;
     let mut config = parse_sidecar(&toml_str)?;
     if !table.selkey.is_empty() { config.selection.selkeys = table.selkey.clone(); }
-    if !table.endkey.is_empty() { config.selection.endkeys = table.endkey.clone(); }
     if let Some(ss) = table.space_style { config.selection.space_is_index0 = ss == 1; }
     let ime_name = table.cname.clone().or_else(|| table.ename.clone()).unwrap_or_default();
     let switching_config = config.switching.clone();

@@ -79,8 +79,6 @@ pub struct SelectionConfig {
     /// true  = space selects index 0, selkeys[0] selects index 1
     /// false = selkeys[0] selects index 0 (conventional IME behavior)
     pub space_is_index0: bool,
-    /// End keys — pressing these commits index 0 immediately
-    pub endkeys: Vec<char>,
 }
 
 impl SelectionConfig {
@@ -102,8 +100,6 @@ pub fn abs_index(space_is_index0: bool, selkey_idx: usize) -> usize {
 pub struct CommitConfig {
     /// Auto-commit when there is only one candidate and no longer prefix
     pub auto_commit_single: bool,
-    /// Auto-commit when the maximum key length is reached
-    pub auto_full_up: bool,
 }
 
 impl Default for SidecarConfig {
@@ -129,7 +125,6 @@ impl Default for SelectionConfig {
         Self {
             selkeys: vec!['\'', '[', ']', '-', '\\', '"', '{', '}', '_'],
             space_is_index0: false,
-            endkeys: vec![],
         }
     }
 }
@@ -138,7 +133,6 @@ impl Default for CommitConfig {
     fn default() -> Self {
         Self {
             auto_commit_single: true,
-            auto_full_up: true,
         }
     }
 }
@@ -233,7 +227,6 @@ space_is_index0 = true
 
 [commit]
 auto_commit_single = true
-auto_full_up = true
 "#;
         let config = parse(toml_str).unwrap();
 
@@ -241,7 +234,6 @@ auto_full_up = true
         assert_eq!(config.selection.selkeys, vec!['\'', '[', ']', '-', '\\']);
         assert!(config.selection.space_is_index0);
         assert!(config.commit.auto_commit_single);
-        assert!(config.commit.auto_full_up);
     }
 
     #[test]

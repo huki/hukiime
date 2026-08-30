@@ -11,7 +11,6 @@ fn test_load_dayi3_cin() {
     println!("ename: {:?}", table.ename);
     println!("cname: {:?}", table.cname);
     println!("selkey: {:?}", table.selkey);
-    println!("maxkey: {}", table.maxkey);
 
     let extend_count = count_entries(&table.trie, &['=']);
     println!("extend-mode entries: {}", extend_count);
