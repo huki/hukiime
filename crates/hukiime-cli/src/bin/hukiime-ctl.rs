@@ -1,5 +1,5 @@
 use sidecar::{icons_dirs, load_engines, save_engines, EngineEntry};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 // ── File picker ───────────────────────────────────────────────────────────
 
@@ -50,20 +50,32 @@ fn do_add(cin: PathBuf, toml: Option<PathBuf>) -> anyhow::Result<()> {
     let toml = toml.map(|p| p.canonicalize().unwrap_or(p));
 
     let tables_dir = sidecar::tables_dir()?;
+    let cin_dest = tables_dir.join(cin.file_name().ok_or_else(|| anyhow::anyhow!("invalid cin path"))?);
+    let toml_dest = match &toml {
+        Some(src) => Some(tables_dir.join(src.file_name().ok_or_else(|| anyhow::anyhow!("invalid toml path"))?)),
+        None => None,
+    };
+
+    // 拒絕重複註冊同一張表：盲目重跑會覆蓋已安裝的 .cin/.toml，並追加重複的 engine 條目
+    let existing = load_engines()?.unwrap_or_default();
+    if let Some(i) = existing.engine.iter().position(|e| e.cin == cin_dest) {
+        anyhow::bail!(
+            "already registered as engine [{i}] ({}); use `hukiime-ctl remove {i}` first",
+            cin_dest.display()
+        );
+    }
+
     std::fs::create_dir_all(&tables_dir)?;
 
     // Copy .cin into tables dir
-    let cin_dest = tables_dir.join(cin.file_name().ok_or_else(|| anyhow::anyhow!("invalid cin path"))?);
     std::fs::copy(&cin, &cin_dest)
         .map_err(|e| anyhow::anyhow!("failed to copy {}: {e}", cin.display()))?;
 
     // Copy .toml into tables dir (optional)
-    let toml_dest = toml.as_ref().map(|src| -> anyhow::Result<PathBuf> {
-        let dest = tables_dir.join(src.file_name().ok_or_else(|| anyhow::anyhow!("invalid toml path"))?);
-        std::fs::copy(src, &dest)
+    if let (Some(src), Some(dest)) = (&toml, &toml_dest) {
+        std::fs::copy(src, dest)
             .map_err(|e| anyhow::anyhow!("failed to copy {}: {e}", src.display()))?;
-        Ok(dest)
-    }).transpose()?;
+    }
 
     // Auto-detect icon stem from .cin filename
     let icon = cin_dest.file_stem()
@@ -100,6 +112,21 @@ fn cmd_remove(index: usize) -> anyhow::Result<()> {
     }
     let removed = cfg.engine.remove(index);
     save_engines(&cfg)?;
+
+    // 清理 tables dir 中殘留的表格檔，但僅當沒有其他已註冊 engine 仍引用同一路徑時才刪；
+    // tables dir 之外的檔案（例如使用者的原始 .cin）絕不刪除
+    let tables_dir = sidecar::tables_dir()?;
+    let still_used = |p: &Path| cfg.engine.iter().any(|e| e.cin.as_path() == p || e.toml.as_deref() == Some(p));
+    for path in [Some(removed.cin.as_path()), removed.toml.as_deref()].into_iter().flatten() {
+        if !path.starts_with(&tables_dir) || still_used(path) {
+            continue;
+        }
+        match std::fs::remove_file(path) {
+            Ok(()) => println!("  deleted: {}", path.display()),
+            Err(e) => println!("  ! could not delete {}: {e}", path.display()),
+        }
+    }
+
     println!("Removed: {}", removed.cin.display());
     println!("Restart hukiimed for changes to take effect.");
     Ok(())

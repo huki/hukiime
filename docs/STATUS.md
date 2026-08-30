@@ -27,7 +27,7 @@
 | B11 | selkey index 公式 ×4 處 | [x] | `sidecar::abs_index()`；Kotlin 端加鏡像註記 |
 | B12 | hukiime-socket 多餘依賴 | [x] | `cin-parser` → `[dev-dependencies]`（僅測試用）；`libc` → `[target.'cfg(unix)'.dependencies]` |
 | B13 | load_slots 吞掉 toml 解析錯誤 | [x] | engines.toml 為唯一權威來源：解析錯誤硬失敗；空檔案/全部載入失敗也 fail loudly（不再靜默 fallback 到 CLI args） |
-| B14 | hukiime-ctl 重複 add / remove 殘留 | [ ] | |
+| B14 | hukiime-ctl 重複 add / remove 殘留 | [x] | `add` 偵測已註冊同路徑 → bail 提示 remove；`remove` 只刪 tables dir 內且未被其他 engine 引用的檔案（原始 .cin 不刪） |
 | B15 | 生產路徑 eprintln! 候選日誌 | [x] | 移除 ShowCandidates 兩處 dump；連線/解析等維運日誌保留 |
 | B16 | 死配置（maxkey/auto_full_up/endkeys） | [x] | 三者解析後從未使用：移除字段+解析+接線；`%maxkey`/`%endkey` 改忽略，既有 toml 鍵仍正常解析（serde 預設忽略未知鍵） |
 | B17 | Android JNI double-free 風險 | [ ] | Closeable + Cleaner |
@@ -41,6 +41,9 @@
 | B21 | config_dir() fallback /tmp | [x] | `config_dir()`/`tables_dir()` 改回 `anyhow::Result`；HOME 未設時明確報錯（不再靜默 fallback /tmp） |
 | B22 | ime-core 無單測 | [x] (partial) | 16 個單測已補（B4 場景 + enter/delete/backspace/trait object）|
 | B23 | Android 多 ABI / loadLibrary 防錯 | [ ] | |
+
+## 已完成（2026-08-30 session）
+- [x] B14 `hukiime-ctl` 重複 `add` / `remove` 殘留（含實測：重複 add 被擋、外部 .cin 不受 remove 影響）
 
 ## 已完成（2026-08-28 session）
 - [x] 全檔代碼審視（11 crates + Android Kotlin，三批次並行）
