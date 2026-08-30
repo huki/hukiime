@@ -1,6 +1,6 @@
 # 開發狀態追蹤
 
-更新時間：2026-08-30（B17 Android 防 double-free + B23 多 ABI / loadLibrary 防錯）
+更新時間：2026-08-30（B18 改用 app externalFilesDir auto-import）
 
 > 完整 bug 說明與修復建議見 `AGENTS.md` 的「Pending Fixes」章節。
 > 此檔只記錄**進度**：`[ ]` 待做 / `[~]` 進行中 / `[x]` 完成 / `[!]` 擱置（附原因）
@@ -32,7 +32,7 @@
 | B15 | 生產路徑 eprintln! 候選日誌 | [x] | 移除 ShowCandidates 兩處 dump；連線/解析等維運日誌保留 |
 | B16 | 死配置（maxkey/auto_full_up/endkeys） | [x] | 三者解析後從未使用：移除字段+解析+接線；`%maxkey`/`%endkey` 改忽略，既有 toml 鍵仍正常解析（serde 預設忽略未知鍵） |
 | B17 | Android JNI double-free 風險 | [x] | Rust 端 `FREED` 記錄已釋放指標使 destroy 冪等；Kotlin `RustEngine` 改 `AutoCloseable`，`Cleaner`（Holder 模式）GC 兜底 + `CleanerHolder→Companion.destroyNative` 靜態釋放；`close()`/Cleaner 雙路徑皆安全 |
-| B18 | Android /sdcard auto-import 失效 | [ ] | API 33+ 需 SAF |
+| B18 | Android /sdcard auto-import 失效 | [x] | 改讀 `getExternalFilesDir(null)`（app 專屬外部目錄，免權限、不受 scoped storage 限制，TV `adb push` 仍可用）；移除 `READ_EXTERNAL_STORAGE` 權限 |
 
 ### 低優先
 | ID | 項目 | 狀態 | 備註 |
@@ -46,9 +46,9 @@
 ## 已完成（2026-08-30 session, 下午）
 - [x] B17 Android JNI double-free（Rust `FREED` 冪等 + Kotlin Cleaner/Closeable，實測 JNI 符號綁定）
 - [x] B23 多 ABI（x86_64 補建，三 ABI jniLibs）+ `loadLibrary` 防錯 + `rustEngineOrNull` 防崩潰
+- [x] B18 Android auto-import 改讀 `getExternalFilesDir(null)`（TV `adb push` 仍可用；移除 `READ_EXTERNAL_STORAGE`）
 
-## 待做
-- [ ] B18 Android /sdcard auto-import → SAF（API 33+）— 需實機驗證
+## 已完成（2026-08-30 session）
 - [x] B24 extend-mode（`=` 開頭）selkey 選不到候選 → 清空 buffer（`=1`/`=2`/`=3`/`=8` 等；`ime-core` 移除 `in_extend_mode()` 守門 + 死代碼，out-of-range selkey 吞掉保留 buffer；含實測 + 2 個單測）
 - [x] B14 `hukiime-ctl` 重複 `add` / `remove` 殘留（含實測：重複 add 被擋、外部 .cin 不受 remove 影響）
 

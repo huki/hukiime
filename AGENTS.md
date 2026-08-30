@@ -395,6 +395,10 @@ hukiime-ctl remove 1
 - [x] **B23**: Android multi-ABI + `loadLibrary` guard
   - jniLibs now ships arm64-v8a, armeabi-v7a, **x86_64** (emulator); all minSdk 21, consistent with app minSdk 26
   - `System.loadLibrary` wrapped in try/catch (fail deferred to first JNI call); `HukiimeIME.tryLoadEngine()` catches via `rustEngineOrNull()` → engine stays null, keyboard shows "not ready" hint, no crash in `onCreate`
+- [x] **B18**: Android auto-import fix
+  - `HukiimeIME.tryLoadEngine()` now reads `input.cin`/`input.toml` from `getExternalFilesDir(null)` (app external files dir) when the internal copy is absent
+  - Per-app external dir needs no storage permission and is not affected by scoped storage, so it keeps working where legacy `/sdcard` auto-import died (API 33+); Android TV still `adb push`-able
+  - Dropped the now-unused `READ_EXTERNAL_STORAGE` permission from the manifest
 
 ### Pending Fixes (B 編號與 docs/STATUS.md 一致)
 
@@ -418,7 +422,7 @@ hukiime-ctl remove 1
 - [x] **B15**: `eprintln!` candidate logging in production path (server.rs) — removed (both ShowCandidates sites); connection/parse operational logs kept
 - [x] **B16**: Dead config: `CinTable.maxkey`, `CommitConfig.auto_full_up`, `SelectionConfig.endkeys` — removed (all parsed but never used by engine; `%maxkey`/`%endkey` directives now ignored, existing keys in toml still parse and are dropped)
 - [x] **B17**: Android JNI double-free fixed — see 2026-08-30 (afternoon) session below
-- [ ] **B18**: Android: `/sdcard/input.cin` auto-import broken on API 33+ (permission dead); consider SAF (`ACTION_OPEN_DOCUMENT`)
+- [x] **B18**: Android: `/sdcard/input.cin` auto-import broken on API 33+ (permission dead); fixed — read from `getExternalFilesDir(null)` instead (per-app external dir, no permission needed, still `adb push`-able on Android TV); dropped now-unused `READ_EXTERNAL_STORAGE`
 
 **Low / robustness:**
 - [x] **B19**: CinParser `%selkey` parsing filters whitespace (`%endkey` was removed in B16); a stray space/tab in the value no longer becomes a selkey

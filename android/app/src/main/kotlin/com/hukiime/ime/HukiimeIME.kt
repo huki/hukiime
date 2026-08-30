@@ -33,12 +33,19 @@ class HukiimeIME : InputMethodService() {
     private fun tryLoadEngine() {
         val cinFile = File(filesDir, "input.cin")
         if (!cinFile.exists()) {
-            // Auto-import from /sdcard/ (useful on Android TV where file picker is unavailable)
-            val sdCin = File("/sdcard/input.cin")
-            if (sdCin.exists()) {
-                sdCin.copyTo(cinFile, overwrite = true)
-                val sdToml = File("/sdcard/input.toml")
-                if (sdToml.exists()) sdToml.copyTo(File(filesDir, "input.toml"), overwrite = true)
+            // Auto-import from the app's external files dir.
+            // On Android TV (no file picker) adb-push the files here:
+            //   /sdcard/Android/data/com.hukiime.ime/files/input.cin
+            // This per-app dir needs no storage permission on any API level,
+            // so it keeps working where the legacy /sdcard auto-import died (API 33+).
+            val extDir = getExternalFilesDir(null)
+            if (extDir != null) {
+                val extCin = File(extDir, "input.cin")
+                if (extCin.exists()) {
+                    extCin.copyTo(cinFile, overwrite = true)
+                    val extToml = File(extDir, "input.toml")
+                    if (extToml.exists()) extToml.copyTo(File(filesDir, "input.toml"), overwrite = true)
+                }
             }
         }
         if (!cinFile.exists()) return
