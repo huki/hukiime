@@ -351,12 +351,6 @@ fn process_message(msg: ClientMessage, state: &Arc<Mutex<ServerState>>) -> Vec<S
                 }
                 ImeOutput::UpdatePreedit(text) => vec![ServerMessage::Preedit { text }],
                 ImeOutput::ShowCandidates(candidates) => {
-                    eprintln!(
-                        "candidates: {}",
-                        candidates.iter().enumerate()
-                            .map(|(i, c)| format!("{}:{}", i, c))
-                            .collect::<Vec<_>>().join("  ")
-                    );
                     let preedit_text = state.slots[cur].engine.preedit();
                     state.all_candidates = candidates;
                     state.candidate_page = 0;
@@ -377,12 +371,6 @@ fn process_message(msg: ClientMessage, state: &Arc<Mutex<ServerState>>) -> Vec<S
                             msgs.push(ServerMessage::Preedit { text: t });
                         }
                         ImeOutput::ShowCandidates(c) => {
-                            eprintln!(
-                                "candidates: {}",
-                                c.iter().enumerate()
-                                    .map(|(i, s)| format!("{}:{}", i, s))
-                                    .collect::<Vec<_>>().join("  ")
-                            );
                             let preedit_text = state.slots[cur].engine.preedit();
                             state.all_candidates = c;
                             let page = page_candidates(&state.all_candidates, 0);
