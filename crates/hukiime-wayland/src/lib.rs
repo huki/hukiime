@@ -808,7 +808,9 @@ impl Dispatch<zwp_input_method_keyboard_grab_v2::ZwpInputMethodKeyboardGrabV2, (
                     if send_to_daemon {
                         state.pending.push((serial, ClientMessage::KeyEvent {
                             key: ch,
-                            modifiers: Modifiers { ctrl: false, shift: false, alt: false },
+                            // Carry the real shift state: the daemon's PIME branch
+                            // (Shift+printable → commit literal) relies on it.
+                            modifiers: Modifiers { ctrl: false, shift: effective_shift, alt: false },
                         }));
                     } else {
                         state.forwarded_keys.insert(key);

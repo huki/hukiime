@@ -80,8 +80,10 @@ impl SwitchingManager {
 
     /// A lone Shift tap (no other character) counts as the toggle key.
     fn is_shift_only(key: char) -> bool {
-        // The adapter sends '\x00' as sentinel for a lone Shift tap
-        key == '\x00'
+        // Adapters send '\x00' as sentinel for a lone Shift tap, but a printable
+        // character is never a toggle even if it arrives with the shift modifier
+        // (Shift+letter/symbol = literal commit per gcin/xcin/PIME convention).
+        key.is_ascii_control()
     }
 }
 
@@ -138,5 +140,21 @@ mod tests {
             SwitchResult::Switched
         );
         assert!(m.chinese_mode);
+    }
+
+    /// A printable character carrying the shift modifier (Shift+A) is a literal
+    /// commit per the gcin/xcin/PIME convention — it must not toggle the mode.
+    #[test]
+    fn shift_printable_does_not_toggle() {
+        let mut m = manager(false);
+        assert!(!m.chinese_mode, "start in English");
+        assert_eq!(
+            m.handle(&ClientMessage::KeyEvent {
+                key: 'a',
+                modifiers: crate::Modifiers { ctrl: false, shift: true, alt: false },
+            }),
+            SwitchResult::Passthrough
+        );
+        assert!(!m.chinese_mode, "Shift+a must not toggle");
     }
 }

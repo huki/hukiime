@@ -268,7 +268,29 @@ fn process_message(msg: ClientMessage, state: &Arc<Mutex<ServerState>>) -> Vec<S
 
     // Chinese mode
     match msg {
-        ClientMessage::KeyEvent { key, .. } => {
+        ClientMessage::KeyEvent { key, modifiers } => {
+            // Shift + candidate key: select the candidate only when the selkey
+            // is actually in play (candidate window open and the key's slot is
+            // within range, page offset included). Otherwise Shift+printable
+            // commits the shifted literal and clears the in-progress buffer
+            // (Shift+[ → "{", Shift+A → "A") — standard gcin/xcin/PIME
+            // convention. (Shift+whitespace is NOT handled here: it stays on
+            // the control-key path below.) Unified 4-端 rule: adapters route
+            // shifted keys to the daemon instead of bypassing it via a
+            // virtual keyboard — see AGENTS.md「Key routing rules」.
+            if modifiers.shift && !key.is_ascii_control() && !key.is_whitespace() {
+                let selkeys = state.slots[cur].engine.selkeys().to_vec();
+                let space_is_index0 = state.slots[cur].engine.space_is_index0();
+                let selkey_active = selkeys.iter().position(|&k| k == key)
+                    .map(|i| state.candidate_page * PAGE_SIZE + abs_index(space_is_index0, i))
+                    .map_or(false, |abs_idx| abs_idx < state.all_candidates.len());
+                if !selkey_active {
+                    state.reset_composition();
+                    return vec![ServerMessage::Commit { text: key.to_string() }];
+                }
+                // Active selkey with candidates open: fall through to the
+                // normal selkey selection below.
+            }
             if state.candidate_page > 0 && !state.all_candidates.is_empty() {
                 let selkeys = state.slots[cur].engine.selkeys().to_vec();
                 let space_is_index0 = state.slots[cur].engine.space_is_index0();

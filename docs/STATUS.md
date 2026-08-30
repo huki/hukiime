@@ -25,7 +25,7 @@
 | B9 | 英文模式 commit 垂直 tab 字元 | [x] | catch-all 對 `is_ascii_control()` 回傳 `None` |
 | B10 | SetChineseMode 同值重送仍清 buffer | [x] | `switching.rs` 同值回 `Passthrough`（no-op）；加 3 個單測 |
 | B11 | selkey index 公式 ×4 處 | [x] | `sidecar::abs_index()`；Kotlin 端加鏡像註記 |
-| B12 | hukiime-socket 多餘依賴 | [ ] | |
+| B12 | hukiime-socket 多餘依賴 | [x] | `cin-parser` → `[dev-dependencies]`（僅測試用）；`libc` → `[target.'cfg(unix)'.dependencies]` |
 | B13 | load_slots 吞掉 toml 解析錯誤 | [ ] | |
 | B14 | hukiime-ctl 重複 add / remove 殘留 | [ ] | |
 | B15 | 生產路徑 eprintln! 候選日誌 | [ ] | |

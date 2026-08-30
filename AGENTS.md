@@ -378,6 +378,12 @@ hukiime-ctl remove 1
     because `zwp_input_popup_surface_v2` uses the text input cursor rectangle which is unreliable while Ctrl held
   - ModePopup::show() always destroy-recreates surface to force compositor to reposition
 
+### Completed ✓ (2026-08-29)
+- [x] Shift+text/digit/symbol: Shift+printable key commits the shifted literal even mid-composition / with candidates open (e.g. Shift+[ → `{`, Shift+A → `A`), clearing the in-progress buffer — standard gcin/xcin/PIME convention (not PIME-specific)
+  - Daemon side: `server.rs` Chinese-mode branch checks `modifiers.shift && !key.is_ascii_control() && !key.is_whitespace()` first, before candidate/selkey handling (whitespace stays in the control-key path)
+  - `switching.rs` `is_shift_only()` now checks `is_ascii_control()` instead of exact `'\x00'` match (printable chars never count as a lone-Shift toggle even with shift modifier); `switching.rs` unit test for Shift+A no longer toggles
+  - Adapters keep sending shifted symbols with `modifiers.shift: true` on the daemon path (GTK3 `im-hukiime.c` + Qt6 `hukiime_input_context.cpp` already did); Wayland adapter now carries `effective_shift` in the daemon-bound KeyEvent (was hardcoded `shift: false`)
+
 ### Pending Fixes (B 編號與 docs/STATUS.md 一致)
 
 **High priority:**
@@ -394,7 +400,7 @@ hukiime-ctl remove 1
 - [x] **B9**: English-mode `KeyEvent` catch-all now returns `None` for `is_ascii_control()` keys (e.g. vertical tab `\x0b`) instead of committing them as literal text
 - [x] **B10**: `SetChineseMode` with the same value is now a no-op (returns `Passthrough`) — no buffer clear, no `ModeChanged`
 - [x] **B11**: selkey index formula `space_is_index0 ? idx+1 : idx` duplicated in 4 places — extracted to `sidecar::abs_index()` + `SelectionConfig::abs_index()`; Kotlin side has mirror note
-- [ ] **B12**: `hukiime-socket` Cargo.toml: `cin-parser` dep unused, `libc` should be unix-only
+- [x] **B12**: `hukiime-socket` Cargo.toml: `cin-parser` dep moved to `[dev-dependencies]` (only tests use it); `libc` moved to `[target.'cfg(unix)'.dependencies]` (getuid path only)
 - [ ] **B13**: `load_slots` silently swallows engines.toml parse errors
 - [ ] **B14**: `hukiime-ctl`: duplicate `add` overwrites table files + appends duplicate entries; `remove` leaves files in tables dir
 - [ ] **B15**: `eprintln!` candidate logging in production path (server.rs)
