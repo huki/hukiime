@@ -410,7 +410,7 @@ hukiime-ctl remove 1
 **Low / robustness:**
 - [x] **B19**: CinParser `%selkey` parsing filters whitespace (`%endkey` was removed in B16); a stray space/tab in the value no longer becomes a selkey
 - [ ] **B20**: Multi-client: no active-client tracking; two focused apps share one global buffer — add `active_client_id` concept
-- [ ] **B21**: `config_dir()` falls back to `/tmp` when HOME missing — should error
+- [x] **B21**: `config_dir()` / `tables_dir()` now return `anyhow::Result<PathBuf>` and error when HOME is unset (was silently falling back to `/tmp`)
 - [x] **B22** (partial): ime-core unit tests — 16 tests covering B4 (selkey/root conflict in Composing), enter/delete/backspace, trait object
 - [ ] **B23**: Android: `System.loadLibrary` unguarded; only arm64-v8a built (add x86_64 for emulator)
 

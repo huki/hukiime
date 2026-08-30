@@ -167,13 +167,15 @@ pub struct EnginesConfig {
     pub engine: Vec<EngineEntry>,
 }
 
-pub fn config_dir() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-    PathBuf::from(home).join(".config").join("hukiime")
+pub fn config_dir() -> anyhow::Result<PathBuf> {
+    let home = std::env::var("HOME").map_err(|_| {
+        anyhow::anyhow!("HOME is not set; cannot locate ~/.config/hukiime (refusing to fall back to /tmp)")
+    })?;
+    Ok(PathBuf::from(home).join(".config").join("hukiime"))
 }
 
-pub fn tables_dir() -> PathBuf {
-    config_dir().join("tables")
+pub fn tables_dir() -> anyhow::Result<PathBuf> {
+    Ok(config_dir()?.join("tables"))
 }
 
 /// Directory where icon PNG files should be installed.
@@ -186,7 +188,7 @@ pub fn icons_dirs() -> Vec<PathBuf> {
 }
 
 pub fn load_engines() -> anyhow::Result<Option<EnginesConfig>> {
-    let path = config_dir().join("engines.toml");
+    let path = config_dir()?.join("engines.toml");
     if !path.exists() {
         return Ok(None);
     }
@@ -196,7 +198,7 @@ pub fn load_engines() -> anyhow::Result<Option<EnginesConfig>> {
 }
 
 pub fn save_engines(config: &EnginesConfig) -> anyhow::Result<()> {
-    let dir = config_dir();
+    let dir = config_dir()?;
     std::fs::create_dir_all(&dir)?;
     let path = dir.join("engines.toml");
     let content = toml::to_string(config).map_err(|e| anyhow::anyhow!("{e}"))?;

@@ -49,7 +49,7 @@ fn do_add(cin: PathBuf, toml: Option<PathBuf>) -> anyhow::Result<()> {
     let cin = cin.canonicalize().unwrap_or(cin);
     let toml = toml.map(|p| p.canonicalize().unwrap_or(p));
 
-    let tables_dir = sidecar::tables_dir();
+    let tables_dir = sidecar::tables_dir()?;
     std::fs::create_dir_all(&tables_dir)?;
 
     // Copy .cin into tables dir
