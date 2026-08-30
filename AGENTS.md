@@ -119,7 +119,7 @@ default_chinese = false
 
 ### Dayi 3-key Special Behaviors
 
-1. **Extended mode**: `=` key enters extended mode, selkeys stop intercepting
+1. **Extended mode**: `=` key enters extended mode (`selkeys` stay active as selectors)
 2. **Ambiguity**: candidates exist AND longer prefix exists → wait, Space confirms sequence
 3. **Implicit selection**: when candidate window open, pressing a root key auto-selects first candidate, that key starts next character
 4. **selkey/root conflict**: `'` is both selkey(index 1) and root key (號), selkey takes priority
@@ -382,6 +382,12 @@ hukiime-ctl remove 1
   - Daemon side: `server.rs` Chinese-mode branch checks `modifiers.shift && !key.is_ascii_control() && !key.is_whitespace()` first, before candidate/selkey handling (whitespace stays in the control-key path)
   - `switching.rs` `is_shift_only()` now checks `is_ascii_control()` instead of exact `'\x00'` match (printable chars never count as a lone-Shift toggle even with shift modifier); `switching.rs` unit test for Shift+A no longer toggles
   - Adapters keep sending shifted symbols with `modifiers.shift: true` on the daemon path (GTK3 `im-hukiime.c` + Qt6 `hukiime_input_context.cpp` already did); Wayland adapter now carries `effective_shift` in the daemon-bound KeyEvent (was hardcoded `shift: false`)
+
+### Completed ✓ (2026-08-30)
+- [x] **B24**: Extend-mode (`=`-led buffer) selkeys selected no candidates — `=1` → `[１,Ⅰ,〡,①,⑴,⒈,ⅰ]` then `'`/`[`/`]`/`-`/`\"` (and every `=`+digit variant like `=2`,`=3`,`=8`) returned **Reset and cleared the buffer**. Root cause: `TableEngine` had `!self.in_extend_mode()` gates in `handle_ambiguous()`/`handle_composing()` that forbade selkey selection when the buffer led with `mode_key`, then swallowed the key → `do_reset()`. `CandidateOpen` had no such gate (why `=11`+`'` worked but `=1`+`'` didn't — inconsistent).
+  - Fix (ime-core): removed both gates and the now-dead `in_extend_mode()`; selkey now selects whenever index is in range (all states); out-of-range selkey extends the buffer only if `is_valid_prefix` (B4 parity) else swallowed with buffer preserved — never Reset (was: `=1{` cleared buffer, now: buffer kept)
+  - Acceptable trade-off: `=``'` now commits 區 (selkey index 0) instead of resetting; `=--`+`'` commits ＿ (dayi3 table has no `=x{`/`=x}`/`=x_`-third-key entries, so no real entries sacrificed)
+  - ime-core tests 20/20 pass (18 prior + 2 new B24); full workspace build + tests green
 
 ### Pending Fixes (B 編號與 docs/STATUS.md 一致)
 

@@ -93,7 +93,7 @@ impl TableEngine {
         if key == ' ' {
             return self.handle_space_in_composing();
         }
-        if !self.in_extend_mode() && self.is_selkey(key) {
+        if self.is_selkey(key) {
             // Selkey/root conflict: if this key starts a valid longer entry,
             // let it form a longer key name (e.g. Dayi's ' = selkey AND 號
             // root); otherwise swallow it (no candidates yet, and a longer
@@ -152,18 +152,25 @@ impl TableEngine {
             self.state = State::CandidateOpen;
             return ImeOutput::ShowCandidates(self.candidates.clone());
         }
-        // Selkeys select a candidate when not in extend mode.
-        // If the computed index is out of range, fall through to buffer extension
-        // (handles the case where a selkey is also a valid continuation key).
-        if !self.in_extend_mode() && !self.candidates.is_empty() {
-            if let Some(idx) = self.selkey_index(key) {
+        // Selkeys select a candidate when one is in range. If the computed
+        // index is out of range, the selkey extends the buffer only when the
+        // extended sequence is valid (B4 parity: a selkey that cannot continue
+        // the sequence is swallowed and must never clear the buffer).
+        if let Some(idx) = self.selkey_index(key) {
+            if !self.candidates.is_empty() {
                 let actual = self.config.selection.abs_index(idx);
                 if actual < self.candidates.len() {
                     return self.select_candidate(actual);
                 }
             }
+            let mut extended = self.buffer.clone();
+            extended.push(key);
+            if self.table.trie.is_valid_prefix(&extended) {
+                self.buffer.push(key);
+                return self.evaluate();
+            }
+            return ImeOutput::None;
         }
-        // Root key or out-of-range selkey: extend the buffer
         self.buffer.push(key);
         self.state = State::Composing;
         self.evaluate()
@@ -277,14 +284,6 @@ impl TableEngine {
 
     fn is_mode_key(&self, key: char) -> bool {
         self.config.mode.mode_key == Some(key)
-    }
-
-    fn in_extend_mode(&self) -> bool {
-        self.config
-            .mode
-            .mode_key
-            .map(|mk| self.buffer.first() == Some(&mk))
-            .unwrap_or(false)
     }
 
     fn is_selkey(&self, key: char) -> bool {
@@ -578,6 +577,74 @@ ab 丁
         let out = e.process_key('\'');
         assert_eq!(out, ImeOutput::None, "unextendable selkey must be swallowed");
         assert_eq!(e.buffer(), &['a'], "buffer must stay 'a'");
+    }
+
+    /// B24: in extend mode (buffer led by mode_key `=`), a selkey must select
+    /// its candidate in an Ambiguous state instead of being swallowed and
+    /// clearing the buffer (old bug: `=1` then `'` → Reset, user saw the
+    /// buffer vanish). The table mirrors dayi3: `=x` has multiple candidates
+    /// AND a longer entry `=xy` exists, so `=x` is Ambiguous.
+    #[test]
+    fn test_extend_mode_ambiguous_selkey_selects() {
+        let cin = r#"%ename b24
+%cname B24
+%selkey '[]-\"{}_
+%keyname begin
+x 甲
+%keyname end
+%chardef begin
+=x 一
+=x 乙
+=xy 丙
+%chardef end
+"#;
+        let toml = include_str!("../tests/data/dayi3.toml"); // mode_key = "="
+        let table = parse_cin(cin).unwrap();
+        let config = parse_sidecar(toml).unwrap();
+        let mut e = TableEngine::new(table, config);
+
+        // '=' → no exact entry, longer exists → Composing
+        let out_eq = e.process_key('=');
+        assert!(matches!(out_eq, ImeOutput::UpdatePreedit(_)),
+                "'=' should be Composing, got {:?}", out_eq);
+        // 'x' → "=x" has 2 candidates AND longer "=xy" → Ambiguous
+        let out_x = e.process_key('x');
+        assert!(matches!(out_x, ImeOutput::ShowCandidates(_)),
+                "'x' should be Ambiguous (show candidates), got {:?}", out_x);
+        // selkey ' → abs_index 1 → "乙" (previously: Reset, buffer cleared)
+        let out = e.process_key('\'');
+        assert!(matches!(out, ImeOutput::Commit(ref t) if t == "乙"),
+                "'=' + 'x' + ' should commit 乙, got {:?}", out);
+    }
+
+    /// B24 companion: an out-of-range selkey in an Ambiguous extend-mode state
+    /// (index beyond the candidate count) must be swallowed — keep the buffer,
+    /// never Reset (old bug cleared the buffer here too).
+    #[test]
+    fn test_extend_mode_out_of_range_selkey_swallowed() {
+        let cin = r#"%ename b24b
+%cname B24b
+%selkey '[]-\"{}_
+%keyname begin
+x 甲
+%keyname end
+%chardef begin
+=x 一
+=x 乙
+=xy 丙
+%chardef end
+"#;
+        let toml = include_str!("../tests/data/dayi3.toml");
+        let table = parse_cin(cin).unwrap();
+        let config = parse_sidecar(toml).unwrap();
+        let mut e = TableEngine::new(table, config);
+        e.process_key('=');
+        e.process_key('x'); // Ambiguous, 2 candidates
+        // '{' = selkey index 7 → abs_index 8 > 2 candidates, and "=x{" is not a
+        //  valid prefix → swallow, buffer preserved (not Reset).
+        let out = e.process_key('{');
+        assert_eq!(out, ImeOutput::None, "out-of-range selkey must be swallowed");
+        assert_eq!(e.buffer(), &['=', 'x'], "buffer must be preserved");
     }
 
     /// B8: the '\x00' solo-modifier sentinel must be absorbed in every state and

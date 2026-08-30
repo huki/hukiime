@@ -1,6 +1,6 @@
 # 開發狀態追蹤
 
-更新時間：2026-08-28（架構審視 + bug 驗證完成）
+更新時間：2026-08-30（B24 extend-mode selkey 修復）
 
 > 完整 bug 說明與修復建議見 `AGENTS.md` 的「Pending Fixes」章節。
 > 此檔只記錄**進度**：`[ ]` 待做 / `[~]` 進行中 / `[x]` 完成 / `[!]` 擱置（附原因）
@@ -16,6 +16,7 @@
 | B4 | Composing 吞 selkey/root 衝突鍵 | [x] | `handle_composing` selkey 分支先用 `is_valid_prefix` 嘗試延長；ime-core 加 2 個單測（B4 場景 + selkey 無延長吞掉）；16/16 通過（**未 commit**） |
 | B5 | Qt6 Ctrl+Space 送 NUL 而非 SetChineseMode | [x] | Ctrl+Space 改送 `set_chinese_mode`；補 `mode_changed` 分支；候選首槽依 `space_is_index0` 顯示（␣ 或 selkey0）；C++ build 通過（**未 commit**）|
 | B6 | Wayland adapter 無 socket 重連 | [x] | `SocketClient` 加 `reconnect()`，write 失敗重連+retry；pending 迴圈 lazy connect；重連後依 Activate 重新同步 Config（**未 commit**）|
+| B24 | extend-mode（`=` 開頭）selkey 選不到候選 → 清空 buffer | [x] | `ime-core` 移除 `handle_ambiguous()`/`handle_composing()` 的 `!in_extend_mode()` 守門 + 死代碼 `in_extend_mode()`；out-of-range selkey 改「可延長才延長、否則吞掉（保留 buffer）」；`=1`/`=2`/`=3`/`=8`+`'`/`[`/`]`/`-`/`\"` 復選到候選；加 2 個單測；ime-core 20/20、workspace build+test 全綠 |
 
 ### 中優先
 | ID | 項目 | 狀態 | 備註 |
@@ -43,6 +44,7 @@
 | B23 | Android 多 ABI / loadLibrary 防錯 | [ ] | |
 
 ## 已完成（2026-08-30 session）
+- [x] B24 extend-mode（`=` 開頭）selkey 選不到候選 → 清空 buffer（`=1`/`=2`/`=3`/`=8` 等；`ime-core` 移除 `in_extend_mode()` 守門 + 死代碼，out-of-range selkey 吞掉保留 buffer；含實測 + 2 個單測）
 - [x] B14 `hukiime-ctl` 重複 `add` / `remove` 殘留（含實測：重複 add 被擋、外部 .cin 不受 remove 影響）
 
 ## 已完成（2026-08-28 session）
