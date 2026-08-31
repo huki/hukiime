@@ -2,12 +2,12 @@ use cin_parser::parse as parse_cin;
 use hukiime_socket::server::{run_server, EngineSlot, ServerState};
 use ime_core::TableEngine;
 use sidecar::{load_engines, parse as parse_sidecar};
-use std::{path::PathBuf, sync::{Arc, Mutex}};
+use std::{path::PathBuf, sync::Arc};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let slots = load_slots()?;
-    let state = Arc::new(Mutex::new(ServerState::new_multi(slots)));
+    let state = Arc::new(ServerState::new_multi(slots));
     run_server(state).await
 }
 
@@ -32,7 +32,7 @@ fn load_one_engine(cin_path: &PathBuf, toml_path: Option<&PathBuf>, icon: Option
     let ime_name = table.cname.clone().or_else(|| table.ename.clone()).unwrap_or_default();
     let switching_config = config.switching.clone();
     let ui_config = config.ui.clone();
-    let engine: Box<dyn ime_core::ImeEngine + Send> = Box::new(TableEngine::new(table, config));
+    let engine: Box<dyn ime_core::ImeEngine> = Box::new(TableEngine::new(table, config));
     Ok(EngineSlot::new(engine, switching_config, ui_config, ime_name, icon))
 }
 

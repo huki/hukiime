@@ -133,7 +133,7 @@ Any state + ESC → Idle
 
 ### Pagination
 
-- `ServerState` holds `all_candidates: Vec<String>` and `candidate_page: usize`
+- `ClientState` (per connection, B20) holds `all_candidates: Vec<String>` and `candidate_page: usize`
 - `PAGE_SIZE = 10`; `ShowCandidates` always sends current page slice only
 - On selkey press with `candidate_page > 0`, server intercepts and applies page offset:
   `abs_idx = candidate_page * PAGE_SIZE + rel_idx`
@@ -430,10 +430,30 @@ hukiime-ctl remove 1
 
 **Low / robustness:**
 - [x] **B19**: CinParser `%selkey` parsing filters whitespace (`%endkey` was removed in B16); a stray space/tab in the value no longer becomes a selkey
-- [ ] **B20**: Multi-client: no active-client tracking; two focused apps share one global buffer — add `active_client_id` concept
+- [x] **B20**: Multi-client: two apps (e.g. two GTK/QT windows) both connect and end up sharing ONE global `ServerState` (buffer + candidates + page + mode) — any app's `Activate`/reset wipes the other app's in-progress composition. Fixed 2026-08-31: **full per-client (per-connection) state** — `ServerState` is now a read-only shared engine template (`Arc<ServerState>` with `slots: Vec<EngineSlot>`); each socket connection gets its own `ClientState` (own `TableEngine` cloned via `ImeEngine::clone_box()`, own `SwitchingManager`/`all_candidates`/`candidate_page`/`current`). `NextEngine`/`GetStatus`/`GetEngines` are per-client. `ImeEngine` gained `Sync` (required for `Arc` across tasks) + `clone_box()`; `Clone` on `SidecarConfig`(+subconfigs)/`CinTable`/`TrieNode`. Server no longer needs `Mutex` (one task owns one client). 2 new server.rs tests (independent buffer across clients, per-client mode). Old investigation/refactor plan below is SUPERSEDED.
 - [x] **B21**: `config_dir()` / `tables_dir()` now return `anyhow::Result<PathBuf>` and error when HOME is unset (was silently falling back to `/tmp`)
 - [x] **B22** (partial): ime-core unit tests — 16 tests covering B4 (selkey/root conflict in Composing), enter/delete/backspace, trait object
 - [x] **B23**: Android multi-ABI + `loadLibrary` guard — see 2026-08-30 (afternoon) session
+
+### B20 Investigation (2026-08-31) — SUPERSEDED by the implementation in B20
+
+**Goal:** stop two apps sharing one global composition. Each connection gets its own state.
+
+**Adapter/connection model (verified):**
+- **GTK3** (`im-hukiime.c`): one socket per app process (`sockfd` per `HukiimeIMContext`); opens on `focus_in`, closes on `focus_out`+80ms debounce or finalize. Multiple GTK apps → **multiple concurrent daemon connections**.
+- **Qt6** (`hukiime_input_context.cpp`): one socket per app process (`m_sockfd` per `HukiimeInputContext`); opens on first message, closes only on destructor. Multiple Qt apps → **multiple concurrent connections**.
+- **Wayland** (`hukiime-wayland/src/lib.rs`): **one** persistent socket + **one** `zwp_input_method_v2` instance serves ALL apps sequentially (compositor routes focus to that single `im`); `state.active: bool` is a single global flag. To the daemon, Wayland is **always one client** — per-client = per-connection degenerates to one.
+
+**Conclusion:** the natural unit of per-client state = **one daemon socket connection**. This is true for all three adapters (Wayland just always has exactly one).
+
+**Refactor plan (server.rs):**
+- `ServerState` keeps **read-only engine definitions** (table/config/selkeys) as a shared template `slots: Vec<EngineDef>` + no global `current`/`all_candidates`/`candidate_page`.
+- New `ClientState` (per connection): its own `TableEngine` + `SwitchingManager` + `all_candidates` + `candidate_page` + `current` (engine index) + (optional) `chinese_mode`. Constructed by cloning the shared definition for the chosen engine.
+- `handle_client` gets a `ClientState` (not shared `Arc`) created at connect time; `process_message(msg, client: &mut ClientState)`.
+- `ClientMessage::NextEngine`/`GetStatus`/`GetEngines` become per-client (each app can be on a different engine).
+- `Clone` needed on: `SidecarConfig` (+`ModeConfig`/`SelectionConfig`/`CommitConfig`), `CinTable`, `TrieNode` — all recursive clone, no trait bound (`Send` still holds).
+
+**Out of scope for now:** per-client `chinese_mode` global sync (two apps can independently be zh/en — desirable, not a bug).
 
 ### Architecture Quick-Reference
 
@@ -456,12 +476,13 @@ sidecar (TOML schema) ──┼→ ime-core (ImeEngine trait + TableEngine state
 Key code locations:
 | Topic | Location |
 |---|---|
-| State machine enum + evaluate() quad-split | `crates/ime-core/src/lib.rs:36,205` |
-| Ambiguous selection (selkey/root conflict) | `crates/ime-core/src/lib.rs:116-160` |
-| `CommitAndCompose` (implicit select) | `crates/ime-core/src/lib.rs:7` (def), `:192` (trigger) |
-| process_message main state machine | `crates/hukiime-socket/src/server.rs:127` |
-| Pagination interception (page>0 selkey) | `crates/hukiime-socket/src/server.rs:261-281` |
-| NextEngine cycle | `crates/hukiime-socket/src/server.rs:152-198` |
+| State machine enum + evaluate() quad-split | `crates/ime-core/src/lib.rs:40,205` |
+| Ambiguous selection (selkey/root conflict) | `crates/ime-core/src/lib.rs:116-190` |
+| `CommitAndCompose` (implicit select) | `crates/ime-core/src/lib.rs:14` (def), evaluate (trigger) |
+| Per-client state (B20) | `crates/hukiime-socket/src/server.rs:57` (ClientState), `:45` (clone_slot) |
+| process_message main state machine (per-client) | `crates/hukiime-socket/src/server.rs:160` |
+| Pagination interception (page>0 selkey) | `crates/hukiime-socket/src/server.rs:316` |
+| NextEngine cycle (per-client) | `crates/hukiime-socket/src/server.rs:184` |
 | Shift-tap NUL sentinel | `crates/hukiime-socket/src/switching.rs:78` |
 | Wayland key routing (14 branches) | `crates/hukiime-wayland/src/lib.rs:630-805` |
 | Sticky routing (forwarded_keys) | `crates/hukiime-wayland/src/lib.rs:556,692-702` |

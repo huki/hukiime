@@ -18,7 +18,7 @@ pub enum ImeOutput {
 
 /// All IME engines implement this trait.
 /// The Wayland layer only knows this interface and does not care about the underlying engine.
-pub trait ImeEngine: Send {
+pub trait ImeEngine: Send + Sync {
     /// Process one key press and return what the UI should do
     fn process_key(&mut self, key: char) -> ImeOutput;
     fn candidates(&self) -> &[String];
@@ -28,6 +28,10 @@ pub trait ImeEngine: Send {
     fn reset(&mut self);
     fn selkeys(&self) -> &[char];
     fn space_is_index0(&self) -> bool;
+    /// Clone this engine into a fresh owned instance (B20: per-connection state).
+    /// A newly-cloned engine starts in the Idle state (empty buffer) so each
+    /// client connection gets its own independent composition.
+    fn clone_box(&self) -> Box<dyn ImeEngine>;
 }
 
 // ── TableEngine: handles all .cin-based input methods ────────
@@ -307,6 +311,14 @@ impl TableEngine {
 }
 
 impl ImeEngine for TableEngine {
+    fn clone_box(&self) -> Box<dyn ImeEngine> {
+        // Clone from the underlying table/config rather than the whole engine:
+        // the resulting engine is guaranteed to start in the Idle state so each
+        // per-client connection owns an independent composition (B20).
+        let cloned = TableEngine::new(self.table.clone(), self.config.clone());
+        Box::new(cloned)
+    }
+
     fn process_key(&mut self, key: char) -> ImeOutput {
         // The adapter sends '\x00' as a solo-modifier tap sentinel (Shift mode toggle).
         // It must be absorbed in every state, never pushed into the buffer (B8) —

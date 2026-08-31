@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 /// IME behavior configuration (corresponds to a .toml sidecar file)
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct SidecarConfig {
     pub mode: ModeConfig,
@@ -62,7 +62,7 @@ pub enum ToggleKey {
 }
 
 /// Mode key configuration
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct ModeConfig {
     /// Key that enters extended mode, e.g. "=". None means no extended mode.
@@ -70,7 +70,7 @@ pub struct ModeConfig {
 }
 
 /// Selection key configuration
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct SelectionConfig {
     /// Selection key list, index 0 = first selection key.
@@ -95,7 +95,7 @@ pub fn abs_index(space_is_index0: bool, selkey_idx: usize) -> usize {
 }
 
 /// Commit behavior configuration
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct CommitConfig {
     /// Auto-commit when there is only one candidate and no longer prefix

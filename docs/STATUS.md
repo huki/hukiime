@@ -1,6 +1,6 @@
 # 開發狀態追蹤
 
-更新時間：2026-08-30（B25 修復 `=--` Ambiguous selkey 續接衝突）
+更新時間：2026-08-31（B20 per-client 狀態）
 
 > 完整 bug 說明與修復建議見 `AGENTS.md` 的「Pending Fixes」章節。
 > 此檔只記錄**進度**：`[ ]` 待做 / `[~]` 進行中 / `[x]` 完成 / `[!]` 擱置（附原因）
@@ -39,7 +39,7 @@
 | ID | 項目 | 狀態 | 備註 |
 |---|---|---|---|
 | B19 | %selkey 解析未過濾空白 | [x] | `rest.chars().filter(!is_whitespace)`；加 1 個單測（`%endkey` 已於 B16 移除，不適用） |
-| B20 | 無 active-client 追蹤 | [ ] | 多 client 架構 |
+| B20 | 無 active-client 追蹤 | [x] | 完整 per-client（per-connection）狀態：`ServerState`→唯讀共享模板，每連線獨立 `ClientState`（buffer/候選/分頁/模式/引擎）；`ImeEngine` 加 `Sync`+`clone_box()`；`Clone` on `SidecarConfig`/`CinTable`/`TrieNode`；移除 `Mutex`；2 個 server.rs 單測 + workspace 全綠 |
 | B21 | config_dir() fallback /tmp | [x] | `config_dir()`/`tables_dir()` 改回 `anyhow::Result`；HOME 未設時明確報錯（不再靜默 fallback /tmp） |
 | B22 | ime-core 無單測 | [x] (partial) | 16 個單測已補（B4 場景 + enter/delete/backspace/trait object）|
 | B23 | Android 多 ABI / loadLibrary 防錯 | [x] | 補建 x86_64（模擬器）+ 重編 arm64-v8a/armeabi-v7a（minSdk 26→21 一致化），jniLibs 三 ABI 齊備；`loadLibrary` try/catch 延遲失敗 + `HukiimeIME` 以 `rustEngineOrNull` 包住 JNI 呼叫，.so 缺失不再 onCreate 崩潰 |
@@ -51,6 +51,9 @@
 
 ## 已完成（2026-08-30 session, 下午 2）
 - [x] B25 `=--` 打不出（Ambiguous selkey 選字優先 → 改續接優先，與 B4 一致；含實測推導 + 2 個單測）
+
+## 已完成（2026-08-31 session）
+- [x] B20 per-client（per-connection）狀態：`ServerState` 改為唯讀共享模板，每條 socket 連線獨立 `ClientState`（buffer/候選/分頁/模式/引擎）；`ImeEngine` 加 `Sync`+`clone_box()`，`SidecarConfig`/`CinTable`/`TrieNode` 加 `Clone`；server 移除 `Mutex`（一 task 一 client）；2 個 server.rs 單測（跨 client buffer 獨立 + 跨 client 模式獨立）；workspace build+test 全綠
 
 ## 已完成（2026-08-30 session）
 - [x] B24 extend-mode（`=` 開頭）selkey 選不到候選 → 清空 buffer（`=1`/`=2`/`=3`/`=8` 等；`ime-core` 移除 `in_extend_mode()` 守門 + 死代碼，out-of-range selkey 吞掉保留 buffer；含實測 + 2 個單測）

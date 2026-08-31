@@ -6,7 +6,7 @@
 ///   3. Chardef: key sequence → candidate characters (same sequence may appear
 ///      multiple times to provide multiple candidates)
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct CinTable {
     /// English name (%ename)
     pub ename: Option<String>,
@@ -24,7 +24,7 @@ pub struct CinTable {
 }
 
 /// Trie node; each node represents the prefix of a key sequence.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct TrieNode {
     /// Children: next key character → child TrieNode
     pub children: std::collections::HashMap<char, TrieNode>,

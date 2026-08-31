@@ -15,7 +15,7 @@ static FREED: std::sync::LazyLock<Mutex<HashSet<usize>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashSet::new()));
 
 struct AndroidEngine {
-    engine: Box<dyn ImeEngine + Send>,
+    engine: Box<dyn ImeEngine>,
     default_chinese: bool,
 }
 
@@ -54,7 +54,7 @@ pub extern "C" fn Java_com_hukiime_ime_RustEngine_create(
     }
 
     let default_chinese = config.switching.default_chinese;
-    let engine: Box<dyn ImeEngine + Send> = Box::new(TableEngine::new(table, config));
+    let engine: Box<dyn ImeEngine> = Box::new(TableEngine::new(table, config));
     Box::into_raw(Box::new(AndroidEngine { engine, default_chinese })) as jlong
 }
 

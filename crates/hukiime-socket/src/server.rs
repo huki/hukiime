@@ -2,12 +2,14 @@ use crate::switching::{SwitchResult, SwitchingManager};
 use crate::{ClientMessage, EngineInfo, ServerMessage};
 use ime_core::{ImeEngine, ImeOutput};
 use sidecar::{abs_index, CandidateLayout, SwitchingConfig, UiConfig};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+/// Read-only engine definition shared by all client connections (B20):
+/// one live engine instance per client, cloned from this template.
 pub struct EngineSlot {
-    pub engine: Box<dyn ImeEngine + Send>,
-    pub switching: SwitchingManager,
+    pub engine: Box<dyn ImeEngine>,
+    pub switching_config: SwitchingConfig,
     pub ui: UiConfig,
     pub ime_name: String,
     pub icon: Option<String>,
@@ -15,26 +17,55 @@ pub struct EngineSlot {
 
 impl EngineSlot {
     pub fn new(
-        engine: Box<dyn ImeEngine + Send>,
+        engine: Box<dyn ImeEngine>,
         switching_config: SwitchingConfig,
         ui: UiConfig,
         ime_name: String,
         icon: Option<String>,
     ) -> Self {
-        Self { engine, switching: SwitchingManager::new(switching_config), ui, ime_name, icon }
+        Self { engine, switching_config, ui, ime_name, icon }
     }
 }
 
+/// Shared across all client connections: the loaded engine definitions
+/// (read-only; each connection clones the active engine for its own use).
 pub struct ServerState {
     pub slots: Vec<EngineSlot>,
-    pub current: usize,
-    pub candidate_page: usize,
-    pub all_candidates: Vec<String>,
 }
 
 impl ServerState {
     pub fn new_multi(slots: Vec<EngineSlot>) -> Self {
-        Self { slots, current: 0, candidate_page: 0, all_candidates: Vec::new() }
+        Self { slots }
+    }
+}
+
+/// Clone one shared engine slot into a fresh live instance for a new
+/// client connection (B20). The engine is rebuilt from its table/config
+/// so it starts in the Idle state; config/ui/metadata are cheap clones.
+fn clone_slot(slot: &EngineSlot) -> EngineSlot {
+    EngineSlot {
+        engine: slot.engine.clone_box(),
+        switching_config: slot.switching_config.clone(),
+        ui: slot.ui.clone(),
+        ime_name: slot.ime_name.clone(),
+        icon: slot.icon.clone(),
+    }
+}
+
+/// Per-connection state (B20): each socket client owns its own composition
+/// buffer, candidate list, page, zh/en mode, and active engine index.
+pub struct ClientState {
+    pub slots: Vec<EngineSlot>,
+    pub current: usize,
+    pub switching: SwitchingManager,
+    pub candidate_page: usize,
+    pub all_candidates: Vec<String>,
+}
+
+impl ClientState {
+    pub fn new(slots: Vec<EngineSlot>) -> Self {
+        let switching = SwitchingManager::new(slots[0].switching_config.clone());
+        Self { slots, current: 0, switching, candidate_page: 0, all_candidates: Vec::new() }
     }
 
     /// Clear the engine buffer and all pagination state.
@@ -43,20 +74,10 @@ impl ServerState {
         self.all_candidates.clear();
         self.candidate_page = 0;
     }
-
-    /// Convenience constructor for a single-engine setup.
-    pub fn new(
-        engine: Box<dyn ImeEngine + Send>,
-        switching_config: SwitchingConfig,
-        ui: UiConfig,
-        ime_name: String,
-    ) -> Self {
-        Self::new_multi(vec![EngineSlot::new(engine, switching_config, ui, ime_name, None)])
-    }
 }
 
 #[cfg(unix)]
-pub async fn run_server(state: Arc<Mutex<ServerState>>) -> anyhow::Result<()> {
+pub async fn run_server(state: Arc<ServerState>) -> anyhow::Result<()> {
     use crate::socket_path;
     use tokio::net::UnixListener;
     let path = socket_path();
@@ -77,7 +98,7 @@ pub async fn run_server(state: Arc<Mutex<ServerState>>) -> anyhow::Result<()> {
 }
 
 #[cfg(windows)]
-pub async fn run_server(state: Arc<Mutex<ServerState>>) -> anyhow::Result<()> {
+pub async fn run_server(state: Arc<ServerState>) -> anyhow::Result<()> {
     use tokio::net::TcpListener;
     let addr = format!("127.0.0.1:{}", crate::PORT);
     let listener = TcpListener::bind(&addr).await?;
@@ -93,13 +114,16 @@ pub async fn run_server(state: Arc<Mutex<ServerState>>) -> anyhow::Result<()> {
     }
 }
 
-async fn handle_client<S>(stream: S, state: Arc<Mutex<ServerState>>) -> anyhow::Result<()>
+async fn handle_client<S>(stream: S, shared: Arc<ServerState>) -> anyhow::Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
 {
     let (reader, mut writer) = tokio::io::split(stream);
     let mut lines = BufReader::new(reader).lines();
     eprintln!("client connected");
+    // B20: each connection gets its own state; the shared server state only
+    // supplies the read-only engine definitions (cloned per client).
+    let mut client = ClientState::new(shared.slots.iter().map(clone_slot).collect());
     while let Some(line) = lines.next_line().await? {
         let msg: ClientMessage = match serde_json::from_str(&line) {
             Ok(m) => m,
@@ -109,7 +133,7 @@ where
                 continue;
             }
         };
-        let responses = process_message(msg, &state);
+        let responses = process_message(msg, &mut client);
         for response in responses {
             if matches!(response, ServerMessage::None) {
                 continue;
@@ -131,13 +155,14 @@ fn page_candidates(all: &[String], page: usize) -> Vec<String> {
     all.iter().skip(start).take(PAGE_SIZE).cloned().collect()
 }
 
-fn process_message(msg: ClientMessage, state: &Arc<Mutex<ServerState>>) -> Vec<ServerMessage> {
-    // GetStatus: lock briefly, no mode change
+// state: per-connection state; each client's buffer/candidates/mode are
+// fully independent (B20). No locking needed — one task owns one client.
+fn process_message(msg: ClientMessage, state: &mut ClientState) -> Vec<ServerMessage> {
+    // GetStatus: report this client's own mode/engine
     if msg == ClientMessage::GetStatus {
-        let state = state.lock().unwrap();
         let cur = state.current;
         return vec![ServerMessage::Status {
-            chinese: state.slots[cur].switching.chinese_mode,
+            chinese: state.switching.chinese_mode,
             engine_index: cur,
             ime_name: state.slots[cur].ime_name.clone(),
             icon: state.slots[cur].icon.clone(),
@@ -146,7 +171,6 @@ fn process_message(msg: ClientMessage, state: &Arc<Mutex<ServerState>>) -> Vec<S
 
     // GetEngines: return list of all loaded engines
     if msg == ClientMessage::GetEngines {
-        let state = state.lock().unwrap();
         let engines = state.slots.iter().enumerate().map(|(i, s)| EngineInfo {
             index: i,
             ime_name: s.ime_name.clone(),
@@ -156,11 +180,10 @@ fn process_message(msg: ClientMessage, state: &Arc<Mutex<ServerState>>) -> Vec<S
         return vec![ServerMessage::EngineList { engines }];
     }
 
-    // NextEngine: cycle EN → Engine[0] ZH → Engine[1] ZH → … → EN
+    // NextEngine: cycle EN → Engine[0] ZH → Engine[1] ZH → … → EN (per client)
     if msg == ClientMessage::NextEngine {
-        let mut state = state.lock().unwrap();
         let cur = state.current;
-        let chinese = state.slots[cur].switching.chinese_mode;
+        let chinese = state.switching.chinese_mode;
 
         // Commit any in-progress buffer before switching
         let raw_buffer: String = state.slots[cur].engine.buffer().iter().collect();
@@ -178,7 +201,7 @@ fn process_message(msg: ClientMessage, state: &Arc<Mutex<ServerState>>) -> Vec<S
         };
 
         state.current = next_idx;
-        state.slots[next_idx].switching.chinese_mode = next_chinese;
+        state.switching.chinese_mode = next_chinese;
         state.slots[next_idx].engine.reset();
 
         let config_msg = ServerMessage::Config {
@@ -202,14 +225,13 @@ fn process_message(msg: ClientMessage, state: &Arc<Mutex<ServerState>>) -> Vec<S
         return msgs;
     }
 
-    let mut state = state.lock().unwrap();
     let cur = state.current;
 
-    let switch_result = state.slots[cur].switching.handle(&msg);
+    let switch_result = state.switching.handle(&msg);
     if switch_result == SwitchResult::Switched {
         let raw_buffer: String = state.slots[cur].engine.buffer().iter().collect();
         state.reset_composition();
-        let mode_changed = ServerMessage::ModeChanged { chinese: state.slots[cur].switching.chinese_mode };
+        let mode_changed = ServerMessage::ModeChanged { chinese: state.switching.chinese_mode };
         if !raw_buffer.is_empty() {
             return vec![ServerMessage::Commit { text: raw_buffer }, mode_changed];
         }
@@ -222,7 +244,7 @@ fn process_message(msg: ClientMessage, state: &Arc<Mutex<ServerState>>) -> Vec<S
             state.reset_composition();
             return vec![
                 ServerMessage::Reset,
-                ServerMessage::ModeChanged { chinese: state.slots[cur].switching.chinese_mode },
+                ServerMessage::ModeChanged { chinese: state.switching.chinese_mode },
                 ServerMessage::Config {
                     selkeys: state.slots[cur].engine.selkeys().to_vec(),
                     space_is_index0: state.slots[cur].engine.space_is_index0(),
@@ -239,7 +261,7 @@ fn process_message(msg: ClientMessage, state: &Arc<Mutex<ServerState>>) -> Vec<S
     }
 
     // English mode
-    if !state.slots[cur].switching.chinese_mode {
+    if !state.switching.chinese_mode {
         if let ClientMessage::KeyEvent { key, modifiers } = msg {
             return match key {
                 '\x00' => vec![ServerMessage::None],
@@ -433,5 +455,95 @@ fn process_message(msg: ClientMessage, state: &Arc<Mutex<ServerState>>) -> Vec<S
         ClientMessage::GetStatus => vec![ServerMessage::None],         // handled at top
         ClientMessage::NextEngine => vec![ServerMessage::None],        // handled at top
         ClientMessage::GetEngines => vec![ServerMessage::None],        // handled at top
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cin_parser::parse as parse_cin;
+    use ime_core::TableEngine;
+    use sidecar::parse as parse_sidecar;
+
+    /// Build one shared (template) slot from a small test table.
+    fn template_slot() -> EngineSlot {
+        let cin = "\
+%ename b20test
+%cname B20
+%selkey '[]-\\\"{}_
+%keyname begin
+a 甲
+m 母
+%keyname end
+%chardef begin
+m 乙
+a' 丁
+%chardef end
+";
+        let toml = "[switching]\nstyle = \"standalone\"\ntoggle_key = \"shift\"\ndefault_chinese = false\n[selection]\nspace_is_index0 = true\n";
+        let table = parse_cin(cin).unwrap();
+        let config = parse_sidecar(toml).unwrap();
+        let mut switching = SwitchingConfig::default();
+        switching.default_chinese = false;
+        EngineSlot::new(
+            Box::new(TableEngine::new(table, config)),
+            switching,
+            UiConfig::default(),
+            "B20".to_string(),
+            None,
+        )
+    }
+
+    /// Fresh per-connection state from the shared template (same path as
+    /// handle_client).
+    fn new_client() -> ClientState {
+        ClientState::new(vec![clone_slot(&template_slot())])
+    }
+
+    /// B20 core: one client's in-progress composition must survive another
+    /// client's Activate/reset. Old global ServerState wiped both.
+    #[test]
+    fn b20_client_a_buffer_survives_client_b_activate() {
+        let mut a = new_client();
+        let mut b = new_client();
+        a.switching.chinese_mode = true;
+
+        // a: start composing 'a' (Composing, no candidates yet)
+        let out = process_message(ClientMessage::KeyEvent { key: 'a', modifiers: Default::default() }, &mut a);
+        assert!(out.iter().any(|m| matches!(m, ServerMessage::Preedit { .. })), "a should be composing: {out:?}");
+
+        // b: Activate (focus gained) resets b — and must NOT touch a
+        process_message(ClientMessage::Activate, &mut b);
+        assert!(b.slots[0].engine.buffer().is_empty());
+
+        assert_eq!(a.slots[0].engine.buffer(), &['a'], "a's buffer must be intact after b's Activate");
+
+        // a can still finish the composition: ' is a selkey + valid extension → 丁
+        let out = process_message(ClientMessage::KeyEvent { key: '\'', modifiers: Default::default() }, &mut a);
+        assert!(out.iter().any(|m| matches!(m, ServerMessage::Commit { ref text } if text == "丁")), "a should commit 丁: {out:?}");
+        assert!(b.slots[0].engine.buffer().is_empty(), "b stays idle");
+    }
+
+    /// B20: per-client zh/en mode. Switching b to Chinese must not flip a,
+    /// and a (still English) commits literals while b composes.
+    #[test]
+    fn b20_mode_is_per_client() {
+        let mut a = new_client();
+        let mut b = new_client();
+        assert!(!a.switching.chinese_mode);
+        assert!(!b.switching.chinese_mode);
+
+        let out = process_message(ClientMessage::SetChineseMode { chinese: true }, &mut b);
+        assert!(out.iter().any(|m| matches!(m, ServerMessage::ModeChanged { chinese: true })), "{out:?}");
+        assert!(b.switching.chinese_mode);
+        assert!(!a.switching.chinese_mode, "a's mode must be unaffected by b's toggle");
+
+        // Same key 'a', different outcomes per client
+        let out_a = process_message(ClientMessage::KeyEvent { key: 'a', modifiers: Default::default() }, &mut a);
+        assert!(out_a.iter().any(|m| matches!(m, ServerMessage::Commit { ref text } if text == "a")), "English a commits literal: {out_a:?}");
+
+        let out_b = process_message(ClientMessage::KeyEvent { key: 'a', modifiers: Default::default() }, &mut b);
+        assert!(out_b.iter().any(|m| matches!(m, ServerMessage::Preedit { .. })), "Chinese a composes: {out_b:?}");
+        assert_eq!(b.slots[0].engine.buffer(), &['a']);
     }
 }
