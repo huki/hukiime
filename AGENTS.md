@@ -503,7 +503,6 @@ Key code locations:
 - [ ] xkbcommon integration (currently hardcoded US keyboard layout)
 - [ ] GTK3 candidate window follows cursor
 - [ ] XIM server support (for Wine/XWayland apps)
-- [ ] Android: build automation (cargo-ndk in Gradle, auto-copy .so)
 - [ ] Android: handle .cin/.toml reload without restarting IME
 - [ ] 繁轉簡輸出模式 (Traditional→Simplified conversion on commit; char lookup table from OpenCC dict; toggle in UI; shared in ime-core)
 
@@ -581,8 +580,7 @@ Key code locations:
 ### Android-specific notes
 25. Build: `cd android && export JAVA_HOME="/usr/lib/jvm/java-21-openjdk-amd64" && ./gradlew assembleDebug`
 26. Requires `openjdk-21-jdk-headless` (JRE alone lacks `javac`)
-27. Rust .so must be pre-built: `cargo ndk -t arm64-v8a build --release -p hukiime-android`
-    then copy to `android/app/src/main/jniLibs/arm64-v8a/libhukiime_android.so`
+27. Rust .so is built **automatically**: `./gradlew buildRustLibs` runs `cargo ndk` for all ABIs (arm64-v8a, armeabi-v7a, x86_64) and copies into `android/app/src/main/jniLibs/`; `assembleDebug` depends on it. It skips a rebuild when no `crates/**` source file is newer than the installed `.so` (cargo stays the source of truth). The `cargo-ndk` binary runs as a `cargo` subcommand (`cargo ndk …`), not a standalone `ndk`
 28. `.cin` and `.toml` are NOT bundled — user imports via SetupActivity into `filesDir`
 29. `KEY_MODE_TOGGLE = '\x00' (nul), not space — avoids conflict with space bar
 30. Candidate selkey in Android is page-aware: page * 10 + relIdx, direct commit (bypasses engine)
