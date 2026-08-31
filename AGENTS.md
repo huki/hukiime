@@ -404,6 +404,13 @@ hukiime-ctl remove 1
   - Per-app external dir needs no storage permission and is not affected by scoped storage, so it keeps working where legacy `/sdcard` auto-import died (API 33+); Android TV still `adb push`-able
   - Dropped the now-unused `READ_EXTERNAL_STORAGE` permission from the manifest
 
+### Completed ✓ (2026-08-31, 2)
+- [x] **B26**: Android `=-` (physical keyboard) completely broken — with candidates open, `handleKey` intercepted every selkey as a page-aware commit pick before the key ever reached the engine. `=` (Ambiguous, 1 candidate `區`) + `-` (selkey index 3 → abs 4) → out-of-range → `handleCandidateSelect` no-ops → key swallowed; `=-` unreachable (touch path affected too). Root cause: the adapter's selection interception had **no extension check** — the daemon's B4/B25 parity was engine-side only, and the Kotlin layer bypassed the engine.
+  - Fix (ime-core): `ImeEngine::can_extend(key)` — buffer-only, stateless, mirrors the `is_valid_prefix` checks in `handle_composing`/`handle_ambiguous`; `TableEngine` impl + trait doc.
+  - Fix (Kotlin): `handleKey` intercept condition is now `candidates.isNotEmpty() && !eng.canExtend(key)` — any key that continues a valid entry goes to the engine (extension wins over selection); JNI `canExtend` + `RustEngine.canExtend()`
+  - ime-core tests 24/24 (adds 2 `can_extend` cases: Ambiguous + Composing); full workspace build + tests green
+- [x] **B27**: Android page>0 selkey/root hijacked by candidate commit — same root cause and same fix as B26: at page>0 `abs = page*10+idx` is always in range, so the old interception committed the wrong (stale-page) candidate (B3-class bug) and blocked starting a new sequence. The `canExtend` guard now lets any extendable key reach the engine in every state; only true selection picks commit.
+
 ### Pending Fixes (B 編號與 docs/STATUS.md 一致)
 
 **High priority:**

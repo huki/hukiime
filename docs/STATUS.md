@@ -1,6 +1,6 @@
 # 開發狀態追蹤
 
-更新時間：2026-08-31（B20 per-client 狀態）
+更新時間：2026-08-31（B26/B27 Android selkey 延長劫持）
 
 > 完整 bug 說明與修復建議見 `AGENTS.md` 的「Pending Fixes」章節。
 > 此檔只記錄**進度**：`[ ]` 待做 / `[~]` 進行中 / `[x]` 完成 / `[!]` 擱置（附原因）
@@ -18,6 +18,8 @@
 | B6 | Wayland adapter 無 socket 重連 | [x] | `SocketClient` 加 `reconnect()`，write 失敗重連+retry；pending 迴圈 lazy connect；重連後依 Activate 重新同步 Config（**未 commit**）|
 | B24 | extend-mode（`=` 開頭）selkey 選不到候選 → 清空 buffer | [x] | `ime-core` 移除 `handle_ambiguous()`/`handle_composing()` 的 `!in_extend_mode()` 守門 + 死代碼 `in_extend_mode()`；out-of-range selkey 改「可延長才延長、否則吞掉（保留 buffer）」；`=1`/`=2`/`=3`/`=8`+`'`/`[`/`]`/`-`/`\"` 復選到候選；加 2 個單測；ime-core 20/20、workspace build+test 全綠 |
 | B25 | `=--` 打不出 — Ambiguous 的 selkey 優先「選字」而非「續接」 | [x] | `=-`（10 候選）按第二個 `-`（selkey 3→abs 4）落在 10 候選內→選字送出第 5 候選，無法續接 `=--`。`handle_ambiguous()` 把 selkey 選字放在續接前，與 `handle_composing()`（B4 續接優先）相反。修法：改「先續接、無效才選字、皆無則吞掉保留 buffer」，與 B4 一致；`=-`+`-`→延長到 `=--`、`=-`+`'` 仍選字不回歸；加 2 個單測；ime-core 22/22、workspace build+test 全綠 |
+| B26 | Android `=-`（實體鍵盤）完全失效 | [x] | `HukiimeIME.handleKey` 只要 `candidates` 非空就對 selkey 做 page-aware commit 攔截、鍵送不到 engine：`=`（候選 `[區]`）+`-`（selkey 3→abs 4）越界→被吞，`=-` 永遠進不去。修法：`ImeEngine` 新增 `can_extend(key)`（buffer-only、無狀態變更，鏡像 handle_composing/handle_ambiguous 的 `is_valid_prefix` 檢查）；Kotlin 攔截條件改 `candidates.isNotEmpty() && !eng.canExtend(key)`，可延長鍵一律交還 engine；加 JNI `canExtend` + `RustEngine.canExtend` + 2 個 ime-core 單測；ime-core 24/24、workspace 全綠（觸控鍵同路徑一併修復）|
+| B27 | Android page>0 時 root/selkey 被候選 commit 劫持、無法開新序列 | [x] | 與 B26 同根因：B26 的 `canExtend` 檢查同時覆蓋 page>0 場景——page>0 時 `abs=page*10+idx` 必然落進候選範圍（B3 的錯 commit 劫持），現在任何可延長鍵在 page>0 也會先送 engine 延長/開新序列，只剩真正的選字鍵才 commit |
 
 ### 中優先
 | ID | 項目 | 狀態 | 備註 |
@@ -51,6 +53,9 @@
 
 ## 已完成（2026-08-30 session, 下午 2）
 - [x] B25 `=--` 打不出（Ambiguous selkey 選字優先 → 改續接優先，與 B4 一致；含實測推導 + 2 個單測）
+
+## 已完成（2026-08-31 session, 2）
+- [x] B26 Android `=-`（實體鍵盤）失效 + B27 page>0 selkey/root 被候選 commit 劫持（同根因同修復：`handleKey` selkey 攔截前先用 `eng.canExtend(key)` 判定；可延長鍵交還 engine；`ImeEngine::can_extend()` + JNI `canExtend` + Kotlin `RustEngine.canExtend` + 2 個 ime-core 單測；ime-core 24/24、workspace build+test 全綠；觸控鍵同路徑一併修復）
 
 ## 已完成（2026-08-31 session）
 - [x] B20 per-client（per-connection）狀態：`ServerState` 改為唯讀共享模板，每條 socket 連線獨立 `ClientState`（buffer/候選/分頁/模式/引擎）；`ImeEngine` 加 `Sync`+`clone_box()`，`SidecarConfig`/`CinTable`/`TrieNode` 加 `Clone`；server 移除 `Mutex`（一 task 一 client）；2 個 server.rs 單測（跨 client buffer 獨立 + 跨 client 模式獨立）；workspace build+test 全綠

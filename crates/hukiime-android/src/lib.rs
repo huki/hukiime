@@ -165,6 +165,21 @@ pub extern "C" fn Java_com_hukiime_ime_RustEngine_destroyNative(
     unsafe { drop(Box::from_raw(key as *mut AndroidEngine)) };
 }
 
+#[no_mangle]
+pub extern "C" fn Java_com_hukiime_ime_RustEngine_canExtend(
+    _env: JNIEnv,
+    _: JClass,
+    ptr: jlong,
+    key: jchar,
+) -> u8 {
+    if ptr == 0 {
+        return 0;
+    }
+    let w = unsafe { &*(ptr as *const AndroidEngine) };
+    let ch = char::from_u32(key as u32).unwrap_or('\0');
+    w.engine.can_extend(ch) as u8
+}
+
 fn output_to_json(output: &ImeOutput) -> String {
     match output {
         ImeOutput::Commit(text) => {

@@ -45,6 +45,9 @@ class RustEngine(cinContent: String, tomlContent: String) : AutoCloseable {
 
     fun defaultChinese(): Boolean = defaultChinese(ptr) != 0.toByte()
 
+    /** Whether `key` extends the current buffer into a valid entry (B26/B27). */
+    fun canExtend(key: Char): Boolean = canExtend(ptr, key) != 0.toByte()
+
     private fun parseOutput(json: String): EngineOutput {
         return try {
             val obj = JSONObject(json)
@@ -76,6 +79,7 @@ class RustEngine(cinContent: String, tomlContent: String) : AutoCloseable {
     private external fun getSelkeys(ptr: Long): String?
     private external fun spaceIsIndex0(ptr: Long): Byte
     private external fun defaultChinese(ptr: Long): Byte
+    private external fun canExtend(ptr: Long, key: Char): Byte
 
     companion object {
         // static external：Cleaner 執行緒與 close() 都經此釋放，

@@ -28,6 +28,12 @@ pub trait ImeEngine: Send + Sync {
     fn reset(&mut self);
     fn selkeys(&self) -> &[char];
     fn space_is_index0(&self) -> bool;
+    /// Whether this key would extend the current buffer into a valid entry
+    /// prefix (both Composing and Ambiguous). Pagination-aware adapters
+    /// (daemon page>0 interception, Android candidate strip) consult this
+    /// BEFORE treating the key as a candidate-selection pick — extension must
+    /// win over selection in every state (B4/B25 parity, B26/B27).
+    fn can_extend(&self, key: char) -> bool;
     /// Clone this engine into a fresh owned instance (B20: per-connection state).
     /// A newly-cloned engine starts in the Idle state (empty buffer) so each
     /// client connection gets its own independent composition.
@@ -352,6 +358,12 @@ impl ImeEngine for TableEngine {
 
     fn space_is_index0(&self) -> bool {
         self.config.selection.space_is_index0
+    }
+
+    fn can_extend(&self, key: char) -> bool {
+        let mut extended = self.buffer().to_vec();
+        extended.push(key);
+        self.table.trie.is_valid_prefix(&extended)
     }
 
     fn reset(&mut self) {
@@ -750,6 +762,43 @@ x 甲
             out
         );
         assert!(e.buffer().is_empty(), "buffer must be cleared after commit");
+    }
+
+    /// B26: can_extend() is the single source of truth for "does this key
+    /// continue a valid entry" used by pagination-aware adapters before they
+    /// treat a key as a candidate pick. It mirrors the extension checks in
+    /// handle_composing / handle_ambiguous (buffer-only, no state change).
+    #[test]
+    fn test_can_extend_ambiguous() {
+        let mut e = make_engine();
+        e.process_key('='); // `=` has 區 + longer entries → Ambiguous
+        assert!(e.can_extend('-'), "'=-' must extend");
+        assert!(e.can_extend('\''), "'=' must extend");
+        assert!(e.can_extend('a'), "'=a' must extend ('a' is a root in dayi3)");
+        assert!(!e.can_extend('Q'), "'=Q' is not a valid prefix (no uppercase roots)");
+    }
+
+    /// B26 companion: can_extend in Composing (valid longer prefix, no
+    /// candidates yet) — the B4 scenario verified through the shared helper.
+    #[test]
+    fn test_can_extend_composing() {
+        let cin = r#"%ename b26
+%cname B26
+%selkey '[]-\"{}_
+%keyname begin
+a 甲
+%keyname end
+%chardef begin
+a' 丁
+%chardef end
+"#;
+        let toml = include_str!("../tests/data/dayi3.toml");
+        let table = parse_cin(cin).unwrap();
+        let config = parse_sidecar(toml).unwrap();
+        let mut e = TableEngine::new(table, config);
+        e.process_key('a'); // Composing (a' exists, no candidates yet)
+        assert!(e.can_extend('\''), "selkey ' after 'a' extends (a' entry)");
+        assert!(!e.can_extend('b'), "'ab' is not a valid prefix");
     }
 
     /// B8: the '\x00' solo-modifier sentinel must be absorbed in every state and

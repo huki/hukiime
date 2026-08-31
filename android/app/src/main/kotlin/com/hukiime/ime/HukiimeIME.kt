@@ -214,9 +214,11 @@ class HukiimeIME : InputMethodService() {
             return
         }
 
-        // If candidates are showing, check if key is a selkey and commit page-aware
+        // B26/B27: a key that extends the buffer into a valid entry must go
+        // to the engine (extension wins over selection, parity with daemon);
+        // otherwise, with candidates showing, treat selkey as a page-aware pick.
         val allCandidates = eng.candidates()
-        if (allCandidates.isNotEmpty()) {
+        if (allCandidates.isNotEmpty() && !eng.canExtend(key)) {
             val page = keyboardView?.candidatePage() ?: 0
             val absIdx = resolveSelkey(eng, key, page)
             if (absIdx != null) {
