@@ -445,7 +445,8 @@ hukiime-ctl remove 1
 ### Completed ✓ (2026-09-01, 5)
 - [x] **B33**: Qt6 候選視窗 — 單行 QLabel 固定螢幕下方中央 → **直向候選列表 + 跟隨游標定位**
   - `showCandidates(const QStringList &candidates)` — 每候選一列 `QFrame`（selkey 標籤 + 候選字）；slot 顯示仍遵守 `space_is_index0`（slot 0 = ␣）；深底淺字、圓角、`Qt::Popup`
-  - 跟隨游標：Qt IM module 沒有 `set_cursor_location`（GTK 有），新 `cursorAnchorGlobal()` 由聚焦 `QWidget` 幾何推導錨點（`mapToGlobal(0, height)`），無 widget 時 fallback 主螢幕中央下方；視窗優先在游標下方、越界翻上、clamp 到 `availableGeometry`
+  - 跟隨游標：`cursorAnchorGlobal()` 呼叫 `QWidget::inputMethodQuery(Qt::ImCursorRectangle)`（public virtual，`QLineEdit`/`QTextEdit` 等均覆寫回傳真實游標矩形、widget 座標系）後 `mapToGlobal`；無 widget 時 fallback 主螢幕中央下方；視窗優先在游標下方、越界翻上、clamp 到 `availableGeometry`
+  - 踩坑：初版用 `mapToGlobal(0, height)` 錨在 widget 左下角 → 候選永遠落在**行首**而不跟游標（Wayland 路徑正常，因 compositor 用 `set_cursor_rectangle` 定位）；改 `inputMethodQuery` 後修正
   - `handleResponse` 的 show_candidates 解析改為收集 raw 候選 `QStringList`（標籤邏輯移到 view 端）；視窗每次更新重建 layout
   - 驗證：`cmake --build build` 綠；`QT_IM_MODULE=hukiime QT_PLUGIN_PATH=<dir>/platforminputcontexts 結構` + 最小 Qt6 線編輯 app 實測直向列表 + 游標定位正確（qterminal 同路徑）
   - Pitfall（實測踩過）：`QT_PLUGIN_PATH` 要指到「包含 `platforminputcontexts/` 子目錄」的上層目錄（Qt plugin 搜尋路徑是 `QT_PLUGIN_PATH + /platforminputcontexts/`），直接指平鋪目錄會**靜默**落回系統目錄的舊 .so

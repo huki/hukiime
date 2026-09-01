@@ -114,14 +114,20 @@ QString HukiimeInputContext::sendMessage(const QString &json)
 
 QPoint HukiimeInputContext::cursorAnchorGlobal()
 {
-    // Anchor at the text cursor. Qt IM modules have no set_cursor_location
-    // equivalent, so derive it from the focused widget's geometry (cursor is
-    // normally inside the widget's text area; using the widget rect keeps the
-    // window near the input line). Fallback: primary screen bottom-center.
+    // 向聚焦目標發出 Qt 標準的 IM 查詢（InputMethodQueryEvent），
+    // QLineEdit 等會回覆真實的文字游標矩形（widget 座標系）。
     if (m_focusObject) {
         QWidget *w = qobject_cast<QWidget *>(m_focusObject);
         if (w && w->isVisible()) {
-            return w->mapToGlobal(QPoint(0, w->height()));
+            // QWidget::inputMethodQuery is public virtual; QLineEdit/QTextEdit/
+            // QAbstractSpinBox all override it and return the live cursor rect
+            // in widget-local coordinates.
+            QVariant v = w->inputMethodQuery(Qt::ImCursorRectangle);
+            if (v.isValid()) {
+                QRect rc = v.toRect();
+                if (!rc.isNull())
+                    return w->mapToGlobal(QPoint(rc.left(), rc.bottom() + 2));
+            }
         }
     }
     QScreen *screen = QGuiApplication::primaryScreen();
