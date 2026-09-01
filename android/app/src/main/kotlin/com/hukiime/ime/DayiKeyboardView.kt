@@ -33,7 +33,6 @@ class DayiKeyboardView(
     private var keyLabels: Map<Char, String> = emptyMap()
     private var imeName: String = ""
     private var symPage = false
-    private var symAutoSwitchedToEn = false
 
     private enum class ShiftState { OFF, ONCE, LOCK }
     private var shiftState = ShiftState.OFF
@@ -359,19 +358,7 @@ class DayiKeyboardView(
                     if (touchDownX in x..(x + keyWidth)) {
                         when (key.char) {
                             KEY_SYM -> {
-                                if (!symPage) {
-                                    if (chineseMode) {
-                                        symAutoSwitchedToEn = true
-                                        onKey(KEY_MODE_TOGGLE)
-                                    }
-                                    symPage = true
-                                } else {
-                                    symPage = false
-                                    if (symAutoSwitchedToEn) {
-                                        symAutoSwitchedToEn = false
-                                        onKey(KEY_MODE_TOGGLE)
-                                    }
-                                }
+                                symPage = !symPage
                                 invalidate()
                             }
                             KEY_SHIFT -> {

@@ -25,6 +25,7 @@
 | B29 | 中文模式：≥11 候選翻到第二頁後按 `=`+字母/數字/符號，無 `=X` 延伸（`=` 被吞）| [x] | 根因：該單字（如 `x`，12 候選）處於 **Ambiguous**，`handle_ambiguous` 漏 mode-key 隱含選字分支——`=`（非 selkey）落到 buffer-push → `x=`無效 entry → `do_reset()` 吞鍵，`=1`/`=a` 無法輸入；`handle_candidate_open` 早已有此分支而 `handle_ambiguous` 沒有。修法：在 `handle_ambiguous` selkey 分支前補 mode-key 隱含選字（commit 第 1 候選 + 開新 buffer 續接），與 `handle_candidate_open` 一致；Android（JNI）與 daemon 共用此 engine 一併修復；加 1 個單測 `test_ambiguous_mode_key_implicit_selection`（`x` 12 候選 → `=` 回 `CommitAndCompose`、buffer=`['=']`）；ime-core 25/25、workspace build+test 全綠 |
 
 | B30 | `==`/`===` 候選視窗只出現「區」而非該字真實候選 | [x] | 根因：B29 的 mode-key 隱含選字分支僅以 `!candidates.is_empty()` 觸發、缺延長檢查——`=` 處於 Ambiguous（候選 區 + 更長 `==`）時再按 `=` 走了「commit 區＋再開新 `=`」路徑，而非延長到 `==`（10 候選 ┼＝＝…）。修法：B29 guard 加 `&& !can_extend(key)`——mode key 本身是有效延長時不選字、交給正常 buffer-push 延長；`handle_candidate_open` 不动（該狀態 `can_extend` 恆 false、加 guard 為 no-op）；加 1 個單測 `test_mode_key_extends_same_word`（`=`→`==`→`===` 各回 10 真實候選、非 區）；ime-core 26/26、workspace build+test 全綠、clippy 僅剩既有 collapsible_if |
+| B31 | Android 觸控符號頁按 `=` 無法 extend（進頁即被自動切英文） | [x] | 根因：進符號頁（1/2 鈕）會先觸發中/EN toggle→`chinese_mode` 變 false→符號頁上所有鍵走英文路徑、`=` 直接 commit。修法：`DayiKeyboardView` 移除 `symAutoSwitchedToEn` 欄位、KEY_SYM 改純 `symPage = !symPage`，`chinese_mode` 保持不變；shifted 符號（`!` `@` 等）仍經 `shiftedSymbols` 路徑直接 commit；實體鍵盤不受影響 |
 
 ### 中優先
 | ID | 項目 | 狀態 | 備註 |
@@ -61,6 +62,9 @@
 
 ## 已完成（2026-08-31 session, 2）
 - [x] B26 Android `=-`（實體鍵盤）失效 + B27 page>0 selkey/root 被候選 commit 劫持（同根因同修復：`handleKey` selkey 攔截前先用 `eng.canExtend(key)` 判定；可延長鍵交還 engine；`ImeEngine::can_extend()` + JNI `canExtend` + Kotlin `RustEngine.canExtend` + 2 個 ime-core 單測；ime-core 24/24、workspace build+test 全綠；觸控鍵同路徑一併修復）
+
+## 已完成（2026-09-01 session, 2）
+- [x] B31 Android 觸控鍵盤符號頁按 `=` 無法進入 extend（被自動切成英文）：`DayiKeyboardView` 移除 `symAutoSwitchedToEn`，KEY_SYM 改純 toggle，`chinese_mode` 保持不變
 
 ## 已完成（2026-09-01 session）
 - [x] B28 `hukiimed` 熱重載：`ServerState` 熱換引擎庫（`install`/`snapshot`/version）+ `ClientState::reload()` 依版本自同步（保留本端 zh/en + engine index、先 commit 剩餘 buffer）+ 主動推 `commit`/`engine_changed`/`config` 不斷線；`hukiimed.rs` `watch_config`（1s polling，mtime+len，零新依賴）→ reload 失敗保留舊 bank；`socket_path()` 加 `HUKIIME_SOCKET` 覆寫。3 個 server.rs 新單測；workspace build+test 全綠；隔離 daemon 實測通過

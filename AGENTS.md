@@ -418,6 +418,12 @@ hukiime-ctl remove 1
   - `RustEngine`: new `rebuild(cin, toml): Boolean` external + companion `rebuildNative`
    - Tests: 2 unit tests in `hukiime-android` (cin overrides applied + engine commits; malformed chardef rejected); ime-core/workspace green; Kotlin compileDebugKotlin + buildRustLibs (3 ABI) green
 
+### Completed ✓ (2026-09-01, 2)
+- [x] **B31**: Android 觸控鍵盤「1/2 符號頁」原本會自動把 `chinese_mode` 切成英文（`symAutoSwitchedToEn`），導致符號頁上的 `=`（Dayi 擴充鍵）被當成英文直接 commit，無法進入 engine 的 extend 邏輯
+  - Fix (Kotlin): `DayiKeyboardView.kt` 移除 `symAutoSwitchedToEn` 欄位 + KEY_SYM 的 mode-toggle 邏輯；改為純 `symPage = !symPage` 切換
+  - 效果：中文模式按 1/2 → 進符號頁且 `chinese_mode` 不變；符號頁按 `=` → 進 engine extend（候選 區 ′ ”…）；符號頁按 `!` `@` 等 shifted 符號 → 直接 commit（`shiftedSymbols` 路徑不變）
+  - 實體鍵盤不受影響（原本就正常）
+
 ### Completed ✓ (2026-09-01)
 - [x] **B28**: `hukiimed` hot reload — editing `engines.toml` or any referenced `.cin`/`.toml` now live-reloads **without restarting the daemon**, replacing the old "restart required" Known Issue #3
   - `hukiime-socket::ServerState` became hot-reloadable: engine bank sits in an `RwLock<Option<Vec<EngineSlot>>>` with a monotonically-bumping `AtomicU64` version; `install(slots)` swaps the bank atomically (readers always see a complete set), `snapshot()`/`defaults()` give per-client copies
