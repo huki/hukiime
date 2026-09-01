@@ -22,6 +22,28 @@ HukiimeInputContext::HukiimeInputContext()
 {
     // selkeys will be set from Config message on Activate
     m_selkeys = "'[]-\\\"{}_ ";
+    m_shift_timer = new QTimer(this);
+    m_shift_timer->setSingleShot(true);
+    connect(m_shift_timer, &QTimer::timeout, this, &HukiimeInputContext::on_shift_timer);
+}
+
+void HukiimeInputContext::send_shift_sentinel()
+{
+    qDebug() << "[hukiime] shift sentinel sent (mode toggle)";
+    handleResponse(sendMessage(
+        "{\"type\":\"key_event\",\"key\":\"\\u0000\","
+        "\"modifiers\":{\"ctrl\":false,\"shift\":true,\"alt\":false}}"));
+}
+
+void HukiimeInputContext::on_shift_timer()
+{
+    // Fallback for the case where the Shift *release* event is dropped (the
+    // known "first Shift after focus" bug): the 350ms elapsed with no other key
+    // pressed and still no release → treat it as a lone tap.
+    if (m_tap_pending && !m_sent_after_arm) {
+        m_tap_pending = false;
+        send_shift_sentinel();
+    }
 }
 
 HukiimeInputContext::~HukiimeInputContext()
@@ -267,17 +289,37 @@ bool HukiimeInputContext::filterEvent(const QEvent *event)
     bool is_shift = (key == Qt::Key_Shift);
 
     if (is_shift) {
-        if (pressed) { m_shift_pending = true; }
-        else if (m_shift_pending) {
-            m_shift_pending = false;
-            handleResponse(sendMessage(
-                "{\"type\":\"key_event\",\"key\":\"\\u0000\","
-                "\"modifiers\":{\"ctrl\":false,\"shift\":true,\"alt\":false}}"));
-            return true;
+        if (ctrl || alt) return false; // Ctrl+Shift / Alt+Shift → combo, no toggle
+        if (pressed) {
+            // Start a potential lone-Shift tap. It becomes a real tap only if
+            // the *release* arrives with no other key pressed in between.
+            m_tap_pending = true;
+            m_sent_after_arm = false;
+            m_shift_timer->start(350);
+            qDebug() << "[hukiime] shift press (arm)";
+        } else {
+            if (m_tap_pending) {
+                m_tap_pending = false;
+                m_shift_timer->stop();
+                if (!m_sent_after_arm) {
+                    // No other key in between → genuine lone tap → toggle mode
+                    send_shift_sentinel();
+                } else {
+                    qDebug() << "[hukiime] shift combo release, no toggle";
+                }
+                return true;
+            }
         }
         return false;
     }
-    if (!is_shift) m_shift_pending = false;
+    if (m_tap_pending && pressed && !m_sent_after_arm) {
+        // A real key was pressed while Shift was held → this was a combo (e.g.
+        // Shift+A typing 'A'), NOT a lone tap. Cancel: the later Shift release
+        // must not toggle.
+        qDebug() << "[hukiime] shift combo detected, cancel sentinel";
+        m_sent_after_arm = true;
+        m_shift_timer->stop();
+    }
     if (!pressed) return false;
     // Ctrl+Space → toggle Chinese mode (send SetChineseMode, not a NUL sentinel)
     if (ctrl && key == Qt::Key_Space) {

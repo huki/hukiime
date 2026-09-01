@@ -1,6 +1,6 @@
 # 開發狀態追蹤
 
-更新時間：2026-09-01（hukiimed 熱重載 B28 / Ambiguous `=`+延伸 B29 / `==`/`===` 候選 B30）
+更新時間：2026-09-01（hukiimed 熱重載 B28 / Ambiguous `=`+延伸 B29 / `==`/`===` 候選 B30 / Qt6 Shift 偵測 B32）
 
 > 完整 bug 說明與修復建議見 `AGENTS.md` 的「Pending Fixes」章節。
 > 此檔只記錄**進度**：`[ ]` 待做 / `[~]` 進行中 / `[x]` 完成 / `[!]` 擱置（附原因）
@@ -26,6 +26,7 @@
 
 | B30 | `==`/`===` 候選視窗只出現「區」而非該字真實候選 | [x] | 根因：B29 的 mode-key 隱含選字分支僅以 `!candidates.is_empty()` 觸發、缺延長檢查——`=` 處於 Ambiguous（候選 區 + 更長 `==`）時再按 `=` 走了「commit 區＋再開新 `=`」路徑，而非延長到 `==`（10 候選 ┼＝＝…）。修法：B29 guard 加 `&& !can_extend(key)`——mode key 本身是有效延長時不選字、交給正常 buffer-push 延長；`handle_candidate_open` 不动（該狀態 `can_extend` 恆 false、加 guard 為 no-op）；加 1 個單測 `test_mode_key_extends_same_word`（`=`→`==`→`===` 各回 10 真實候選、非 區）；ime-core 26/26、workspace build+test 全綠、clippy 僅剩既有 collapsible_if |
 | B31 | Android 觸控符號頁按 `=` 無法 extend（進頁即被自動切英文） | [x] | 根因：進符號頁（1/2 鈕）會先觸發中/EN toggle→`chinese_mode` 變 false→符號頁上所有鍵走英文路徑、`=` 直接 commit。修法：`DayiKeyboardView` 移除 `symAutoSwitchedToEn` 欄位、KEY_SYM 改純 `symPage = !symPage`，`chinese_mode` 保持不變；shifted 符號（`!` `@` 等）仍經 `shiftedSymbols` 路徑直接 commit；實體鍵盤不受影響 |
+| B32 | Qt6 Shift 偵測：① 聚焦後第一次 Shift release 被丟、不切 mode（Known Issue #5）；② combo（Shift+A×N）release 被誤判成單獨 Shift 而多切一次 | [x] | `HukiimeInputContext` 加 `QTimer`(350ms) + `m_tap_pending`/`m_sent_after_arm`：press 時 arm，任一非 Shift 鍵 press → 判 combo 並關 timer，release 一律清 `m_tap_pending`、僅 combo 未觸發才送 sentinel，timer 到期兜底 release 缺席；release/timer 共用守門不雙送；C++ build 綠 + qterminal 實測（單獨 tap 切、combo 不切）|
 
 ### 中優先
 | ID | 項目 | 狀態 | 備註 |
@@ -70,6 +71,9 @@
 - [x] B28 `hukiimed` 熱重載：`ServerState` 熱換引擎庫（`install`/`snapshot`/version）+ `ClientState::reload()` 依版本自同步（保留本端 zh/en + engine index、先 commit 剩餘 buffer）+ 主動推 `commit`/`engine_changed`/`config` 不斷線；`hukiimed.rs` `watch_config`（1s polling，mtime+len，零新依賴）→ reload 失敗保留舊 bank；`socket_path()` 加 `HUKIIME_SOCKET` 覆寫。3 個 server.rs 新單測；workspace build+test 全綠；隔離 daemon 實測通過
 - [x] B29 中文模式 Ambiguous 狀態 `=`+字母/數字/符號 → `=X` 延伸被打斷（`=` 被吞）：`handle_ambiguous` 補 mode-key 隱含選字分支（與 `handle_candidate_open` 一致）；Android（JNI 共用 engine）與 daemon 一併修復；1 個 ime-core 新單測；ime-core 25/25、workspace build+test 全綠
 - [x] B30 `==`/`===` 候選視窗只出現「區」而非該字真實候選：B29 guard 補 `&& !can_extend(key)`，mode key 有效延長時不選字、改走 buffer-push；Android + daemon 共用 engine 一併修復；1 個 ime-core 新單測；ime-core 26/26、workspace build+test 全綠
+
+## 已完成（2026-09-01 session, 3）
+- [x] B32 Qt6 實體鍵盤 Shift 偵測：修 Known Issue #5（聚焦後第一下 Shift 不切 mode）+ combo 誤觸發（Shift+A×N 放開多切一次）。`HukiimeInputContext` 引入 `QTimer`（350ms）+ `m_tap_pending`/`m_sent_after_arm`：press arm、非 Shift 鍵 press 判 combo 關 timer、release 一律清 pending 且僅 combo 未觸發才送 sentinel、timer 兜底 release 缺席；C++ build 綠 + qterminal 實測（單獨 tap 切 mode、combo 不切），Rust workspace build + test 全綠
 
 ## 已完成（2026-08-31 session）
 - [x] B20 per-client（per-connection）狀態：`ServerState` 改為唯讀共享模板，每條 socket 連線獨立 `ClientState`（buffer/候選/分頁/模式/引擎）；`ImeEngine` 加 `Sync`+`clone_box()`，`SidecarConfig`/`CinTable`/`TrieNode` 加 `Clone`；server 移除 `Mutex`（一 task 一 client）；2 個 server.rs 單測（跨 client buffer 獨立 + 跨 client 模式獨立）；workspace build+test 全綠

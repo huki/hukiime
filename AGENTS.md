@@ -440,7 +440,21 @@ hukiime-ctl remove 1
 - [x] **B30**: `==` / `===` candidate windows only ever show `區` — pressing `=` again from an Ambiguous `=` committed 區 (B29's implicit-selection) instead of extending the same word to `==` (10 cands: ┼ ＝… × ÷) / `===` (10 cands: η θ…). Shared engine bug (Android + desktop).
   - Root cause: B29's mode-key branch in `handle_ambiguous` fired on `is_mode_key && !candidates.is_empty()` with **no extension check**, so typing `=` `=` hit the new-word path (commit 區, restart `=`) instead of the buffer-push path (`==`).
   - Fix (ime-core): B29 guard gains `&& !self.can_extend(key)` — only implicit-select-then-compose when the mode key is NOT a valid continuation of the current buffer; otherwise it falls through to the normal buffer-push and extends. `handle_candidate_open` left untouched (in CandidateOpen `can_extend` is always false, so a guard there would be a no-op).
-  - Verified: `cargo test -p ime-core` 26/26 (1 new test `test_mode_key_extends_same_word` — `=`→`==`→`===` each shows 10 real candidates, not 區); workspace green; clippy clean (only pre-existing `collapsible_if` remains)
+   - Verified: `cargo test -p ime-core` 26/26 (1 new test `test_mode_key_extends_same_word` — `=`→`==`→`===` each shows 10 real candidates, not 區); workspace green; clippy clean (only pre-existing `collapsible_if` remains)
+
+### Completed ✓ (2026-09-01, 3)
+- [x] **B32**: Qt6 實體鍵盤 Shift 偵測 — 修正兩件事：(1) Known Issue #5「聚焦後第一次 Shift 不切 mode」；(2) combo 誤觸發（按住 Shift 連按字母再放開，release 被誤判成「單獨 Shift」而多切一次 mode）
+  - Root cause (1): 原邏輯依賴 Shift **release** 事件抵達才送 NUL sentinel；Qt 聚焦後第一下 Shift 的 release 事件常不到達（或 `m_shift_pending` 未在 press 時正確設定），故 toggle 失效，需先按任意鍵初始化 IM 才恢復
+  - Root cause (2): combo（Shift+A×N）途中只清 `m_shift_armed` 但 `m_tap_pending` 未重置，Shift release 時條件仍成立 → 誤送 sentinel
+  - Fix (crate `qt-immodule`，純 C++，不動 daemon/engine): `HukiimeInputContext` 引入 `QTimer *m_shift_timer`（350ms single-shot）+ 兩 flag：`m_tap_pending`（Shift 已 press、等待 release）與 `m_sent_after_arm`（arm 後有任何非 Shift 鍵 press 過）
+    - **Press**：`m_tap_pending=true`、`m_sent_after_arm=false`、`timer.start(350)`
+    - **任一非 Shift 鍵 press**（且尚在 `m_tap_pending`）：`m_sent_after_arm=true`、`timer.stop()` → 判為 combo，之後 release 不送
+    - **Release**：一律清 `m_tap_pending`；僅當 `!m_sent_after_arm`（真·單獨 tap）才 `send_shift_sentinel()`
+    - **Timer 到期**（release 沒到、且從未按過其他鍵）：fallback 送出 — 解決「第一下 Shift release 被丟」的 Known Issue #5
+    - 冪等保證：release 路徑與 timer 路徑共用 `m_tap_pending` 守門，不會雙送
+  - 行為：單獨 tap Shift = 切 mode；Shift+A×N = 打出 A×N 且**不**切 mode；Ctrl/Alt+Shift = combo 不 toggle
+  - Verified: `cmake --build build` 編譯綠；`grep -c` 確認新診斷字樣進入 .so；實測（qterminal，`QT_PLUGIN_PATH` 指向自建 .so）：`shift press (arm)` → `shift sentinel sent (mode toggle)`（單獨 tap 正常切），combo 路徑 `shift combo detected, cancel sentinel` + `shift combo release, no toggle`（不再誤切）；Rust workspace build + `cargo test` 47 tests 全綠
+  - Note: 診斷用 `qDebug`（`[hukiime] shift …`）暫留於生產路徑，正式上線前可移除
 
 ### Pending Fixes (B 編號與 docs/STATUS.md 一致)
 
@@ -556,8 +570,7 @@ Key code locations:
    `ExecStopPost=/bin/sleep 0.5` in service file helps but doesn't fully prevent it.
 3. ~~**Multi-engine reload**: adding/removing engines via `hukiime-ctl` requires restarting hukiimed.~~ — **RESOLVED (B28, 2026-09-01)**: `hukiimed` polls the config files and calls `ServerState::install()` on change, so `.cin`/`.toml`/`engines.toml` edits now hot-reload live (see Completed 2026-09-01).
 4. **Wine/XWayland**: no XIM support, Chinese input not available in Wine apps.
-5. **Qt6 first Shift**: first Shift after focusing may not trigger mode switch;
-   press any key first to initialize IM, then Shift works normally.
+5. ~~**Qt6 first Shift**: first Shift after focusing may not trigger mode switch.~~ — **RESOLVED (B32, 2026-09-01)**: Qt6 module now uses a 350 ms `QTimer` tap-detection fallback so a lone Shift toggles mode even if the *release* event is dropped by Qt after focus; a Shift+letter combo (letter pressed before release) correctly does **not** toggle (see Completed 2026-09-01, 3).
 
 ---
 

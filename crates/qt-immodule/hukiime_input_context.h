@@ -4,6 +4,8 @@
 #include <QString>
 #include <QLabel>
 #include <QWidget>
+#include <QTimer>
+#include <QDebug>
 
 class HukiimeInputContext : public QPlatformInputContext
 {
@@ -30,8 +32,18 @@ private:
     QByteArray m_selkeys;
     bool m_space_is_index0 = true;
     bool m_chinese_mode = false;
-    bool m_shift_pending = false;
     bool m_composing = false;
+    // Shift tap detection: on Shift press we arm a 350ms timer. A lone tap is
+    // recognized on Shift *release* only when no non-Shift key was pressed
+    // after arming (m_sent_after_arm == false); otherwise the release is the
+    // tail end of a Shift+letter combo and must NOT toggle. The timer is a
+    // last-resort fallback if the release event never arrives (the known
+    // "first Shift after focus" case).
+    QTimer *m_shift_timer = nullptr;    // 350ms fallback for lost Shift release
+    bool m_tap_pending = false;         // Shift pressed, waiting for release
+    bool m_sent_after_arm = false;      // a non-Shift key pressed after arming
+    void send_shift_sentinel();
+    void on_shift_timer();
 
     // Candidate window
     QWidget *m_candidate_window = nullptr;
