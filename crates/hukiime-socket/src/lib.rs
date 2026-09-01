@@ -70,6 +70,13 @@ pub struct Modifiers {
 
 #[cfg(unix)]
 pub fn socket_path() -> std::path::PathBuf {
+    // Optional override for isolated test/runs (e.g. a second daemon in CI);
+    // unset in production, where the per-uid run/user path is used.
+    if let Ok(p) = std::env::var("HUKIIME_SOCKET") {
+        if !p.is_empty() {
+            return std::path::PathBuf::from(p);
+        }
+    }
     let uid = unsafe { libc::getuid() };
     std::path::PathBuf::from(format!("/run/user/{}/hukiime.sock", uid))
 }

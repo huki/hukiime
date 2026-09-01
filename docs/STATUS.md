@@ -1,6 +1,6 @@
 # 開發狀態追蹤
 
-更新時間：2026-08-31（Android .cin/.toml 熱重載）
+更新時間：2026-09-01（hukiimed 熱重載 B28）
 
 > 完整 bug 說明與修復建議見 `AGENTS.md` 的「Pending Fixes」章節。
 > 此檔只記錄**進度**：`[ ]` 待做 / `[~]` 進行中 / `[x]` 完成 / `[!]` 擱置（附原因）
@@ -20,6 +20,7 @@
 | B25 | `=--` 打不出 — Ambiguous 的 selkey 優先「選字」而非「續接」 | [x] | `=-`（10 候選）按第二個 `-`（selkey 3→abs 4）落在 10 候選內→選字送出第 5 候選，無法續接 `=--`。`handle_ambiguous()` 把 selkey 選字放在續接前，與 `handle_composing()`（B4 續接優先）相反。修法：改「先續接、無效才選字、皆無則吞掉保留 buffer」，與 B4 一致；`=-`+`-`→延長到 `=--`、`=-`+`'` 仍選字不回歸；加 2 個單測；ime-core 22/22、workspace build+test 全綠 |
 | B26 | Android `=-`（實體鍵盤）完全失效 | [x] | `HukiimeIME.handleKey` 只要 `candidates` 非空就對 selkey 做 page-aware commit 攔截、鍵送不到 engine：`=`（候選 `[區]`）+`-`（selkey 3→abs 4）越界→被吞，`=-` 永遠進不去。修法：`ImeEngine` 新增 `can_extend(key)`（buffer-only、無狀態變更，鏡像 handle_composing/handle_ambiguous 的 `is_valid_prefix` 檢查）；Kotlin 攔截條件改 `candidates.isNotEmpty() && !eng.canExtend(key)`，可延長鍵一律交還 engine；加 JNI `canExtend` + `RustEngine.canExtend` + 2 個 ime-core 單測；ime-core 24/24、workspace 全綠（觸控鍵同路徑一併修復）|
 | B27 | Android page>0 時 root/selkey 被候選 commit 劫持、無法開新序列 | [x] | 與 B26 同根因：B26 的 `canExtend` 檢查同時覆蓋 page>0 場景——page>0 時 `abs=page*10+idx` 必然落進候選範圍（B3 的錯 commit 劫持），現在任何可延長鍵在 page>0 也會先送 engine 延長/開新序列，只剩真正的選字鍵才 commit |
+| B28 | `hukiimed` 改 `.cin`/`.toml`/`engines.toml` 需重啟 | [x] | `ServerState` 改為 `RwLock<Option<Vec<EngineSlot>>>` + version（`install()`/`snapshot()`/`defaults()`）；`ClientState::reload()` 每次讀取（500ms RELOAD_POLL）比對 version，落後則重建引擎（保留本端 zh/en + engine index，剩餘 buffer 先 `Commit`），server 主動推 `commit`+`engine_changed`+`config` 不斷連；`hukiimed.rs` 加 `watch_config` polling task（1s，`fs::metadata` mtime+len，零新依賴）→ `load_slots()`→`install()`，reload 失敗保留舊 bank 下輪重試；`socket_path()` 支援 `HUKIIME_SOCKET` 覆寫；workspace build+test 全綠 + 隔離 daemon 實測（連線上收 `commit a`+`engine_changed 二版`+`config 二版` 不斷線）|
 
 ### 中優先
 | ID | 項目 | 狀態 | 備註 |
@@ -56,6 +57,9 @@
 
 ## 已完成（2026-08-31 session, 2）
 - [x] B26 Android `=-`（實體鍵盤）失效 + B27 page>0 selkey/root 被候選 commit 劫持（同根因同修復：`handleKey` selkey 攔截前先用 `eng.canExtend(key)` 判定；可延長鍵交還 engine；`ImeEngine::can_extend()` + JNI `canExtend` + Kotlin `RustEngine.canExtend` + 2 個 ime-core 單測；ime-core 24/24、workspace build+test 全綠；觸控鍵同路徑一併修復）
+
+## 已完成（2026-09-01 session）
+- [x] B28 `hukiimed` 熱重載：`ServerState` 熱換引擎庫（`install`/`snapshot`/version）+ `ClientState::reload()` 依版本自同步（保留本端 zh/en + engine index、先 commit 剩餘 buffer）+ 主動推 `commit`/`engine_changed`/`config` 不斷線；`hukiimed.rs` `watch_config`（1s polling，mtime+len，零新依賴）→ reload 失敗保留舊 bank；`socket_path()` 加 `HUKIIME_SOCKET` 覆寫。3 個 server.rs 新單測；workspace build+test 全綠；隔離 daemon 實測通過
 
 ## 已完成（2026-08-31 session）
 - [x] B20 per-client（per-connection）狀態：`ServerState` 改為唯讀共享模板，每條 socket 連線獨立 `ClientState`（buffer/候選/分頁/模式/引擎）；`ImeEngine` 加 `Sync`+`clone_box()`，`SidecarConfig`/`CinTable`/`TrieNode` 加 `Clone`；server 移除 `Mutex`（一 task 一 client）；2 個 server.rs 單測（跨 client buffer 獨立 + 跨 client 模式獨立）；workspace build+test 全綠

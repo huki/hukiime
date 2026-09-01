@@ -2,8 +2,9 @@ use crate::switching::{SwitchResult, SwitchingManager};
 use crate::{ClientMessage, EngineInfo, ServerMessage};
 use ime_core::{ImeEngine, ImeOutput};
 use sidecar::{abs_index, CandidateLayout, SwitchingConfig, UiConfig};
-use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+use tokio::io::{AsyncBufReadExt, BufReader};
 
 /// Read-only engine definition shared by all client connections (B20):
 /// one live engine instance per client, cloned from this template.
@@ -27,15 +28,50 @@ impl EngineSlot {
     }
 }
 
-/// Shared across all client connections: the loaded engine definitions
-/// (read-only; each connection clones the active engine for its own use).
+/// Shared across all client connections: the loaded engine definitions.
+/// Hot-reloadable: `install()` atomically swaps the bank and bumps `version`;
+/// each connection snapshots the bank into its live state and catches up via
+/// `ClientState::reload()` (version compare, polled every `RELOAD_POLL`).
 pub struct ServerState {
-    pub slots: Vec<EngineSlot>,
+    slots: RwLock<Option<Vec<EngineSlot>>>,
+    defaults: RwLock<Vec<bool>>,
+    version: AtomicU64,
 }
 
 impl ServerState {
     pub fn new_multi(slots: Vec<EngineSlot>) -> Self {
-        Self { slots }
+        let defaults = slots.iter().map(|s| s.switching_config.default_chinese).collect();
+        Self {
+            slots: RwLock::new(Some(slots)),
+            defaults: RwLock::new(defaults),
+            version: AtomicU64::new(1),
+        }
+    }
+
+    /// Hot-replace the engine bank (e.g. after engines.toml changed; hukiimed
+    /// re-loaded it and calls this). Atomic: readers always see a complete set;
+    /// active clients pick it up on their next `reload()` poll.
+    pub fn install(&self, slots: Vec<EngineSlot>) {
+        let defaults = slots.iter().map(|s| s.switching_config.default_chinese).collect();
+        *self.defaults.write().unwrap() = defaults;
+        *self.slots.write().unwrap() = Some(slots);
+        self.version.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Snapshot of the current engine bank (empty before the first `install`).
+    /// Each slot is copied into a fresh live instance (engines rebuilt to Idle).
+    pub fn snapshot(&self) -> Vec<EngineSlot> {
+        self.slots
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|slots| slots.iter().map(clone_slot).collect())
+            .unwrap_or_default()
+    }
+
+    /// Current default zh/en mode per engine slot (index = engine index).
+    pub fn defaults(&self) -> Vec<bool> {
+        self.defaults.read().unwrap().clone()
     }
 }
 
@@ -55,17 +91,63 @@ fn clone_slot(slot: &EngineSlot) -> EngineSlot {
 /// Per-connection state (B20): each socket client owns its own composition
 /// buffer, candidate list, page, zh/en mode, and active engine index.
 pub struct ClientState {
+    /// Shared engine bank (hot-reloadable); `slots` is this client's live copy.
+    pub shared: Arc<ServerState>,
     pub slots: Vec<EngineSlot>,
     pub current: usize,
     pub switching: SwitchingManager,
     pub candidate_page: usize,
     pub all_candidates: Vec<String>,
+    /// Bank version this client's `slots` were built from (hot reload sync).
+    pub last_version: u64,
 }
 
 impl ClientState {
-    pub fn new(slots: Vec<EngineSlot>) -> Self {
-        let switching = SwitchingManager::new(slots[0].switching_config.clone());
-        Self { slots, current: 0, switching, candidate_page: 0, all_candidates: Vec::new() }
+    pub fn new(shared: Arc<ServerState>) -> Self {
+        let slots = shared.snapshot().iter().map(clone_slot).collect::<Vec<_>>();
+        let version = shared.version.load(Ordering::Relaxed);
+        let default_chinese = shared.defaults().first().copied().unwrap_or(false);
+        let mut switching = SwitchingManager::new(slots.first().map(|s| s.switching_config.clone()).unwrap_or_default());
+        switching.chinese_mode = default_chinese;
+        Self {
+            shared,
+            slots,
+            current: 0,
+            switching,
+            candidate_page: 0,
+            all_candidates: Vec::new(),
+            last_version: version,
+        }
+    }
+
+    /// Re-sync this client with the shared bank after a hot reload.
+    /// Preserves this client's user state — zh/en mode and the active engine
+    /// index (clamped to the new bank) — while rebuilding every engine fresh
+    /// from the newly loaded tables/configs. Any leftover buffer is returned
+    /// as `commit_text` for the caller to commit first (mirrors NextEngine).
+    /// Returns `(reloaded, commit_text)`.
+    pub fn reload(&mut self) -> (bool, Option<String>) {
+        if self.last_version == self.shared.version.load(Ordering::Relaxed) {
+            return (false, None);
+        }
+        let bank = self.shared.snapshot();
+        if bank.is_empty() {
+            return (false, None);
+        }
+        let commit_text = if !self.slots[self.current].engine.buffer().is_empty() {
+            Some(self.slots[self.current].engine.buffer().iter().collect())
+        } else {
+            None
+        };
+        let chinese_mode = self.switching.chinese_mode;
+        let cur = self.current;
+        self.last_version = self.shared.version.load(Ordering::Relaxed);
+        self.slots = bank.iter().map(clone_slot).collect();
+        self.current = cur.min(self.slots.len() - 1);
+        // zh/en mode is user state: keep it across reloads.
+        self.switching.set_config(self.slots[self.current].switching_config.clone());
+        self.switching.chinese_mode = chinese_mode;
+        (true, commit_text)
     }
 
     /// Clear the engine buffer and all pagination state.
@@ -77,7 +159,7 @@ impl ClientState {
 }
 
 #[cfg(unix)]
-pub async fn run_server(state: Arc<ServerState>) -> anyhow::Result<()> {
+pub async fn run_server(shared: Arc<ServerState>) -> anyhow::Result<()> {
     use crate::socket_path;
     use tokio::net::UnixListener;
     let path = socket_path();
@@ -88,9 +170,9 @@ pub async fn run_server(state: Arc<ServerState>) -> anyhow::Result<()> {
     eprintln!("hukiime listening on: {}", path.display());
     loop {
         let (stream, _) = listener.accept().await?;
-        let state = Arc::clone(&state);
+        let shared = Arc::clone(&shared);
         tokio::spawn(async move {
-            if let Err(e) = handle_client(stream, state).await {
+            if let Err(e) = handle_client(stream, shared).await {
                 eprintln!("client connection error: {e}");
             }
         });
@@ -98,16 +180,16 @@ pub async fn run_server(state: Arc<ServerState>) -> anyhow::Result<()> {
 }
 
 #[cfg(windows)]
-pub async fn run_server(state: Arc<ServerState>) -> anyhow::Result<()> {
+pub async fn run_server(shared: Arc<ServerState>) -> anyhow::Result<()> {
     use tokio::net::TcpListener;
     let addr = format!("127.0.0.1:{}", crate::PORT);
     let listener = TcpListener::bind(&addr).await?;
     eprintln!("hukiime listening on tcp: {}", addr);
     loop {
         let (stream, _) = listener.accept().await?;
-        let state = Arc::clone(&state);
+        let shared = Arc::clone(&shared);
         tokio::spawn(async move {
-            if let Err(e) = handle_client(stream, state).await {
+            if let Err(e) = handle_client(stream, shared).await {
                 eprintln!("client connection error: {e}");
             }
         });
@@ -121,30 +203,76 @@ where
     let (reader, mut writer) = tokio::io::split(stream);
     let mut lines = BufReader::new(reader).lines();
     eprintln!("client connected");
-    // B20: each connection gets its own state; the shared server state only
-    // supplies the read-only engine definitions (cloned per client).
-    let mut client = ClientState::new(shared.slots.iter().map(clone_slot).collect());
-    while let Some(line) = lines.next_line().await? {
-        let msg: ClientMessage = match serde_json::from_str(&line) {
-            Ok(m) => m,
-            Err(e) => {
-                eprintln!("failed to parse message: {e}: {line}");
-                writer.write_all(b"{\"type\":\"none\"}\n").await?;
-                continue;
+    // B20: each connection owns its live state; `shared` is the hot-
+    // reloadable bank of engine definitions (snapshotted per client).
+    let mut client = ClientState::new(Arc::clone(&shared));
+
+    // Hot reload: the engine bank may change any time (engines.toml or a
+    // sidecar .toml was edited, and hukiimed re-loaded it). We notice by
+    // polling the shared version while waiting for the next client message —
+    // the 500 ms timeout is the reload detection cadence.
+    const RELOAD_POLL: std::time::Duration = std::time::Duration::from_millis(500);
+    loop {
+        // The bank changed since this client last synced: re-apply it.
+        // Commit the leftover buffer (mirrors NextEngine), notify the adapter,
+        // and keep serving without a client request.
+        let (reloaded, commit) = client.reload();
+        if reloaded {
+            let mut msgs: Vec<ServerMessage> = Vec::new();
+            if let Some(text) = commit {
+                msgs.push(ServerMessage::Commit { text });
             }
-        };
-        let responses = process_message(msg, &mut client);
-        for response in responses {
-            if matches!(response, ServerMessage::None) {
-                continue;
-            }
-            let json = serde_json::to_string(&response)?;
-            writer.write_all(json.as_bytes()).await?;
-            writer.write_all(b"\n").await?;
+            msgs.push(ServerMessage::EngineChanged {
+                index: client.current,
+                ime_name: client.slots[client.current].ime_name.clone(),
+                chinese: client.switching.chinese_mode,
+                icon: client.slots[client.current].icon.clone(),
+            });
+            msgs.push(ServerMessage::Config {
+                selkeys: client.slots[client.current].engine.selkeys().to_vec(),
+                space_is_index0: client.slots[client.current].engine.space_is_index0(),
+                candidate_layout_vertical: client.slots[client.current].ui.candidate_layout == CandidateLayout::Vertical,
+                ime_name: client.slots[client.current].ime_name.clone(),
+            });
+            send_batch(&mut writer, msgs).await?;
+            continue;
         }
-        writer.write_all(b"{\"type\":\"none\"}\n").await?;
+
+        match tokio::time::timeout(RELOAD_POLL, lines.next_line()).await {
+            Ok(Ok(Some(line))) => {
+                let msg: ClientMessage = match serde_json::from_str(&line) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        eprintln!("failed to parse message: {e}: {line}");
+                        send_batch(&mut writer, Vec::new()).await?;
+                        continue;
+                    }
+                };
+                let responses = process_message(msg, &mut client);
+                send_batch(&mut writer, responses).await?;
+            }
+            Ok(Ok(None)) => break, // client closed
+            Ok(Err(e)) => return Err(e.into()),
+            Err(_) => continue, // poll timeout: re-check the bank version on top
+        }
     }
     eprintln!("client disconnected");
+    Ok(())
+}
+
+/// Send a batch of responses followed by the None sentinel (protocol rule:
+/// every request — and every server-initiated reload batch — ends with
+/// `{"type":"none"}` so clients break out of their read loop immediately).
+async fn send_batch<S>(writer: &mut S, msgs: Vec<ServerMessage>) -> anyhow::Result<()>
+where
+    S: tokio::io::AsyncWriteExt + Unpin,
+{
+    for msg in msgs.into_iter().filter(|m| !matches!(m, ServerMessage::None)) {
+        let json = serde_json::to_string(&msg)?;
+        writer.write_all(json.as_bytes()).await?;
+        writer.write_all(b"\n").await?;
+    }
+    writer.write_all(b"{\"type\":\"none\"}\n").await?;
     Ok(())
 }
 
@@ -497,7 +625,8 @@ a' 丁
     /// Fresh per-connection state from the shared template (same path as
     /// handle_client).
     fn new_client() -> ClientState {
-        ClientState::new(vec![clone_slot(&template_slot())])
+        let shared = Arc::new(ServerState::new_multi(vec![template_slot()]));
+        ClientState::new(shared)
     }
 
     /// B20 core: one client's in-progress composition must survive another
@@ -545,5 +674,43 @@ a' 丁
         let out_b = process_message(ClientMessage::KeyEvent { key: 'a', modifiers: Default::default() }, &mut b);
         assert!(out_b.iter().any(|m| matches!(m, ServerMessage::Preedit { .. })), "Chinese a composes: {out_b:?}");
         assert_eq!(b.slots[0].engine.buffer(), &['a']);
+    }
+
+    /// Hot reload: after `install()` swaps the bank, `reload()` re-syncs the
+    /// client — a leftover buffer is surfaced as commit text, the fresh engine
+    /// starts Idle, and the client's zh/en mode is preserved across the reload.
+    #[test]
+    fn reload_resyncs_client_preserving_mode_and_buffer() {
+        let shared = Arc::new(ServerState::new_multi(vec![template_slot()]));
+        let mut client = ClientState::new(Arc::clone(&shared));
+        client.switching.chinese_mode = true;
+
+        // Leftover in-progress buffer from the pre-reload engine.
+        let _ = process_message(ClientMessage::KeyEvent { key: 'a', modifiers: Default::default() }, &mut client);
+        assert_eq!(client.slots[0].engine.buffer(), &['a']);
+
+        // No reload yet: version unchanged.
+        assert_eq!(client.reload(), (false, None));
+
+        // Swap in the same-named engine with a different table: 'a' no longer
+        // exists (only 'm'). install() bumps the version.
+        let cin = "%ename b20test\n%cname B20\n%selkey '[]-\\\\\\\"{}_\n%keyname begin\nm 母\na 父\n%keyname end\n%chardef begin\nm 乙\n%chardef end\n";
+        let table = parse_cin(cin).unwrap();
+        let config = parse_sidecar("[switching]\nstyle = \"standalone\"\ntoggle_key = \"shift\"\ndefault_chinese = false\n[selection]\nspace_is_index0 = true\n").unwrap();
+        shared.install(vec![EngineSlot::new(
+            Box::new(TableEngine::new(table, config)),
+            SwitchingConfig::default(),
+            UiConfig::default(),
+            "B20".to_string(),
+            None,
+        )]);
+
+        let (reloaded, commit) = client.reload();
+        assert!(reloaded);
+        assert_eq!(commit.as_deref(), Some("a"), "leftover buffer must be committed");
+        assert!(client.slots[0].engine.buffer().is_empty(), "fresh engine starts Idle");
+        assert!(client.switching.chinese_mode, "zh/en mode preserved across reload");
+        // Reload is idempotent once in sync.
+        assert_eq!(client.reload(), (false, None));
     }
 }

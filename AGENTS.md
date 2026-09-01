@@ -416,7 +416,16 @@ hukiime-ctl remove 1
   - Rust (`hukiime-android`): extracted `parse_engine()` shared by `create` + new `Java_..._rebuild()` native — replaces the engine in place; on parse failure returns 0 and leaves the old engine untouched
   - Kotlin (`HukiimeIME`): `tryDetectReload()` on `onStartInput` — mtime fast-check (skip if unchanged, no file read), then content-diff, then `eng.rebuild()`; on success refreshes keyLabels/imeName/chineseMode; on failure keeps the previous table. Tracks `loadedCin`/`loadedToml` + their `lastModified`
   - `RustEngine`: new `rebuild(cin, toml): Boolean` external + companion `rebuildNative`
-  - Tests: 2 unit tests in `hukiime-android` (cin overrides applied + engine commits; malformed chardef rejected); ime-core/workspace green; Kotlin compileDebugKotlin + buildRustLibs (3 ABI) green
+   - Tests: 2 unit tests in `hukiime-android` (cin overrides applied + engine commits; malformed chardef rejected); ime-core/workspace green; Kotlin compileDebugKotlin + buildRustLibs (3 ABI) green
+
+### Completed ✓ (2026-09-01)
+- [x] **B28**: `hukiimed` hot reload — editing `engines.toml` or any referenced `.cin`/`.toml` now live-reloads **without restarting the daemon**, replacing the old "restart required" Known Issue #3
+  - `hukiime-socket::ServerState` became hot-reloadable: engine bank sits in an `RwLock<Option<Vec<EngineSlot>>>` with a monotonically-bumping `AtomicU64` version; `install(slots)` swaps the bank atomically (readers always see a complete set), `snapshot()`/`defaults()` give per-client copies
+  - `ClientState` owns `last_version`; on each read-loop iteration (the 500 ms `RELOAD_POLL`) it calls `reload()` — a version compare that, if behind, rebuilds every engine fresh from the new bank, **preserves this client's zh/en mode + engine index** (clamped), and surfaces any leftover buffer as a `Commit` (mirrors `NextEngine`). The server then pushes `Commit` (if buffer) + `EngineChanged` + `Config` and keeps serving with no client request. `switching.rs` gained `set_config()` to resync the per-client `SwitchingConfig`
+  - `hukiimed.rs` spawns a `watch_config` polling task (1 s) that fingerprints every watched file (`engines.toml` + each `EngineEntry.cin`/`.toml`, or the CLI-args `.cin`/`.toml` in legacy mode) via `fs::metadata().modified()` + len; on any change re-runs `load_slots()` and `install()`s on success. A failed rebuild **never drops the working bank** — the error is logged and the old set keeps serving until the next successful reload (absorbs half-written files). Zero new dependencies (pure polling, cross-platform, consistent with the existing 500 ms client-poll idiom)
+  - `hukiime-socket::socket_path()` honors an optional `HUKIIME_SOCKET` env override (empty = production per-uid `run/user` path); enables running a second daemon on an isolated socket for testing
+  - Adapters are drop-in safe: Wayland already handles the `engine_changed`/`config`/`commit` pushes; GTK3/Qt6 break on the `None` sentinel and ignore unknown types
+  - Verified: workspace build + `cargo test` all green (3 new server.rs tests incl. `reload_resyncs_client_preserving_mode_and_buffer`); live isolated-daemon test — connected client pressed `a` on the OLD table (→ preedit), host rewrote the `.cin`, client received `commit a` + `engine_changed 二版` + `config 二版` **without disconnecting**, then `a` on the NEW table returned candidate behavior; reload fired exactly once. clippy clean on changed files
 
 ### Pending Fixes (B 編號與 docs/STATUS.md 一致)
 
@@ -511,6 +520,7 @@ Key code locations:
 - [ ] GTK3 candidate window follows cursor
 - [ ] XIM server support (for Wine/XWayland apps)
 - [x] Android: handle .cin/.toml reload without restarting IME (2026-08-31)
+- [x] hukiimed: hot reload on .cin/.toml/engines.toml change without restarting daemon (B28, 2026-09-01)
 - [ ] 繁轉簡輸出模式 (Traditional→Simplified conversion on commit; char lookup table from OpenCC dict; toggle in UI; shared in ime-core)
 
 ### Long Term
@@ -529,7 +539,7 @@ Key code locations:
    Workaround: ensure no keys are held before restarting, or use
    `stop && sleep 2 && start` instead of `restart`.
    `ExecStopPost=/bin/sleep 0.5` in service file helps but doesn't fully prevent it.
-3. **Multi-engine reload**: adding/removing engines via `hukiime-ctl` requires restarting hukiimed.
+3. ~~**Multi-engine reload**: adding/removing engines via `hukiime-ctl` requires restarting hukiimed.~~ — **RESOLVED (B28, 2026-09-01)**: `hukiimed` polls the config files and calls `ServerState::install()` on change, so `.cin`/`.toml`/`engines.toml` edits now hot-reload live (see Completed 2026-09-01).
 4. **Wine/XWayland**: no XIM support, Chinese input not available in Wine apps.
 5. **Qt6 first Shift**: first Shift after focusing may not trigger mode switch;
    press any key first to initialize IM, then Shift works normally.

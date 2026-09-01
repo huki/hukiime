@@ -19,6 +19,12 @@ impl SwitchingManager {
         self.config.default_chinese
     }
 
+    /// Replace the underlying config (e.g. after a hot reload swapped the
+    /// engine bank; live zh/en mode is preserved by the caller).
+    pub fn set_config(&mut self, config: SwitchingConfig) {
+        self.config = config;
+    }
+
     /// Process a ClientMessage and determine whether a zh/en switch should occur.
     pub fn handle(&mut self, msg: &ClientMessage) -> SwitchResult {
         match msg {
