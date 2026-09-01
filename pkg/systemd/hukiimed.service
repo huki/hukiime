@@ -1,0 +1,11 @@
+[Unit]
+Description=hukiime IME daemon
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/hukiimed
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

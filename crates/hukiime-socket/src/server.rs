@@ -1,30 +1,167 @@
 use crate::switching::{SwitchResult, SwitchingManager};
-use crate::{socket_path, ClientMessage, ServerMessage};
+use crate::{ClientMessage, EngineInfo, ServerMessage};
 use ime_core::{ImeEngine, ImeOutput};
-use sidecar::SwitchingConfig;
-use std::sync::{Arc, Mutex};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
+use sidecar::{abs_index, CandidateLayout, SwitchingConfig, UiConfig};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+use tokio::io::{AsyncBufReadExt, BufReader};
 
-pub struct ServerState {
-    pub engine: Box<dyn ImeEngine + Send>,
-    pub switching: SwitchingManager,
-    pub candidate_page: usize,
-    pub all_candidates: Vec<String>,
+/// Read-only engine definition shared by all client connections (B20):
+/// one live engine instance per client, cloned from this template.
+pub struct EngineSlot {
+    pub engine: Box<dyn ImeEngine>,
+    pub switching_config: SwitchingConfig,
+    pub ui: UiConfig,
+    pub ime_name: String,
+    pub icon: Option<String>,
 }
 
-impl ServerState {
-    pub fn new(engine: Box<dyn ImeEngine + Send>, switching_config: SwitchingConfig) -> Self {
-        Self {
-            engine,
-            switching: SwitchingManager::new(switching_config),
-            candidate_page: 0,
-            all_candidates: Vec::new(),
-        }
+impl EngineSlot {
+    pub fn new(
+        engine: Box<dyn ImeEngine>,
+        switching_config: SwitchingConfig,
+        ui: UiConfig,
+        ime_name: String,
+        icon: Option<String>,
+    ) -> Self {
+        Self { engine, switching_config, ui, ime_name, icon }
     }
 }
 
-pub async fn run_server(state: Arc<Mutex<ServerState>>) -> anyhow::Result<()> {
+/// Shared across all client connections: the loaded engine definitions.
+/// Hot-reloadable: `install()` atomically swaps the bank and bumps `version`;
+/// each connection snapshots the bank into its live state and catches up via
+/// `ClientState::reload()` (version compare, polled every `RELOAD_POLL`).
+pub struct ServerState {
+    slots: RwLock<Option<Vec<EngineSlot>>>,
+    defaults: RwLock<Vec<bool>>,
+    version: AtomicU64,
+}
+
+impl ServerState {
+    pub fn new_multi(slots: Vec<EngineSlot>) -> Self {
+        let defaults = slots.iter().map(|s| s.switching_config.default_chinese).collect();
+        Self {
+            slots: RwLock::new(Some(slots)),
+            defaults: RwLock::new(defaults),
+            version: AtomicU64::new(1),
+        }
+    }
+
+    /// Hot-replace the engine bank (e.g. after engines.toml changed; hukiimed
+    /// re-loaded it and calls this). Atomic: readers always see a complete set;
+    /// active clients pick it up on their next `reload()` poll.
+    pub fn install(&self, slots: Vec<EngineSlot>) {
+        let defaults = slots.iter().map(|s| s.switching_config.default_chinese).collect();
+        *self.defaults.write().unwrap() = defaults;
+        *self.slots.write().unwrap() = Some(slots);
+        self.version.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Snapshot of the current engine bank (empty before the first `install`).
+    /// Each slot is copied into a fresh live instance (engines rebuilt to Idle).
+    pub fn snapshot(&self) -> Vec<EngineSlot> {
+        self.slots
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|slots| slots.iter().map(clone_slot).collect())
+            .unwrap_or_default()
+    }
+
+    /// Current default zh/en mode per engine slot (index = engine index).
+    pub fn defaults(&self) -> Vec<bool> {
+        self.defaults.read().unwrap().clone()
+    }
+}
+
+/// Clone one shared engine slot into a fresh live instance for a new
+/// client connection (B20). The engine is rebuilt from its table/config
+/// so it starts in the Idle state; config/ui/metadata are cheap clones.
+fn clone_slot(slot: &EngineSlot) -> EngineSlot {
+    EngineSlot {
+        engine: slot.engine.clone_box(),
+        switching_config: slot.switching_config.clone(),
+        ui: slot.ui.clone(),
+        ime_name: slot.ime_name.clone(),
+        icon: slot.icon.clone(),
+    }
+}
+
+/// Per-connection state (B20): each socket client owns its own composition
+/// buffer, candidate list, page, zh/en mode, and active engine index.
+pub struct ClientState {
+    /// Shared engine bank (hot-reloadable); `slots` is this client's live copy.
+    pub shared: Arc<ServerState>,
+    pub slots: Vec<EngineSlot>,
+    pub current: usize,
+    pub switching: SwitchingManager,
+    pub candidate_page: usize,
+    pub all_candidates: Vec<String>,
+    /// Bank version this client's `slots` were built from (hot reload sync).
+    pub last_version: u64,
+}
+
+impl ClientState {
+    pub fn new(shared: Arc<ServerState>) -> Self {
+        let slots = shared.snapshot().iter().map(clone_slot).collect::<Vec<_>>();
+        let version = shared.version.load(Ordering::Relaxed);
+        let default_chinese = shared.defaults().first().copied().unwrap_or(false);
+        let mut switching = SwitchingManager::new(slots.first().map(|s| s.switching_config.clone()).unwrap_or_default());
+        switching.chinese_mode = default_chinese;
+        Self {
+            shared,
+            slots,
+            current: 0,
+            switching,
+            candidate_page: 0,
+            all_candidates: Vec::new(),
+            last_version: version,
+        }
+    }
+
+    /// Re-sync this client with the shared bank after a hot reload.
+    /// Preserves this client's user state — zh/en mode and the active engine
+    /// index (clamped to the new bank) — while rebuilding every engine fresh
+    /// from the newly loaded tables/configs. Any leftover buffer is returned
+    /// as `commit_text` for the caller to commit first (mirrors NextEngine).
+    /// Returns `(reloaded, commit_text)`.
+    pub fn reload(&mut self) -> (bool, Option<String>) {
+        if self.last_version == self.shared.version.load(Ordering::Relaxed) {
+            return (false, None);
+        }
+        let bank = self.shared.snapshot();
+        if bank.is_empty() {
+            return (false, None);
+        }
+        let commit_text = if !self.slots[self.current].engine.buffer().is_empty() {
+            Some(self.slots[self.current].engine.buffer().iter().collect())
+        } else {
+            None
+        };
+        let chinese_mode = self.switching.chinese_mode;
+        let cur = self.current;
+        self.last_version = self.shared.version.load(Ordering::Relaxed);
+        self.slots = bank.iter().map(clone_slot).collect();
+        self.current = cur.min(self.slots.len() - 1);
+        // zh/en mode is user state: keep it across reloads.
+        self.switching.set_config(self.slots[self.current].switching_config.clone());
+        self.switching.chinese_mode = chinese_mode;
+        (true, commit_text)
+    }
+
+    /// Clear the engine buffer and all pagination state.
+    pub fn reset_composition(&mut self) {
+        self.slots[self.current].engine.reset();
+        self.all_candidates.clear();
+        self.candidate_page = 0;
+    }
+}
+
+#[cfg(unix)]
+pub async fn run_server(shared: Arc<ServerState>) -> anyhow::Result<()> {
+    use crate::socket_path;
+    use tokio::net::UnixListener;
     let path = socket_path();
     if path.exists() {
         std::fs::remove_file(&path)?;
@@ -33,35 +170,109 @@ pub async fn run_server(state: Arc<Mutex<ServerState>>) -> anyhow::Result<()> {
     eprintln!("hukiime listening on: {}", path.display());
     loop {
         let (stream, _) = listener.accept().await?;
-        let state = Arc::clone(&state);
+        let shared = Arc::clone(&shared);
         tokio::spawn(async move {
-            if let Err(e) = handle_client(stream, state).await {
+            if let Err(e) = handle_client(stream, shared).await {
                 eprintln!("client connection error: {e}");
             }
         });
     }
 }
 
-async fn handle_client(stream: UnixStream, state: Arc<Mutex<ServerState>>) -> anyhow::Result<()> {
-    let (reader, mut writer) = stream.into_split();
+#[cfg(windows)]
+pub async fn run_server(shared: Arc<ServerState>) -> anyhow::Result<()> {
+    use tokio::net::TcpListener;
+    let addr = format!("127.0.0.1:{}", crate::PORT);
+    let listener = TcpListener::bind(&addr).await?;
+    eprintln!("hukiime listening on tcp: {}", addr);
+    loop {
+        let (stream, _) = listener.accept().await?;
+        let shared = Arc::clone(&shared);
+        tokio::spawn(async move {
+            if let Err(e) = handle_client(stream, shared).await {
+                eprintln!("client connection error: {e}");
+            }
+        });
+    }
+}
+
+async fn handle_client<S>(stream: S, shared: Arc<ServerState>) -> anyhow::Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+{
+    let (reader, mut writer) = tokio::io::split(stream);
     let mut lines = BufReader::new(reader).lines();
     eprintln!("client connected");
-    while let Some(line) = lines.next_line().await? {
-        let msg: ClientMessage = match serde_json::from_str(&line) {
-            Ok(m) => m,
-            Err(e) => {
-                eprintln!("failed to parse message: {e}: {line}");
-                continue;
+    // B20: each connection owns its live state; `shared` is the hot-
+    // reloadable bank of engine definitions (snapshotted per client).
+    let mut client = ClientState::new(Arc::clone(&shared));
+
+    // Hot reload: the engine bank may change any time (engines.toml or a
+    // sidecar .toml was edited, and hukiimed re-loaded it). We notice by
+    // polling the shared version while waiting for the next client message —
+    // the 500 ms timeout is the reload detection cadence.
+    const RELOAD_POLL: std::time::Duration = std::time::Duration::from_millis(500);
+    loop {
+        // The bank changed since this client last synced: re-apply it.
+        // Commit the leftover buffer (mirrors NextEngine), notify the adapter,
+        // and keep serving without a client request.
+        let (reloaded, commit) = client.reload();
+        if reloaded {
+            let mut msgs: Vec<ServerMessage> = Vec::new();
+            if let Some(text) = commit {
+                msgs.push(ServerMessage::Commit { text });
             }
-        };
-        let responses = process_message(msg, &state);
-        for response in responses {
-            let json = serde_json::to_string(&response)?;
-            writer.write_all(json.as_bytes()).await?;
-            writer.write_all(b"\n").await?;
+            msgs.push(ServerMessage::EngineChanged {
+                index: client.current,
+                ime_name: client.slots[client.current].ime_name.clone(),
+                chinese: client.switching.chinese_mode,
+                icon: client.slots[client.current].icon.clone(),
+            });
+            msgs.push(ServerMessage::Config {
+                selkeys: client.slots[client.current].engine.selkeys().to_vec(),
+                space_is_index0: client.slots[client.current].engine.space_is_index0(),
+                candidate_layout_vertical: client.slots[client.current].ui.candidate_layout == CandidateLayout::Vertical,
+                ime_name: client.slots[client.current].ime_name.clone(),
+            });
+            send_batch(&mut writer, msgs).await?;
+            continue;
+        }
+
+        match tokio::time::timeout(RELOAD_POLL, lines.next_line()).await {
+            Ok(Ok(Some(line))) => {
+                let msg: ClientMessage = match serde_json::from_str(&line) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        eprintln!("failed to parse message: {e}: {line}");
+                        send_batch(&mut writer, Vec::new()).await?;
+                        continue;
+                    }
+                };
+                let responses = process_message(msg, &mut client);
+                send_batch(&mut writer, responses).await?;
+            }
+            Ok(Ok(None)) => break, // client closed
+            Ok(Err(e)) => return Err(e.into()),
+            Err(_) => continue, // poll timeout: re-check the bank version on top
         }
     }
     eprintln!("client disconnected");
+    Ok(())
+}
+
+/// Send a batch of responses followed by the None sentinel (protocol rule:
+/// every request — and every server-initiated reload batch — ends with
+/// `{"type":"none"}` so clients break out of their read loop immediately).
+async fn send_batch<S>(writer: &mut S, msgs: Vec<ServerMessage>) -> anyhow::Result<()>
+where
+    S: tokio::io::AsyncWriteExt + Unpin,
+{
+    for msg in msgs.into_iter().filter(|m| !matches!(m, ServerMessage::None)) {
+        let json = serde_json::to_string(&msg)?;
+        writer.write_all(json.as_bytes()).await?;
+        writer.write_all(b"\n").await?;
+    }
+    writer.write_all(b"{\"type\":\"none\"}\n").await?;
     Ok(())
 }
 
@@ -72,38 +283,106 @@ fn page_candidates(all: &[String], page: usize) -> Vec<String> {
     all.iter().skip(start).take(PAGE_SIZE).cloned().collect()
 }
 
-fn process_message(msg: ClientMessage, state: &Arc<Mutex<ServerState>>) -> Vec<ServerMessage> {
-    let mut state = state.lock().unwrap();
+// state: per-connection state; each client's buffer/candidates/mode are
+// fully independent (B20). No locking needed — one task owns one client.
+fn process_message(msg: ClientMessage, state: &mut ClientState) -> Vec<ServerMessage> {
+    // GetStatus: report this client's own mode/engine
+    if msg == ClientMessage::GetStatus {
+        let cur = state.current;
+        return vec![ServerMessage::Status {
+            chinese: state.switching.chinese_mode,
+            engine_index: cur,
+            ime_name: state.slots[cur].ime_name.clone(),
+            icon: state.slots[cur].icon.clone(),
+        }];
+    }
+
+    // GetEngines: return list of all loaded engines
+    if msg == ClientMessage::GetEngines {
+        let engines = state.slots.iter().enumerate().map(|(i, s)| EngineInfo {
+            index: i,
+            ime_name: s.ime_name.clone(),
+            icon: s.icon.clone(),
+            active: i == state.current,
+        }).collect();
+        return vec![ServerMessage::EngineList { engines }];
+    }
+
+    // NextEngine: cycle EN → Engine[0] ZH → Engine[1] ZH → … → EN (per client)
+    if msg == ClientMessage::NextEngine {
+        let cur = state.current;
+        let chinese = state.switching.chinese_mode;
+
+        // Commit any in-progress buffer before switching
+        let raw_buffer: String = state.slots[cur].engine.buffer().iter().collect();
+        state.reset_composition();
+
+        let (next_idx, next_chinese) = if !chinese {
+            // EN → Engine[0] in Chinese mode
+            (0, true)
+        } else if cur + 1 < state.slots.len() {
+            // ZH Engine[n] → ZH Engine[n+1]
+            (cur + 1, true)
+        } else {
+            // ZH last engine → EN, reset to Engine[0]
+            (0, false)
+        };
+
+        state.current = next_idx;
+        state.switching.chinese_mode = next_chinese;
+        state.slots[next_idx].engine.reset();
+
+        let config_msg = ServerMessage::Config {
+            selkeys: state.slots[next_idx].engine.selkeys().to_vec(),
+            space_is_index0: state.slots[next_idx].engine.space_is_index0(),
+            candidate_layout_vertical: state.slots[next_idx].ui.candidate_layout == CandidateLayout::Vertical,
+            ime_name: state.slots[next_idx].ime_name.clone(),
+        };
+        let engine_changed = ServerMessage::EngineChanged {
+            index: next_idx,
+            ime_name: state.slots[next_idx].ime_name.clone(),
+            chinese: next_chinese,
+            icon: state.slots[next_idx].icon.clone(),
+        };
+        let mut msgs = Vec::new();
+        if !raw_buffer.is_empty() {
+            msgs.push(ServerMessage::Commit { text: raw_buffer });
+        }
+        msgs.push(config_msg);
+        msgs.push(engine_changed);
+        return msgs;
+    }
+
+    let cur = state.current;
 
     let switch_result = state.switching.handle(&msg);
     if switch_result == SwitchResult::Switched {
-        let raw_buffer: String = state.engine.buffer().iter().collect();
-        state.engine.reset();
+        let raw_buffer: String = state.slots[cur].engine.buffer().iter().collect();
+        state.reset_composition();
         let mode_changed = ServerMessage::ModeChanged { chinese: state.switching.chinese_mode };
         if !raw_buffer.is_empty() {
-            // If there was a buffer, commit the raw key sequence first, then send the mode change
-            // (matches fcitx5 behavior)
             return vec![ServerMessage::Commit { text: raw_buffer }, mode_changed];
         }
         return vec![mode_changed];
     }
 
-    // Activate/Deactivate are handled regardless of zh/en mode
+    // Activate/Deactivate handled regardless of zh/en mode
     match &msg {
         ClientMessage::Activate => {
-            state.engine.reset();
-            state.switching.chinese_mode = state.switching.default_chinese_mode();
+            state.reset_composition();
             return vec![
                 ServerMessage::Reset,
                 ServerMessage::ModeChanged { chinese: state.switching.chinese_mode },
                 ServerMessage::Config {
-                    selkeys: state.engine.selkeys().to_vec(),
-                    space_is_index0: state.engine.space_is_index0(),
+                    selkeys: state.slots[cur].engine.selkeys().to_vec(),
+                    space_is_index0: state.slots[cur].engine.space_is_index0(),
+                    candidate_layout_vertical: state.slots[cur].ui.candidate_layout == CandidateLayout::Vertical,
+                    ime_name: state.slots[cur].ime_name.clone(),
                 },
             ];
         }
         ClientMessage::Deactivate => {
-            state.engine.reset();
+            state.slots[cur].engine.reset();
             return vec![ServerMessage::Reset];
         }
         _ => {}
@@ -113,27 +392,24 @@ fn process_message(msg: ClientMessage, state: &Arc<Mutex<ServerState>>) -> Vec<S
     if !state.switching.chinese_mode {
         if let ClientMessage::KeyEvent { key, modifiers } = msg {
             return match key {
-                '\x00' => vec![ServerMessage::None], // lone Shift tap, already handled as toggle
-                '\x08' => vec![ServerMessage::DeleteSurrounding {
-                    offset: -1,
-                    nchars: 1,
-                }],
-                '\x1b' => vec![ServerMessage::None], // ESC passthrough
-                '\x7f' => vec![ServerMessage::DeleteSurrounding {
-                    offset: 0,
-                    nchars: 1,
-                }],
-                '\n' => vec![ServerMessage::Commit {
-                    text: "\n".to_string(),
-                }],
+                '\x00' => vec![ServerMessage::None],
+                '\x08' => vec![ServerMessage::DeleteSurrounding { offset: -1, nchars: 1 }],
+                '\x1b' => vec![ServerMessage::None],
+                '\x7f' => vec![ServerMessage::DeleteSurrounding { offset: 0, nchars: 1 }],
+                '\n' => vec![ServerMessage::Commit { text: "\n".to_string() }],
                 _ => {
-                    // Shift+letter → uppercase; Shift+symbol → corresponding symbol
-                    let text = if modifiers.shift && key.is_ascii_lowercase() {
-                        key.to_ascii_uppercase().to_string()
+                    // Control chars (not already handled above, e.g. vertical tab \x0b,
+                    // form feed, \r) must not be committed as literal text (B9).
+                    if key.is_ascii_control() {
+                        vec![ServerMessage::None]
                     } else {
-                        key.to_string()
-                    };
-                    vec![ServerMessage::Commit { text }]
+                        let text = if modifiers.shift && key.is_ascii_lowercase() {
+                            key.to_ascii_uppercase().to_string()
+                        } else {
+                            key.to_string()
+                        };
+                        vec![ServerMessage::Commit { text }]
+                    }
                 }
             };
         }
@@ -142,32 +418,36 @@ fn process_message(msg: ClientMessage, state: &Arc<Mutex<ServerState>>) -> Vec<S
 
     // Chinese mode
     match msg {
-        ClientMessage::Activate => {
-            state.engine.reset();
-            state.switching.chinese_mode = state.switching.default_chinese_mode();
-            vec![
-                ServerMessage::Reset,
-                ServerMessage::ModeChanged { chinese: state.switching.chinese_mode },
-                ServerMessage::Config {
-                    selkeys: state.engine.selkeys().to_vec(),
-                    space_is_index0: state.engine.space_is_index0(),
-                },
-            ]
-        }
-        ClientMessage::Deactivate => {
-            state.engine.reset();
-            vec![ServerMessage::Reset]
-        }
-        ClientMessage::KeyEvent { key, .. } => {
-            // PgUp / PgDn → page through candidates
-            // If on page > 0, intercept selkey/space and apply page offset
+        ClientMessage::KeyEvent { key, modifiers } => {
+            // Shift + candidate key: select the candidate only when the selkey
+            // is actually in play (candidate window open and the key's slot is
+            // within range, page offset included). Otherwise Shift+printable
+            // commits the shifted literal and clears the in-progress buffer
+            // (Shift+[ → "{", Shift+A → "A") — standard gcin/xcin/PIME
+            // convention. (Shift+whitespace is NOT handled here: it stays on
+            // the control-key path below.) Unified 4-端 rule: adapters route
+            // shifted keys to the daemon instead of bypassing it via a
+            // virtual keyboard — see AGENTS.md「Key routing rules」.
+            if modifiers.shift && !key.is_ascii_control() && !key.is_whitespace() {
+                let selkeys = state.slots[cur].engine.selkeys().to_vec();
+                let space_is_index0 = state.slots[cur].engine.space_is_index0();
+                let selkey_active = selkeys.iter().position(|&k| k == key)
+                    .map(|i| state.candidate_page * PAGE_SIZE + abs_index(space_is_index0, i))
+                    .map_or(false, |abs_idx| abs_idx < state.all_candidates.len());
+                if !selkey_active {
+                    state.reset_composition();
+                    return vec![ServerMessage::Commit { text: key.to_string() }];
+                }
+                // Active selkey with candidates open: fall through to the
+                // normal selkey selection below.
+            }
             if state.candidate_page > 0 && !state.all_candidates.is_empty() {
-                let selkeys = state.engine.selkeys().to_vec();
-                let space_is_index0 = state.engine.space_is_index0();
+                let selkeys = state.slots[cur].engine.selkeys().to_vec();
+                let space_is_index0 = state.slots[cur].engine.space_is_index0();
                 let maybe_idx = if key == ' ' && space_is_index0 {
                     Some(0usize)
                 } else if let Some(i) = selkeys.iter().position(|&k| k == key) {
-                    Some(if space_is_index0 { i + 1 } else { i })
+                    Some(abs_index(space_is_index0, i))
                 } else {
                     None
                 };
@@ -175,11 +455,15 @@ fn process_message(msg: ClientMessage, state: &Arc<Mutex<ServerState>>) -> Vec<S
                     let abs_idx = state.candidate_page * PAGE_SIZE + rel_idx;
                     if abs_idx < state.all_candidates.len() {
                         let text = state.all_candidates[abs_idx].clone();
-                        state.engine.reset();
+                        state.slots[cur].engine.reset();
                         state.all_candidates.clear();
                         state.candidate_page = 0;
                         return vec![ServerMessage::Commit { text }];
                     }
+                    // Out-of-range selkey on a later page: swallow it.
+                    // Falling through to the engine would commit a page-0
+                    // candidate from its stale full list.
+                    return vec![ServerMessage::None];
                 }
             }
             if key == '\x0b' {
@@ -191,7 +475,7 @@ fn process_message(msg: ClientMessage, state: &Arc<Mutex<ServerState>>) -> Vec<S
                 return vec![ServerMessage::None];
             }
             if key == '\x0c' {
-                    if !state.all_candidates.is_empty() {
+                if !state.all_candidates.is_empty() {
                     let next = state.candidate_page + 1;
                     if next * PAGE_SIZE < state.all_candidates.len() {
                         state.candidate_page = next;
@@ -201,14 +485,13 @@ fn process_message(msg: ClientMessage, state: &Arc<Mutex<ServerState>>) -> Vec<S
                 }
                 return vec![ServerMessage::None];
             }
-            // ESC: always clear the buffer
             if key == '\x1b' {
-                state.engine.reset();
+                state.slots[cur].engine.reset();
                 return vec![ServerMessage::Reset];
             }
 
-            let has_buffer = !state.engine.buffer().is_empty();
-            let output = state.engine.process_key(key);
+            let has_buffer = !state.slots[cur].engine.buffer().is_empty();
+            let output = state.slots[cur].engine.process_key(key);
 
             match output {
                 ImeOutput::Commit(text) => {
@@ -218,19 +501,10 @@ fn process_message(msg: ClientMessage, state: &Arc<Mutex<ServerState>>) -> Vec<S
                 }
                 ImeOutput::UpdatePreedit(text) => vec![ServerMessage::Preedit { text }],
                 ImeOutput::ShowCandidates(candidates) => {
-                    eprintln!(
-                        "candidates: {}",
-                        candidates
-                            .iter()
-                            .enumerate()
-                            .map(|(i, c)| format!("{}:{}", i, c))
-                            .collect::<Vec<_>>()
-                            .join("  ")
-                    );
-                    let preedit_text = state.engine.preedit();
+                    let preedit_text = state.slots[cur].engine.preedit();
                     state.all_candidates = candidates;
                     state.candidate_page = 0;
-                    let page = page_candidates(&state.all_candidates, state.candidate_page);
+                    let page = page_candidates(&state.all_candidates, 0);
                     let mut msgs = Vec::new();
                     if !preedit_text.is_empty() {
                         msgs.push(ServerMessage::Preedit { text: preedit_text });
@@ -239,48 +513,41 @@ fn process_message(msg: ClientMessage, state: &Arc<Mutex<ServerState>>) -> Vec<S
                     msgs
                 }
                 ImeOutput::CommitAndCompose(text, next) => {
-                    // Commit first character, then send the state for the next composition
-                    let next_msg = match *next {
-                        ImeOutput::UpdatePreedit(t) => ServerMessage::Preedit { text: t },
-                        ImeOutput::ShowCandidates(c) => {
-                            eprintln!(
-                                "candidates: {}",
-                                c.iter()
-                                    .enumerate()
-                                    .map(|(i, s)| format!("{}:{}", i, s))
-                                    .collect::<Vec<_>>()
-                                    .join("  ")
-                            );
-                            state.all_candidates = c;
-                            state.candidate_page = 0;
-                            let page = page_candidates(&state.all_candidates, 0);
-                            ServerMessage::ShowCandidates { candidates: page }
+                    state.all_candidates.clear();
+                    state.candidate_page = 0;
+                    let mut msgs = vec![ServerMessage::Commit { text }];
+                    match *next {
+                        ImeOutput::UpdatePreedit(t) => {
+                            msgs.push(ServerMessage::Preedit { text: t });
                         }
-                        ImeOutput::Commit(t) => ServerMessage::Commit { text: t },
-                        ImeOutput::Reset => ServerMessage::Reset,
-                        _ => ServerMessage::None,
-                    };
-                    return vec![ServerMessage::Commit { text }, next_msg];
+                        ImeOutput::ShowCandidates(c) => {
+                            let preedit_text = state.slots[cur].engine.preedit();
+                            state.all_candidates = c;
+                            let page = page_candidates(&state.all_candidates, 0);
+                            if !preedit_text.is_empty() {
+                                msgs.push(ServerMessage::Preedit { text: preedit_text });
+                            }
+                            msgs.push(ServerMessage::ShowCandidates { candidates: page });
+                        }
+                        ImeOutput::Commit(t) => msgs.push(ServerMessage::Commit { text: t }),
+                        ImeOutput::Reset => msgs.push(ServerMessage::Reset),
+                        _ => {}
+                    }
+                    return msgs;
                 }
                 ImeOutput::Reset => {
                     state.all_candidates.clear();
                     state.candidate_page = 0;
                     if key == '\x08' && !has_buffer {
-                        // Buffer was already empty: Backspace should delete the preceding committed character
-                        vec![ServerMessage::DeleteSurrounding {
-                            offset: -1,
-                            nchars: 1,
-                        }]
-                    } else if !has_buffer && !matches!(key, '\x08' | '\n' | '\x1b' | '\x7f' | ' ' | '\x00') {
-                        // Non-root key pressed with empty buffer in Chinese mode → commit as-is
+                        vec![ServerMessage::DeleteSurrounding { offset: -1, nchars: 1 }]
+                    } else if !has_buffer && !matches!(key, '\x08' | '\n' | '\x1b' | '\x7f' | '\x00') {
                         vec![ServerMessage::Commit { text: key.to_string() }]
                     } else {
                         vec![ServerMessage::Reset]
                     }
                 }
                 ImeOutput::None => {
-                    // Non-root, non-selkey key with empty buffer → commit as-is
-                    if !has_buffer && !matches!(key, '\x08' | '\n' | '\x1b' | '\x7f' | ' ' | '\x00') {
+                    if !has_buffer && !matches!(key, '\x08' | '\n' | '\x1b' | '\x7f' | '\x00') {
                         vec![ServerMessage::Commit { text: key.to_string() }]
                     } else {
                         vec![ServerMessage::None]
@@ -311,6 +578,139 @@ fn process_message(msg: ClientMessage, state: &Arc<Mutex<ServerState>>) -> Vec<S
                 vec![ServerMessage::None]
             }
         }
-        ClientMessage::SetChineseMode(_) => vec![ServerMessage::None],
+        ClientMessage::SetChineseMode { .. } => vec![ServerMessage::None], // handled above via Switched
+        ClientMessage::Activate | ClientMessage::Deactivate => vec![ServerMessage::None], // handled at top
+        ClientMessage::GetStatus => vec![ServerMessage::None],         // handled at top
+        ClientMessage::NextEngine => vec![ServerMessage::None],        // handled at top
+        ClientMessage::GetEngines => vec![ServerMessage::None],        // handled at top
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cin_parser::parse as parse_cin;
+    use ime_core::TableEngine;
+    use sidecar::parse as parse_sidecar;
+
+    /// Build one shared (template) slot from a small test table.
+    fn template_slot() -> EngineSlot {
+        let cin = "\
+%ename b20test
+%cname B20
+%selkey '[]-\\\"{}_
+%keyname begin
+a 甲
+m 母
+%keyname end
+%chardef begin
+m 乙
+a' 丁
+%chardef end
+";
+        let toml = "[switching]\nstyle = \"standalone\"\ntoggle_key = \"shift\"\ndefault_chinese = false\n[selection]\nspace_is_index0 = true\n";
+        let table = parse_cin(cin).unwrap();
+        let config = parse_sidecar(toml).unwrap();
+        let mut switching = SwitchingConfig::default();
+        switching.default_chinese = false;
+        EngineSlot::new(
+            Box::new(TableEngine::new(table, config)),
+            switching,
+            UiConfig::default(),
+            "B20".to_string(),
+            None,
+        )
+    }
+
+    /// Fresh per-connection state from the shared template (same path as
+    /// handle_client).
+    fn new_client() -> ClientState {
+        let shared = Arc::new(ServerState::new_multi(vec![template_slot()]));
+        ClientState::new(shared)
+    }
+
+    /// B20 core: one client's in-progress composition must survive another
+    /// client's Activate/reset. Old global ServerState wiped both.
+    #[test]
+    fn b20_client_a_buffer_survives_client_b_activate() {
+        let mut a = new_client();
+        let mut b = new_client();
+        a.switching.chinese_mode = true;
+
+        // a: start composing 'a' (Composing, no candidates yet)
+        let out = process_message(ClientMessage::KeyEvent { key: 'a', modifiers: Default::default() }, &mut a);
+        assert!(out.iter().any(|m| matches!(m, ServerMessage::Preedit { .. })), "a should be composing: {out:?}");
+
+        // b: Activate (focus gained) resets b — and must NOT touch a
+        process_message(ClientMessage::Activate, &mut b);
+        assert!(b.slots[0].engine.buffer().is_empty());
+
+        assert_eq!(a.slots[0].engine.buffer(), &['a'], "a's buffer must be intact after b's Activate");
+
+        // a can still finish the composition: ' is a selkey + valid extension → 丁
+        let out = process_message(ClientMessage::KeyEvent { key: '\'', modifiers: Default::default() }, &mut a);
+        assert!(out.iter().any(|m| matches!(m, ServerMessage::Commit { ref text } if text == "丁")), "a should commit 丁: {out:?}");
+        assert!(b.slots[0].engine.buffer().is_empty(), "b stays idle");
+    }
+
+    /// B20: per-client zh/en mode. Switching b to Chinese must not flip a,
+    /// and a (still English) commits literals while b composes.
+    #[test]
+    fn b20_mode_is_per_client() {
+        let mut a = new_client();
+        let mut b = new_client();
+        assert!(!a.switching.chinese_mode);
+        assert!(!b.switching.chinese_mode);
+
+        let out = process_message(ClientMessage::SetChineseMode { chinese: true }, &mut b);
+        assert!(out.iter().any(|m| matches!(m, ServerMessage::ModeChanged { chinese: true })), "{out:?}");
+        assert!(b.switching.chinese_mode);
+        assert!(!a.switching.chinese_mode, "a's mode must be unaffected by b's toggle");
+
+        // Same key 'a', different outcomes per client
+        let out_a = process_message(ClientMessage::KeyEvent { key: 'a', modifiers: Default::default() }, &mut a);
+        assert!(out_a.iter().any(|m| matches!(m, ServerMessage::Commit { ref text } if text == "a")), "English a commits literal: {out_a:?}");
+
+        let out_b = process_message(ClientMessage::KeyEvent { key: 'a', modifiers: Default::default() }, &mut b);
+        assert!(out_b.iter().any(|m| matches!(m, ServerMessage::Preedit { .. })), "Chinese a composes: {out_b:?}");
+        assert_eq!(b.slots[0].engine.buffer(), &['a']);
+    }
+
+    /// Hot reload: after `install()` swaps the bank, `reload()` re-syncs the
+    /// client — a leftover buffer is surfaced as commit text, the fresh engine
+    /// starts Idle, and the client's zh/en mode is preserved across the reload.
+    #[test]
+    fn reload_resyncs_client_preserving_mode_and_buffer() {
+        let shared = Arc::new(ServerState::new_multi(vec![template_slot()]));
+        let mut client = ClientState::new(Arc::clone(&shared));
+        client.switching.chinese_mode = true;
+
+        // Leftover in-progress buffer from the pre-reload engine.
+        let _ = process_message(ClientMessage::KeyEvent { key: 'a', modifiers: Default::default() }, &mut client);
+        assert_eq!(client.slots[0].engine.buffer(), &['a']);
+
+        // No reload yet: version unchanged.
+        assert_eq!(client.reload(), (false, None));
+
+        // Swap in the same-named engine with a different table: 'a' no longer
+        // exists (only 'm'). install() bumps the version.
+        let cin = "%ename b20test\n%cname B20\n%selkey '[]-\\\\\\\"{}_\n%keyname begin\nm 母\na 父\n%keyname end\n%chardef begin\nm 乙\n%chardef end\n";
+        let table = parse_cin(cin).unwrap();
+        let config = parse_sidecar("[switching]\nstyle = \"standalone\"\ntoggle_key = \"shift\"\ndefault_chinese = false\n[selection]\nspace_is_index0 = true\n").unwrap();
+        shared.install(vec![EngineSlot::new(
+            Box::new(TableEngine::new(table, config)),
+            SwitchingConfig::default(),
+            UiConfig::default(),
+            "B20".to_string(),
+            None,
+        )]);
+
+        let (reloaded, commit) = client.reload();
+        assert!(reloaded);
+        assert_eq!(commit.as_deref(), Some("a"), "leftover buffer must be committed");
+        assert!(client.slots[0].engine.buffer().is_empty(), "fresh engine starts Idle");
+        assert!(client.switching.chinese_mode, "zh/en mode preserved across reload");
+        // Reload is idempotent once in sync.
+        assert_eq!(client.reload(), (false, None));
     }
 }

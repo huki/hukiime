@@ -1,17 +1,30 @@
 pub mod server;
 pub mod switching;
 
+pub const PORT: u16 = 51423;
+
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientMessage {
     KeyEvent { key: char, modifiers: Modifiers },
     Activate,
     Deactivate,
-    SetChineseMode(bool),
+    SetChineseMode { chinese: bool },
     PageUp,
     PageDown,
+    GetStatus,
+    NextEngine,
+    GetEngines,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct EngineInfo {
+    pub index: usize,
+    pub ime_name: String,
+    pub icon: Option<String>,
+    pub active: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -25,19 +38,45 @@ pub enum ServerMessage {
     Reset,
     None,
     Config {
-    selkeys: Vec<char>,
-    space_is_index0: bool,
-},
+        selkeys: Vec<char>,
+        space_is_index0: bool,
+        candidate_layout_vertical: bool,
+        ime_name: String,
+    },
+    Status {
+        chinese: bool,
+        #[serde(default)]
+        engine_index: usize,
+        #[serde(default)]
+        ime_name: String,
+        #[serde(default)]
+        icon: Option<String>,
+    },
+    EngineList { engines: Vec<EngineInfo> },
+    EngineChanged {
+        index: usize,
+        ime_name: String,
+        chinese: bool,
+        icon: Option<String>,
+    },
 }
 
-#[derive(Debug, Serialize, Deserialize, Default)]
+#[derive(Debug, Serialize, Deserialize, Default, PartialEq)]
 pub struct Modifiers {
     pub ctrl: bool,
     pub shift: bool,
     pub alt: bool,
 }
 
+#[cfg(unix)]
 pub fn socket_path() -> std::path::PathBuf {
+    // Optional override for isolated test/runs (e.g. a second daemon in CI);
+    // unset in production, where the per-uid run/user path is used.
+    if let Ok(p) = std::env::var("HUKIIME_SOCKET") {
+        if !p.is_empty() {
+            return std::path::PathBuf::from(p);
+        }
+    }
     let uid = unsafe { libc::getuid() };
     std::path::PathBuf::from(format!("/run/user/{}/hukiime.sock", uid))
 }

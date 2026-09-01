@@ -3,6 +3,7 @@ package com.hukiime.ime
 import android.content.res.Configuration
 import android.inputmethodservice.InputMethodService
 import android.os.SystemClock
+import android.util.Log
 import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import android.view.View
@@ -19,6 +20,11 @@ class HukiimeIME : InputMethodService() {
     private var imeName: String = ""
     private var preeditText: String = ""
     private var shiftAlone = false
+    // 熱重載追蹤：記錄已載入的表檔與來源 mtime，焦點時經 mtime 快篩才讀檔
+    private var loadedCin = ""
+    private var loadedToml = ""
+    private var loadedCinMtime = 0L
+    private var loadedTomlMtime = 0L
     private val shiftedSymbols = setOf(
         '!', '@', '#', '$', '%', '^', '&', '*', '(', ')',
         '_', '+', '~', '{', '}', '|', ':', '"', '<', '>', '?'
@@ -31,15 +37,47 @@ class HukiimeIME : InputMethodService() {
 
     private fun tryLoadEngine() {
         val cinFile = File(filesDir, "input.cin")
+        if (!cinFile.exists()) {
+            // Auto-import from the app's external files dir.
+            // On Android TV (no file picker) adb-push the files here:
+            //   /sdcard/Android/data/com.hukiime.ime/files/input.cin
+            // This per-app dir needs no storage permission on any API level,
+            // so it keeps working where the legacy /sdcard auto-import died (API 33+).
+            val extDir = getExternalFilesDir(null)
+            if (extDir != null) {
+                val extCin = File(extDir, "input.cin")
+                if (extCin.exists()) {
+                    extCin.copyTo(cinFile, overwrite = true)
+                    val extToml = File(extDir, "input.toml")
+                    if (extToml.exists()) extToml.copyTo(File(filesDir, "input.toml"), overwrite = true)
+                }
+            }
+        }
         if (!cinFile.exists()) return
         val cin = cinFile.readText()
         val tomlFile = File(filesDir, "input.toml")
         val toml = if (tomlFile.exists()) tomlFile.readText() else DEFAULT_TOML
-        engine = RustEngine(cin, toml)
-        keyLabels = buildKeyLabels(engine!!)
+        val eng = rustEngineOrNull(cin, toml)
+        if (eng == null) return
+        engine = eng
+        loadedCin = cin
+        loadedToml = toml
+        loadedCinMtime = cinFile.lastModified()
+        loadedTomlMtime = tomlFile.lastModified()
+        chineseMode = eng.defaultChinese()
+        keyLabels = buildKeyLabels(eng)
         imeName = extractCinName(cin)
         keyboardView?.setImeName(imeName)
     }
+
+    /** 建立 native 引擎；.so 未載入、解析失敗等任何錯誤都回傳 null（不崩潰）。 */
+    private fun rustEngineOrNull(cin: String, toml: String): RustEngine? =
+        try {
+            RustEngine(cin, toml)
+        } catch (t: Throwable) {
+            Log.w(TAG, "failed to init RustEngine", t)
+            null
+        }
 
     private fun extractCinName(cin: String): String {
         var cname = ""
@@ -104,9 +142,38 @@ class HukiimeIME : InputMethodService() {
     override fun onStartInput(info: EditorInfo?, restarting: Boolean) {
         super.onStartInput(info, restarting)
         if (engine == null) tryLoadEngine()
+        tryDetectReload()
         engine?.reset()
         preeditText = ""
         keyboardView?.setEngineReady(engine != null)
+    }
+
+    /** 熱重載（每次取得焦點時）：.cin/.toml 被外部更新後免重啟 IME 即可生效。
+     *  mtime 快篩（未動過就跳過、免讀檔）；重建失敗（解析錯誤）時保留舊引擎與舊表。 */
+    private fun tryDetectReload() {
+        val cinFile = File(filesDir, "input.cin")
+        if (!cinFile.exists()) return
+        if (cinFile.lastModified() == loadedCinMtime &&
+            File(filesDir, "input.toml").lastModified() == loadedTomlMtime) return
+        val cin = cinFile.readText()
+        val tomlFile = File(filesDir, "input.toml")
+        val toml = if (tomlFile.exists()) tomlFile.readText() else DEFAULT_TOML
+        if (cin == loadedCin && toml == loadedToml) return
+        val eng = engine ?: return
+        if (eng.rebuild(cin, toml)) {
+            loadedCin = cin
+            loadedToml = toml
+            loadedCinMtime = cinFile.lastModified()
+            loadedTomlMtime = tomlFile.lastModified()
+            chineseMode = eng.defaultChinese()
+            keyLabels = buildKeyLabels(eng)
+            imeName = extractCinName(cin)
+            keyboardView?.setImeName(imeName)
+            keyboardView?.setKeyLabels(keyLabels)
+            keyboardView?.updateChineseMode(chineseMode)
+        } else {
+            Log.e(TAG, "hot reload failed (parse error); keeping previous table")
+        }
     }
 
     private fun launchSetup() {
@@ -185,9 +252,11 @@ class HukiimeIME : InputMethodService() {
             return
         }
 
-        // If candidates are showing, check if key is a selkey and commit page-aware
+        // B26/B27: a key that extends the buffer into a valid entry must go
+        // to the engine (extension wins over selection, parity with daemon);
+        // otherwise, with candidates showing, treat selkey as a page-aware pick.
         val allCandidates = eng.candidates()
-        if (allCandidates.isNotEmpty()) {
+        if (allCandidates.isNotEmpty() && !eng.canExtend(key)) {
             val page = keyboardView?.candidatePage() ?: 0
             val absIdx = resolveSelkey(eng, key, page)
             if (absIdx != null) {
@@ -209,6 +278,7 @@ class HukiimeIME : InputMethodService() {
 
     private fun resolveSelkey(eng: RustEngine, key: Char, page: Int): Int? {
         val selkeys = eng.selkeys()
+        // Mirror of sidecar::abs_index (Kotlin cannot share the Rust helper)
         val relIdx = if (eng.spaceIsIndex0()) {
             when (key) {
                 ' ' -> 0
@@ -354,11 +424,13 @@ class HukiimeIME : InputMethodService() {
     }
 
     override fun onDestroy() {
-        engine?.destroy()
+        engine?.close()
         super.onDestroy()
     }
 
     companion object {
+        private const val TAG = "HukiimeIME"
+
         private val NAV_KEYCODES = setOf(
             KeyEvent.KEYCODE_DPAD_LEFT,  KeyEvent.KEYCODE_DPAD_RIGHT,
             KeyEvent.KEYCODE_DPAD_UP,    KeyEvent.KEYCODE_DPAD_DOWN,
@@ -382,7 +454,7 @@ auto_full_up = true
 [switching]
 style = "standalone"
 toggle_key = "shift"
-default_chinese = false
+default_chinese = true
 """
     }
 }

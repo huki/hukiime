@@ -1,0 +1,12 @@
+[Unit]
+Description=hukiime system tray icon
+Requires=hukiimed.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/hukiime-tray
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

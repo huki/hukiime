@@ -58,7 +58,9 @@ use wayland_client::protocol::{wl_buffer, wl_shm_pool, wl_surface};
 use cairo::{Context, Format, ImageSurface};
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::AsFd;
+use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
+use std::time::Instant;
 use virtual_keyboard_v1::{
     zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1,
     zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1,
@@ -78,7 +80,8 @@ impl SocketClient {
     pub fn connect() -> anyhow::Result<Self> {
         let path = socket_path();
         let stream = UnixStream::connect(&path)?;
-        stream.set_read_timeout(Some(std::time::Duration::from_millis(10)))?;
+        // Long failsafe timeout only: normal termination is via None sentinel.
+        stream.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
         let reader = BufReader::new(stream.try_clone()?);
         Ok(Self {
             writer: stream,
@@ -92,7 +95,13 @@ impl SocketClient {
             Err(_) => return vec![],
         };
         if writeln!(self.writer, "{}", json).is_err() {
-            return vec![];
+            // Daemon may have restarted — reconnect and retry once (GTK3/Qt6 parity).
+            if !self.reconnect() {
+                return vec![];
+            }
+            if writeln!(self.writer, "{}", json).is_err() {
+                return vec![];
+            }
         }
         let _ = self.writer.flush();
         let mut responses = Vec::new();
@@ -106,12 +115,26 @@ impl SocketClient {
                         continue;
                     }
                     if let Ok(resp) = serde_json::from_str::<ServerMessage>(trimmed) {
-                        responses.push(resp);
+                        match resp {
+                            ServerMessage::None => break, // sentinel: end of response
+                            other => responses.push(other),
+                        }
                     }
                 }
             }
         }
         responses
+    }
+
+    fn reconnect(&mut self) -> bool {
+        match Self::connect() {
+            Ok(fresh) => {
+                self.writer = fresh.writer;
+                self.reader = fresh.reader;
+                true
+            }
+            Err(_) => false,
+        }
     }
 }
 
@@ -122,6 +145,11 @@ pub struct CandidateWindow {
     popup: Option<zwp_input_popup_surface_v2::ZwpInputPopupSurfaceV2>,
     selkeys: Vec<char>,
     space_is_index0: bool,
+    vertical: bool,
+    // Keep previous frame's buffer alive until after the next commit so the
+    // compositor is never reading a buffer we've already freed.
+    _prev_buffer: Option<wl_buffer::WlBuffer>,
+    _prev_pool: Option<wl_shm_pool::WlShmPool>,
 }
 
 impl CandidateWindow {
@@ -133,11 +161,17 @@ impl CandidateWindow {
             popup: None,
             selkeys: vec!['\'', '[', ']', '-', '\\', '"', '{', '}', '_'],
             space_is_index0: true,
+            vertical: false,
+            _prev_buffer: None,
+            _prev_pool: None,
         }
     }
     pub fn update_selkeys(&mut self, selkeys: Vec<char>, space_is_index0: bool) {
         self.selkeys = selkeys;
         self.space_is_index0 = space_is_index0;
+    }
+    pub fn update_layout(&mut self, vertical: bool) {
+        self.vertical = vertical;
     }
     fn create_popup(
         &mut self,
@@ -153,49 +187,83 @@ impl CandidateWindow {
         self.draw(shm, qh);
     }
 
+    fn selkey_for(&self, i: usize) -> String {
+        if i == 0 && self.space_is_index0 {
+            return '\u{2423}'.to_string(); // ␣ space selects index 0
+        }
+        let sel_i = if self.space_is_index0 { i - 1 } else { i };
+        self.selkeys.get(sel_i).map(|c| c.to_string()).unwrap_or_default()
+    }
+
     fn draw(&mut self, shm: &wl_shm::WlShm, qh: &QueueHandle<ImeState>) {
         let surface = match &self.surface {
             Some(s) => s.clone(),
             None => return,
         };
 
-        let mut text = String::new();
-        for (i, cand) in self.current_candidates.iter().take(10).enumerate() {
-            if i > 0 { text.push(' '); }
-            if i == 0 && self.space_is_index0 {
-                text.push('\u{2423}'); // space selects index 0
-            } else if i == 0 && !self.space_is_index0 {
-                if let Some(sel) = self.selkeys.get(0) {
-                    text.push(*sel);
-                }
-            } else if let Some(sel) = self.selkeys.get(if self.space_is_index0 { i - 1 } else { i }) {
-                text.push(*sel);
-            }
-            text.push_str(cand);
-        }
+        let n = self.current_candidates.len().min(10);
+        if n == 0 { return; }
 
-        let (width, height) = (400i32, 40i32);
-        let stride = width * 4;
-        let size = (stride * height) as usize;
+        let (width, height, stride, size) = if self.vertical {
+            let row_h = 28i32;
+            let w = 60i32;
+            let h = row_h * n as i32;
+            (w, h, w * 4, (w * 4 * h) as usize)
+        } else {
+            let w = 400i32;
+            let h = 40i32;
+            (w, h, w * 4, (w * 4 * h) as usize)
+        };
 
         let mut cairo_surface = ImageSurface::create(Format::ARgb32, width, height)
             .expect("failed to create cairo surface");
         {
             let cr = Context::new(&cairo_surface).expect("failed to create cairo context");
-            cr.set_source_rgba(0.0, 0.0, 0.0, 0.85);
-            cr.paint().ok();
-            cr.set_source_rgba(1.0, 1.0, 1.0, 1.0);
             cr.select_font_face("Noto Sans CJK TC", cairo::FontSlant::Normal, cairo::FontWeight::Normal);
             cr.set_font_size(20.0);
-            cr.move_to(10.0, 28.0);
-            cr.show_text(&text).ok();
+
+            if self.vertical {
+                let row_h = 28.0f64;
+                let baseline_offset = row_h - 7.0;
+                for (i, cand) in self.current_candidates.iter().take(10).enumerate() {
+                    // alternate row background
+                    if i % 2 == 0 {
+                        cr.set_source_rgba(0.0, 0.0, 0.0, 0.85);
+                    } else {
+                        cr.set_source_rgba(0.1, 0.1, 0.1, 0.90);
+                    }
+                    cr.rectangle(0.0, i as f64 * row_h, width as f64, row_h);
+                    cr.fill().ok();
+
+                    let y = i as f64 * row_h + baseline_offset;
+                    cr.set_source_rgba(1.0, 1.0, 1.0, 1.0);
+                    // selkey column (left-aligned at x=5)
+                    cr.move_to(5.0, y);
+                    cr.show_text(&self.selkey_for(i)).ok();
+                    // candidate column (left-aligned at x=24)
+                    cr.move_to(24.0, y);
+                    cr.show_text(cand).ok();
+                }
+            } else {
+                cr.set_source_rgba(0.0, 0.0, 0.0, 0.85);
+                cr.paint().ok();
+                cr.set_source_rgba(1.0, 1.0, 1.0, 1.0);
+                let mut text = String::new();
+                for (i, cand) in self.current_candidates.iter().take(10).enumerate() {
+                    if i > 0 { text.push(' '); }
+                    text.push_str(&self.selkey_for(i));
+                    text.push_str(cand);
+                }
+                cr.move_to(10.0, 28.0);
+                cr.show_text(&text).ok();
+            }
         }
         cairo_surface.flush();
 
         let data = cairo_surface.data().expect("failed to get cairo surface data");
 
-        use std::os::unix::io::AsFd;
         use std::io::Write;
+        use std::os::unix::io::AsFd;
         let mut tmp = tempfile::tempfile().expect("failed to create tempfile");
         tmp.write_all(&data).expect("failed to write tempfile");
 
@@ -209,6 +277,11 @@ impl CandidateWindow {
         surface.attach(Some(&buffer), 0, 0);
         surface.damage_buffer(0, 0, width, height);
         surface.commit();
+
+        // Replace prev with current; old prev is dropped here (compositor has
+        // already processed the previous commit by the time we draw again).
+        self._prev_buffer = Some(buffer);
+        self._prev_pool = Some(pool);
     }
 
     pub fn show(
@@ -235,6 +308,21 @@ impl CandidateWindow {
 
     pub fn hide(&mut self) {
         self.visible = false;
+        // Unmap the surface by attaching a null buffer instead of destroying
+        // the popup object. Destroying and recreating on every hide/show causes
+        // the compositor to see rapid create/destroy cycles which leave residual
+        // windows and cause flickering during fast typing.
+        if let Some(surface) = &self.surface {
+            surface.attach(None, 0, 0);
+            surface.commit();
+        }
+        self._prev_buffer = None;
+        self._prev_pool = None;
+    }
+
+    pub fn cleanup(&mut self) {
+        self._prev_buffer = None;
+        self._prev_pool = None;
         if let Some(popup) = self.popup.take() {
             popup.destroy();
         }
@@ -243,6 +331,112 @@ impl CandidateWindow {
         }
     }
 
+}
+
+pub struct ModePopup {
+    surface: Option<wl_surface::WlSurface>,
+    popup: Option<zwp_input_popup_surface_v2::ZwpInputPopupSurfaceV2>,
+    _prev_buffer: Option<wl_buffer::WlBuffer>,
+    _prev_pool: Option<wl_shm_pool::WlShmPool>,
+}
+
+impl ModePopup {
+    pub fn new() -> Self {
+        Self { surface: None, popup: None, _prev_buffer: None, _prev_pool: None }
+    }
+
+    pub fn show(
+        &mut self,
+        text: &str,
+        compositor: Option<&wl_compositor::WlCompositor>,
+        shm: Option<&wl_shm::WlShm>,
+        im: Option<&zwp_input_method_v2::ZwpInputMethodV2>,
+        qh: &QueueHandle<ImeState>,
+    ) {
+        // Create once; reuse on subsequent shows to avoid the flicker/residual caused
+        // by rapid destroy-recreate cycles (same fix as CandidateWindow).
+        if self.popup.is_none() {
+            if let (Some(c), Some(i)) = (compositor, im) {
+                let surface = c.create_surface(qh, ());
+                let popup = i.get_input_popup_surface(&surface, qh, ());
+                self.surface = Some(surface);
+                self.popup = Some(popup);
+            }
+        }
+        if let Some(shm) = shm {
+            self.draw(text, shm, qh);
+        }
+    }
+
+    fn draw(&mut self, text: &str, shm: &wl_shm::WlShm, qh: &QueueHandle<ImeState>) {
+        let surface = match &self.surface {
+            Some(s) => s.clone(),
+            None => return,
+        };
+
+        let font_size = 20.0f64;
+        let pad_x = 10.0f64;
+        let pad_y = 8.0f64;
+
+        // Measure text width with a temporary cairo surface
+        let text_w = {
+            let tmp = ImageSurface::create(Format::ARgb32, 1, 1).unwrap();
+            let cr = Context::new(&tmp).unwrap();
+            cr.select_font_face("Noto Sans CJK TC", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
+            cr.set_font_size(font_size);
+            cr.text_extents(text)
+                .map(|e| e.width())
+                .unwrap_or(font_size * text.chars().count() as f64)
+        };
+
+        let width = (text_w + pad_x * 2.0).ceil() as i32;
+        let height = (font_size + pad_y * 2.0).ceil() as i32;
+        let stride = width * 4;
+        let size = (stride * height) as usize;
+
+        let mut cairo_surface = ImageSurface::create(Format::ARgb32, width, height)
+            .expect("failed to create cairo surface");
+        {
+            let cr = Context::new(&cairo_surface).unwrap();
+            cr.select_font_face("Noto Sans CJK TC", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
+            cr.set_font_size(font_size);
+
+            // Background
+            cr.set_source_rgba(0.18, 0.18, 0.18, 0.92);
+            cr.paint().ok();
+
+            // Text
+            cr.set_source_rgba(1.0, 1.0, 1.0, 1.0);
+            cr.move_to(pad_x, font_size + pad_y - 2.0);
+            cr.show_text(text).ok();
+        }
+        cairo_surface.flush();
+
+        let data = cairo_surface.data().expect("failed to get cairo surface data");
+        let mut tmp = tempfile::tempfile().expect("failed to create tempfile");
+        tmp.write_all(&data).expect("failed to write tempfile");
+
+        let pool = shm.create_pool(tmp.as_fd(), size as i32, qh, ());
+        let buffer = pool.create_buffer(0, width, height, stride, wl_shm::Format::Argb8888, qh, ());
+
+        surface.attach(Some(&buffer), 0, 0);
+        surface.damage_buffer(0, 0, width, height);
+        surface.commit();
+
+        self._prev_buffer = Some(buffer);
+        self._prev_pool = Some(pool);
+    }
+
+    pub fn hide(&mut self) {
+        // Unmap by attaching null buffer — don't destroy the popup object,
+        // to avoid residual windows and flickering from rapid create/destroy cycles.
+        if let Some(surface) = &self.surface {
+            surface.attach(None, 0, 0);
+            surface.commit();
+        }
+        self._prev_buffer = None;
+        self._prev_pool = None;
+    }
 }
 
 pub struct ImeState {
@@ -271,6 +465,10 @@ pub struct ImeState {
     pub vk: Option<ZwpVirtualKeyboardV1>,
     pub pending_forward: Vec<(u32, u32, u32, u32)>, // (time, key, state, mods_depressed)
     pub candidate_window: CandidateWindow,
+    pub mode_popup: ModePopup,
+    pub mode_popup_dismiss_at: Option<Instant>,
+    pub pending_popup: Option<String>,
+    pub ime_name: String,
 }
 
 impl ImeState {
@@ -301,6 +499,10 @@ impl ImeState {
             vk: None,
             pending_forward: Vec::new(),
             candidate_window: CandidateWindow::new(),
+            mode_popup: ModePopup::new(),
+            mode_popup_dismiss_at: None,
+            pending_popup: None,
+            ime_name: String::new(),
         }
     }
 }
@@ -376,18 +578,16 @@ impl Dispatch<zwp_input_method_v2::ZwpInputMethodV2, ()> for ImeState {
             zwp_input_method_v2::Event::Deactivate => {
                 state.active = false;
                 state.keys_down.clear();
-                // forwarded_keys is cleared on next Activate, not here
-                // (clearing here causes key repeats after focus switch to miss sticky routing)
                 state.shift_pending = false;
-                state
-                    .pending
-                    .push((state.serial, ClientMessage::Deactivate));
-                if let Some(grab) = state.grab.take() {
-                    grab.release();
-                }
+                state.pending.push((state.serial, ClientMessage::Deactivate));
+                // Keep the keyboard grab active across Deactivate/Activate cycles.
+                // Releasing it creates a timing window where physical key events (e.g. F2)
+                // bypass the grab and may be dropped or arrive at the wrong target.
+                // While inactive, the Key handler forwards everything via vk (pass-through).
             }
             zwp_input_method_v2::Event::Done => {
-                if state.active && state.grab.is_none() {
+                // Create the grab once; it persists across Deactivate/Activate cycles.
+                if state.grab.is_none() {
                     if let Some(im) = &state.im {
                         let grab = im.grab_keyboard(qh, ());
                         state.grab = Some(grab);
@@ -454,6 +654,20 @@ impl Dispatch<zwp_input_method_keyboard_grab_v2::ZwpInputMethodKeyboardGrabV2, (
                 let pressed = key_state == WEnum::Value(wl_keyboard::KeyState::Pressed);
 
                 if !state.active {
+                    // Grab is persistent; when no text input is active all keys must be forwarded
+                    // via vk so they reach the focused window (e.g. Remmina, games). This includes
+                    // modifier keys (Shift/Ctrl/Alt) — the Modifiers event only updates modifier
+                    // state but does not deliver key press/release events to the focused window.
+                    let cur_mods = (if state.ctrl_pressed { 0x4u32 } else { 0 })
+                        | (if state.alt_pressed  { 0x8u32 } else { 0 })
+                        | (if state.shift_pressed { 0x1u32 } else { 0 })
+                        | state.mods_locked;
+                    if pressed {
+                        state.forwarded_keys.insert(key);
+                        state.pending_forward.push((time, key, 1, cur_mods));
+                    } else if state.forwarded_keys.remove(&key) {
+                        state.pending_forward.push((time, key, 0, cur_mods));
+                    }
                     return;
                 }
 
@@ -489,8 +703,10 @@ impl Dispatch<zwp_input_method_keyboard_grab_v2::ZwpInputMethodKeyboardGrabV2, (
 
                 // Sticky routing: routing decision (vk vs daemon) is made at initial press and
                 // reused for all repeat/release events. This ensures Ctrl+A repeats still go to
-                // vk even after Ctrl is released. Shift is excluded (handled by tap detection).
-                if !is_shift_key {
+                // vk even after Ctrl is released. Shift is excluded from normal sticky routing
+                // (handled by tap detection below) UNLESS it was forwarded while !active, in which
+                // case its release must also be forwarded (not consumed by tap detection).
+                if !is_shift_key || state.forwarded_keys.contains(&key) {
                     if !pressed || is_repeat {
                         if state.forwarded_keys.contains(&key) {
                             state.pending_forward.push((time, key, if pressed { 1 } else { 0 }, cur_mods));
@@ -513,6 +729,30 @@ impl Dispatch<zwp_input_method_keyboard_grab_v2::ZwpInputMethodKeyboardGrabV2, (
                         || state.keys_down.contains(&56)
                         || state.keys_down.contains(&100)
                         || (cur_mods & 0x8) != 0;
+                    // Ctrl+Space → toggle Chinese mode (exception to Rule 1)
+                    if ctrl_held && ch == ' ' && pressed && !is_repeat {
+                        state.chinese_mode = !state.chinese_mode;
+                        state.pending.push((serial, ClientMessage::SetChineseMode { chinese: state.chinese_mode }));
+                        // Cancel queued Ctrl forward so the app never sees it.
+                        // Forwarding Ctrl to the app causes cursor-rectangle updates that
+                        // reposition the mode popup to an invisible location.
+                        state.pending_forward.retain(|(_, k, _, _)| *k != 29 && *k != 97);
+                        state.forwarded_keys.remove(&29);
+                        state.forwarded_keys.remove(&97);
+                        return;
+                    }
+                    // Ctrl+Shift → cycle engines
+                    if ctrl_held && is_shift_key {
+                        if pressed && !is_repeat {
+                            state.pending.push((serial, ClientMessage::NextEngine));
+                        }
+                        state.shift_pending = false;
+                        // Cancel queued Ctrl forward for the same reason as Ctrl+Space.
+                        state.pending_forward.retain(|(_, k, _, _)| *k != 29 && *k != 97);
+                        state.forwarded_keys.remove(&29);
+                        state.forwarded_keys.remove(&97);
+                        return;
+                    }
                     if ctrl_held || alt_held {
                         state.forwarded_keys.insert(key);
                         state.pending_forward.push((time, key, 1, cur_mods));
@@ -568,7 +808,9 @@ impl Dispatch<zwp_input_method_keyboard_grab_v2::ZwpInputMethodKeyboardGrabV2, (
                     if send_to_daemon {
                         state.pending.push((serial, ClientMessage::KeyEvent {
                             key: ch,
-                            modifiers: Modifiers { ctrl: false, shift: false, alt: false },
+                            // Carry the real shift state: the daemon's PIME branch
+                            // (Shift+printable → commit literal) relies on it.
+                            modifiers: Modifiers { ctrl: false, shift: effective_shift, alt: false },
                         }));
                     } else {
                         state.forwarded_keys.insert(key);
@@ -685,8 +927,40 @@ pub fn run() -> anyhow::Result<()> {
     state.forwarded_keys.clear();
     state.keys_down.clear();
     loop {
-        event_queue.blocking_dispatch(&mut state)?;
+        // When mode popup is active, dispatch with a timeout so we can dismiss
+        // it after 1 second even with no incoming Wayland events.
+        event_queue.dispatch_pending(&mut state)?;
+        if let Some(guard) = event_queue.prepare_read() {
+            let timeout_ms: i32 = if state.pending_popup.is_some() {
+                500
+            } else {
+                match state.mode_popup_dismiss_at {
+                    Some(dismiss_at) => {
+                        let now = Instant::now();
+                        if now >= dismiss_at {
+                            0
+                        } else {
+                            (dismiss_at - now).as_millis().min(i32::MAX as u128) as i32
+                        }
+                    }
+                    None => -1,
+                }
+            };
+            let raw_fd = guard.connection_fd().as_raw_fd();
+            let mut pfd = libc::pollfd { fd: raw_fd, events: libc::POLLIN, revents: 0 };
+            unsafe { libc::poll(&mut pfd, 1, timeout_ms); }
+            let _ = guard.read();
+        }
+        event_queue.dispatch_pending(&mut state)?;
         event_queue.flush()?;
+
+        // Dismiss mode popup when its timer expires
+        if let Some(dismiss_at) = state.mode_popup_dismiss_at {
+            if Instant::now() >= dismiss_at {
+                state.mode_popup.hide();
+                state.mode_popup_dismiss_at = None;
+            }
+        }
 
         let pending: Vec<(u32, ClientMessage)> = state.pending.drain(..).collect();
         let compositor_clone = state.compositor.clone();
@@ -694,6 +968,9 @@ pub fn run() -> anyhow::Result<()> {
         let im_clone = state.im.clone();
         let qh = event_queue.handle();
         for (_serial, msg) in pending {
+            if state.socket.is_none() {
+                state.socket = SocketClient::connect().ok();
+            }
             let responses = if let Some(socket) = &mut state.socket {
                 socket.send(msg)
             } else {
@@ -717,8 +994,10 @@ pub fn run() -> anyhow::Result<()> {
                             state.candidate_window.hide();
                         }
                         ServerMessage::Reset => {
-                            im.set_preedit_string(String::new(), 0, 0);
-                            im.commit(state.serial);
+                            if state.composing {
+                                im.set_preedit_string(String::new(), 0, 0);
+                                im.commit(state.serial);
+                            }
                             state.candidate_window.hide();
                             state.composing = false;
                         }
@@ -735,6 +1014,12 @@ pub fn run() -> anyhow::Result<()> {
                         }
                         ServerMessage::ModeChanged { chinese } => {
                             state.chinese_mode = chinese;
+                            let text = if chinese {
+                                if state.ime_name.is_empty() { "中".to_string() } else { state.ime_name.clone() }
+                            } else {
+                                "EN".to_string()
+                            };
+                            state.pending_popup = Some(text);
                         }
                         ServerMessage::ShowCandidates { candidates } => {
                             if !candidates.is_empty() {
@@ -743,13 +1028,34 @@ pub fn run() -> anyhow::Result<()> {
                                 state.candidate_window.hide();
                             }
                         }
-                        ServerMessage::None => {}
-                        ServerMessage::Config { selkeys, space_is_index0 } => {
+                        ServerMessage::None | ServerMessage::Status { .. } | ServerMessage::EngineList { .. } => {}
+                        ServerMessage::Config { selkeys, space_is_index0, candidate_layout_vertical, ime_name } => {
                             state.candidate_window.update_selkeys(selkeys, space_is_index0);
+                            state.candidate_window.update_layout(candidate_layout_vertical);
+                            state.ime_name = ime_name;
+                        }
+                        ServerMessage::EngineChanged { index: _, ime_name, chinese, icon: _ } => {
+                            state.ime_name = ime_name.clone();
+                            state.chinese_mode = chinese;
+                            let text = if chinese {
+                                if ime_name.is_empty() { "中".to_string() } else { ime_name.clone() }
+                            } else {
+                                "EN".to_string()
+                            };
+                            state.pending_popup = Some(text);
                         }
                     }
                 }
             }
+        }
+
+        // Show deferred mode popup once Ctrl is released.
+        // We defer because zwp_input_popup_surface_v2 is positioned by the compositor
+        // using the text input cursor rectangle, which may be (0,0,0,0) while Ctrl is held.
+        if state.pending_popup.is_some() && !state.ctrl_pressed {
+            let text = state.pending_popup.take().unwrap();
+            state.mode_popup.show(&text, compositor_clone.as_ref(), shm_clone.as_ref(), im_clone.as_ref(), &qh);
+            state.mode_popup_dismiss_at = Some(Instant::now() + std::time::Duration::from_millis(400));
         }
 
         // Forward keys via vk. Set the modifier state captured at event time before each key,
