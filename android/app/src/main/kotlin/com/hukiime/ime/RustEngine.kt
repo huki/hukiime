@@ -48,6 +48,9 @@ class RustEngine(cinContent: String, tomlContent: String) : AutoCloseable {
     /** Whether `key` extends the current buffer into a valid entry (B26/B27). */
     fun canExtend(key: Char): Boolean = canExtend(ptr, key) != 0.toByte()
 
+    /** 熱重載：以新的 .cin/.toml 在原指標位置重建引擎；失敗保留舊引擎並回傳 false。 */
+    fun rebuild(cin: String, toml: String): Boolean = rebuild(ptr, cin, toml) != 0.toByte()
+
     private fun parseOutput(json: String): EngineOutput {
         return try {
             val obj = JSONObject(json)
@@ -80,6 +83,7 @@ class RustEngine(cinContent: String, tomlContent: String) : AutoCloseable {
     private external fun spaceIsIndex0(ptr: Long): Byte
     private external fun defaultChinese(ptr: Long): Byte
     private external fun canExtend(ptr: Long, key: Char): Byte
+    private external fun rebuild(ptr: Long, cin: String, toml: String): Byte
 
     companion object {
         // static external：Cleaner 執行緒與 close() 都經此釋放，

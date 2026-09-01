@@ -20,6 +20,11 @@ class HukiimeIME : InputMethodService() {
     private var imeName: String = ""
     private var preeditText: String = ""
     private var shiftAlone = false
+    // 熱重載追蹤：記錄已載入的表檔與來源 mtime，焦點時經 mtime 快篩才讀檔
+    private var loadedCin = ""
+    private var loadedToml = ""
+    private var loadedCinMtime = 0L
+    private var loadedTomlMtime = 0L
     private val shiftedSymbols = setOf(
         '!', '@', '#', '$', '%', '^', '&', '*', '(', ')',
         '_', '+', '~', '{', '}', '|', ':', '"', '<', '>', '?'
@@ -55,6 +60,10 @@ class HukiimeIME : InputMethodService() {
         val eng = rustEngineOrNull(cin, toml)
         if (eng == null) return
         engine = eng
+        loadedCin = cin
+        loadedToml = toml
+        loadedCinMtime = cinFile.lastModified()
+        loadedTomlMtime = tomlFile.lastModified()
         chineseMode = eng.defaultChinese()
         keyLabels = buildKeyLabels(eng)
         imeName = extractCinName(cin)
@@ -133,9 +142,38 @@ class HukiimeIME : InputMethodService() {
     override fun onStartInput(info: EditorInfo?, restarting: Boolean) {
         super.onStartInput(info, restarting)
         if (engine == null) tryLoadEngine()
+        tryDetectReload()
         engine?.reset()
         preeditText = ""
         keyboardView?.setEngineReady(engine != null)
+    }
+
+    /** 熱重載（每次取得焦點時）：.cin/.toml 被外部更新後免重啟 IME 即可生效。
+     *  mtime 快篩（未動過就跳過、免讀檔）；重建失敗（解析錯誤）時保留舊引擎與舊表。 */
+    private fun tryDetectReload() {
+        val cinFile = File(filesDir, "input.cin")
+        if (!cinFile.exists()) return
+        if (cinFile.lastModified() == loadedCinMtime &&
+            File(filesDir, "input.toml").lastModified() == loadedTomlMtime) return
+        val cin = cinFile.readText()
+        val tomlFile = File(filesDir, "input.toml")
+        val toml = if (tomlFile.exists()) tomlFile.readText() else DEFAULT_TOML
+        if (cin == loadedCin && toml == loadedToml) return
+        val eng = engine ?: return
+        if (eng.rebuild(cin, toml)) {
+            loadedCin = cin
+            loadedToml = toml
+            loadedCinMtime = cinFile.lastModified()
+            loadedTomlMtime = tomlFile.lastModified()
+            chineseMode = eng.defaultChinese()
+            keyLabels = buildKeyLabels(eng)
+            imeName = extractCinName(cin)
+            keyboardView?.setImeName(imeName)
+            keyboardView?.setKeyLabels(keyLabels)
+            keyboardView?.updateChineseMode(chineseMode)
+        } else {
+            Log.e(TAG, "hot reload failed (parse error); keeping previous table")
+        }
     }
 
     private fun launchSetup() {

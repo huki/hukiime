@@ -411,6 +411,13 @@ hukiime-ctl remove 1
   - ime-core tests 24/24 (adds 2 `can_extend` cases: Ambiguous + Composing); full workspace build + tests green
 - [x] **B27**: Android page>0 selkey/root hijacked by candidate commit — same root cause and same fix as B26: at page>0 `abs = page*10+idx` is always in range, so the old interception committed the wrong (stale-page) candidate (B3-class bug) and blocked starting a new sequence. The `canExtend` guard now lets any extendable key reach the engine in every state; only true selection picks commit.
 
+### Completed ✓ (2026-08-31, 3)
+- [x] **Android hot reload**: `.cin`/`.toml` changes now take effect on the next focus without restarting the IME
+  - Rust (`hukiime-android`): extracted `parse_engine()` shared by `create` + new `Java_..._rebuild()` native — replaces the engine in place; on parse failure returns 0 and leaves the old engine untouched
+  - Kotlin (`HukiimeIME`): `tryDetectReload()` on `onStartInput` — mtime fast-check (skip if unchanged, no file read), then content-diff, then `eng.rebuild()`; on success refreshes keyLabels/imeName/chineseMode; on failure keeps the previous table. Tracks `loadedCin`/`loadedToml` + their `lastModified`
+  - `RustEngine`: new `rebuild(cin, toml): Boolean` external + companion `rebuildNative`
+  - Tests: 2 unit tests in `hukiime-android` (cin overrides applied + engine commits; malformed chardef rejected); ime-core/workspace green; Kotlin compileDebugKotlin + buildRustLibs (3 ABI) green
+
 ### Pending Fixes (B 編號與 docs/STATUS.md 一致)
 
 **High priority:**
@@ -503,7 +510,7 @@ Key code locations:
 - [ ] xkbcommon integration (currently hardcoded US keyboard layout)
 - [ ] GTK3 candidate window follows cursor
 - [ ] XIM server support (for Wine/XWayland apps)
-- [ ] Android: handle .cin/.toml reload without restarting IME
+- [x] Android: handle .cin/.toml reload without restarting IME (2026-08-31)
 - [ ] 繁轉簡輸出模式 (Traditional→Simplified conversion on commit; char lookup table from OpenCC dict; toggle in UI; shared in ime-core)
 
 ### Long Term
