@@ -168,7 +168,10 @@ impl TableEngine {
         // Implicit-select the first candidate and begin composing with it —
         // parity with handle_candidate_open (old bug: `=` was pushed onto the
         // buffer, `x=` was invalid → do_reset() swallowed the key).
-        if self.is_mode_key(key) && !self.candidates.is_empty() {
+        // Guard `!can_extend(key)`: when the mode key is itself a valid
+        // continuation of the buffer (e.g. `=` → `==` → `===`), it is a
+        // normal extension, not a new word — fall through to buffer-push.
+        if self.is_mode_key(key) && !self.candidates.is_empty() && !self.can_extend(key) {
             let word = self.candidates[0].clone();
             self.reset_silent();
             self.buffer.push(key);
@@ -848,6 +851,32 @@ a' 丁
             other => panic!("'=' after Ambiguous 'x' must be CommitAndCompose, got {:?}", other),
         }
         assert_eq!(e.buffer(), &['='], "buffer must now hold the mode key '=' for the =X word");
+    }
+
+    /// B30: `==` / `===` — the mode key used as a CONTINUATION of the same word
+    /// (buffer already led by `=`) must EXTEND the buffer to `==` / `===` and show
+    /// that word's real candidates (10 each in dayi3), NOT implicit-select 區 the
+    /// way B29 does for a NEW word. B29's guard `!can_extend('=')` is what keeps
+    /// the two apart (old B29 bug: typing `=` `=` committed 區 twice).
+    #[test]
+    fn test_mode_key_extends_same_word() {
+        let mut e = make_engine();
+        let out1 = e.process_key('=');
+        assert!(matches!(out1, ImeOutput::ShowCandidates(_)),
+                "'=' should be Ambiguous, got {:?}", out1);
+        assert_eq!(e.buffer(), &['=']);
+
+        let out2 = e.process_key('=');
+        assert!(
+            matches!(out2, ImeOutput::ShowCandidates(ref cl) if cl.len() == 10 && cl[0] != "區"),
+            "second '=' must extend to '==' (10 candidates, not 區), got {:?}", out2);
+        assert_eq!(e.buffer(), &['=', '='], "buffer must be '=='");
+
+        let out3 = e.process_key('=');
+        assert!(
+            matches!(out3, ImeOutput::ShowCandidates(ref cl) if cl.len() == 10),
+            "third '=' must extend to '===' (10 candidates), got {:?}", out3);
+        assert_eq!(e.buffer(), &['=', '=', '='], "buffer must be '==='");
     }
 
     /// B8: the '\x00' solo-modifier sentinel must be absorbed in every state and
