@@ -4,13 +4,13 @@ import AppKit
 @objc(HukiimeInputController)
 class HukiimeInputController: IMKInputController {
 
-    // One engine per controller (per text-input client). Engine state resets on window switch.
-    private var engine: RustEngine?
     private var candidatesPanel: IMKCandidates!
     private var chineseMode = false
     private var composing = false
-    // Shift tap detection: true from shift-down until another key is pressed or shift-up
     private var shiftDown = false
+
+    // Current engine slot (points into EngineManager.shared)
+    private var engine: RustEngine? { EngineManager.shared.current?.engine }
 
     override init!(server: IMKServer!, delegate: Any!, client: Any!) {
         super.init(server: server, delegate: delegate, client: client)
@@ -18,7 +18,6 @@ class HukiimeInputController: IMKInputController {
             server: server,
             panelType: kIMKSingleColumnScrollingCandidatePanel
         )
-        engine = AppDelegate.loadEngine()
     }
 
     // Tell IMKit we also want flagsChanged events (for Shift tap detection)
@@ -35,13 +34,20 @@ class HukiimeInputController: IMKInputController {
         if event.modifierFlags.contains(.shift) { shiftDown = false }
 
         let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-            .subtracting(.shift)  // ignore shift for this check
+            .subtracting(.shift)
+
+        // Ctrl+Shift → cycle to next engine
+        if mods.contains(.control) && event.modifierFlags.contains(.shift) {
+            switchToNextEngine(client: sender)
+            return true
+        }
+
         // Ctrl / Option combos always pass through
         if mods.contains(.control) || mods.contains(.option) { return false }
 
         if !chineseMode { return false }
 
-        // PgUp/PgDn: page through candidates (IMKCandidates can't receive these events directly)
+        // PgUp/PgDn: page through candidates
         if composing {
             switch event.keyCode {
             case 116: // Page Up
@@ -68,7 +74,7 @@ class HukiimeInputController: IMKInputController {
 
         guard let scalar = mappedScalar(event) else { return false }
 
-        // BS when not composing: pass through to text client (engine would return Reset and consume it)
+        // BS when not composing: pass through
         if !composing, scalar.value == 0x08 { return false }
 
         // On page 2+: handle selkey/space directly (engine only knows page-0 indices).
@@ -107,6 +113,23 @@ class HukiimeInputController: IMKInputController {
         return handleEngineKey(scalar, client: sender)
     }
 
+    // MARK: - Engine switching
+
+    private func switchToNextEngine(client: Any!) {
+        if composing, let c = client {
+            let raw = engine?.preedit ?? ""
+            if !raw.isEmpty { commit(raw, client: c) }
+            clearPreedit(client: c)
+        }
+        hideCandidates()
+        composing = false
+
+        guard let slot = EngineManager.shared.nextEngine() else { return }
+        if let appDelegate = NSApp.delegate as? AppDelegate {
+            appDelegate.updateStatusItem(chinese: chineseMode, slot: slot)
+        }
+    }
+
     // MARK: - Shift tap
 
     private func handleFlagsChanged(_ event: NSEvent) -> Bool {
@@ -135,6 +158,9 @@ class HukiimeInputController: IMKInputController {
             hideCandidates()
             engine?.reset()
             composing = false
+        }
+        if let appDelegate = NSApp.delegate as? AppDelegate {
+            appDelegate.updateStatusItem(chinese: chineseMode)
         }
     }
 
@@ -244,13 +270,11 @@ class HukiimeInputController: IMKInputController {
 
     // MARK: - Key mapping
 
-    // Translates NSEvent keyCode + characters into a Unicode.Scalar for the engine.
-    // Remaps macOS special keys to the chars the engine expects.
     private func mappedScalar(_ event: NSEvent) -> Unicode.Scalar? {
         switch event.keyCode {
-        case 51: return Unicode.Scalar(0x08)   // Backspace → BS
-        case 117: return Unicode.Scalar(0x7f)  // Forward Delete → DEL
-        case 53: return Unicode.Scalar(0x1b)   // Escape
+        case 51: return Unicode.Scalar(0x08)     // Backspace → BS
+        case 117: return Unicode.Scalar(0x7f)    // Forward Delete → DEL
+        case 53: return Unicode.Scalar(0x1b)     // Escape
         case 36, 76: return Unicode.Scalar(0x0a) // Return / Numpad Enter → LF
         default:
             return event.characters?.unicodeScalars.first
@@ -265,7 +289,6 @@ class HukiimeInputController: IMKInputController {
 
     override func deactivateServer(_ sender: Any!) {
         if composing, let client = sender {
-            // Commit raw buffer on focus loss
             let raw = engine?.preedit ?? ""
             if !raw.isEmpty { commit(raw, client: client) }
             clearPreedit(client: client)

@@ -1,17 +1,20 @@
 import Cocoa
 
-/// Minimal setup window: lets the user import dayi3.cin and dayi3.toml
-/// into ~/Library/Application Support/Hukiime/.
-class SetupWindowController: NSWindowController {
+class SetupWindowController: NSWindowController, NSTableViewDataSource, NSTableViewDelegate {
     static let shared = SetupWindowController()
 
-    private var cinLabel  = NSTextField(labelWithString: ".cin:  not imported")
-    private var tomlLabel = NSTextField(labelWithString: ".toml: not imported")
+    private var tableView = NSTableView()
+    private var scrollView = NSScrollView()
+    private var addBtn = NSButton()
+    private var removeBtn = NSButton()
+    private var statusLabel = NSTextField(labelWithString: "")
+
+    private var entries: [EngineEntryJSON] = []
 
     convenience init() {
         let win = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 400, height: 220),
-            styleMask: [.titled, .closable],
+            contentRect: NSRect(x: 0, y: 0, width: 480, height: 320),
+            styleMask: [.titled, .closable, .resizable],
             backing: .buffered,
             defer: false
         )
@@ -21,91 +24,207 @@ class SetupWindowController: NSWindowController {
         buildUI()
     }
 
-    private var statusLabel = NSTextField(labelWithString: "")
-    private var doneBtn: NSButton!
+    // MARK: - UI
 
     private func buildUI() {
         guard let content = window?.contentView else { return }
 
-        let title = NSTextField(labelWithString: "Import input method data files")
+        let title = NSTextField(labelWithString: "Input Method Engines")
         title.font = .boldSystemFont(ofSize: 14)
-        title.frame = NSRect(x: 20, y: 180, width: 360, height: 24)
+        title.translatesAutoresizingMaskIntoConstraints = false
         content.addSubview(title)
 
-        cinLabel.frame  = NSRect(x: 20, y: 145, width: 360, height: 20)
-        tomlLabel.frame = NSRect(x: 20, y: 120, width: 360, height: 20)
-        content.addSubview(cinLabel)
-        content.addSubview(tomlLabel)
+        let cinCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("cin"))
+        cinCol.title = ".cin file"
+        cinCol.width = 160
 
-        let cinBtn = makeButton("Import .cin file…", y: 82, action: #selector(importCin))
-        let tomlBtn = makeButton("Import .toml file…", y: 50, action: #selector(importToml))
-        content.addSubview(cinBtn)
-        content.addSubview(tomlBtn)
+        let tomlCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("toml"))
+        tomlCol.title = ".toml file"
+        tomlCol.width = 140
 
-        statusLabel.frame = NSRect(x: 20, y: 20, width: 260, height: 20)
-        statusLabel.textColor = .secondaryLabelColor
-        statusLabel.font = .systemFont(ofSize: 12)
-        content.addSubview(statusLabel)
+        let nameCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("name"))
+        nameCol.title = "Name"
+        nameCol.width = 100
 
-        doneBtn = NSButton(frame: NSRect(x: 290, y: 16, width: 90, height: 28))
+        tableView.addTableColumn(cinCol)
+        tableView.addTableColumn(tomlCol)
+        tableView.addTableColumn(nameCol)
+        tableView.dataSource = self
+        tableView.delegate = self
+        tableView.allowsMultipleSelection = false
+
+        scrollView.documentView = tableView
+        scrollView.hasVerticalScroller = true
+        scrollView.borderType = .bezelBorder
+        scrollView.translatesAutoresizingMaskIntoConstraints = false
+        content.addSubview(scrollView)
+
+        addBtn.title = "Add Engine…"
+        addBtn.bezelStyle = .rounded
+        addBtn.target = self
+        addBtn.action = #selector(addEngine)
+        addBtn.translatesAutoresizingMaskIntoConstraints = false
+        content.addSubview(addBtn)
+
+        removeBtn.title = "Remove"
+        removeBtn.bezelStyle = .rounded
+        removeBtn.target = self
+        removeBtn.action = #selector(removeEngine)
+        removeBtn.translatesAutoresizingMaskIntoConstraints = false
+        content.addSubview(removeBtn)
+
+        let doneBtn = NSButton(frame: .zero)
         doneBtn.title = "Done"
         doneBtn.bezelStyle = .rounded
         doneBtn.keyEquivalent = "\r"
         doneBtn.target = self
         doneBtn.action = #selector(done)
+        doneBtn.translatesAutoresizingMaskIntoConstraints = false
         content.addSubview(doneBtn)
 
-        refreshLabels()
+        statusLabel.translatesAutoresizingMaskIntoConstraints = false
+        statusLabel.textColor = .secondaryLabelColor
+        statusLabel.font = .systemFont(ofSize: 11)
+        content.addSubview(statusLabel)
+
+        NSLayoutConstraint.activate([
+            title.topAnchor.constraint(equalTo: content.topAnchor, constant: 16),
+            title.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 16),
+
+            scrollView.topAnchor.constraint(equalTo: title.bottomAnchor, constant: 10),
+            scrollView.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 16),
+            scrollView.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -16),
+            scrollView.bottomAnchor.constraint(equalTo: addBtn.topAnchor, constant: -12),
+
+            addBtn.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 16),
+            addBtn.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -16),
+
+            removeBtn.leadingAnchor.constraint(equalTo: addBtn.trailingAnchor, constant: 8),
+            removeBtn.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -16),
+
+            statusLabel.leadingAnchor.constraint(equalTo: removeBtn.trailingAnchor, constant: 12),
+            statusLabel.centerYAnchor.constraint(equalTo: addBtn.centerYAnchor),
+            statusLabel.trailingAnchor.constraint(lessThanOrEqualTo: doneBtn.leadingAnchor, constant: -8),
+
+            doneBtn.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -16),
+            doneBtn.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -16),
+        ])
+
+        reloadEntries()
     }
 
-    private func makeButton(_ title: String, y: CGFloat, action: Selector) -> NSButton {
-        let btn = NSButton(frame: NSRect(x: 20, y: y, width: 200, height: 28))
-        btn.title = title
-        btn.bezelStyle = .rounded
-        btn.target = self
-        btn.action = action
-        return btn
+    // MARK: - Data
+
+    private func reloadEntries() {
+        entries = EngineManager.shared.loadEngineEntries(from: EngineManager.supportDir())
+        tableView.reloadData()
+        updateStatus()
     }
 
-    @objc private func importCin()  { importFile(dest: "table.cin",  ext: "cin",  label: cinLabel) }
-    @objc private func importToml() { importFile(dest: "config.toml", ext: "toml", label: tomlLabel) }
-    @objc private func done() { window?.close() }
+    private func saveEntries() {
+        EngineManager.shared.saveEngineEntries(entries)
+        EngineManager.shared.load()
+        updateStatus()
+    }
 
-    private func importFile(dest destName: String, ext: String, label: NSTextField) {
+    private func updateStatus() {
+        if entries.isEmpty {
+            statusLabel.stringValue = "No engines — add a .cin file to get started."
+            statusLabel.textColor = .secondaryLabelColor
+        } else {
+            statusLabel.stringValue = "\(entries.count) engine(s) ready. Use Ctrl+Shift to switch."
+            statusLabel.textColor = .systemGreen
+        }
+    }
+
+    // MARK: - Actions
+
+    @objc private func addEngine() {
         let panel = NSOpenPanel()
-        panel.message = "Select your .\(ext) file"
+        panel.message = "Select a .cin file"
+        panel.allowsMultipleSelection = false
         guard panel.runModal() == .OK, let src = panel.url else { return }
-        let dest = supportDir().appendingPathComponent(destName)
+
+        let dir = EngineManager.supportDir()
+        let cinFilename = src.lastPathComponent
+        let dest = dir.appendingPathComponent(cinFilename)
+
         do {
-            try FileManager.default.createDirectory(at: supportDir(), withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             if FileManager.default.fileExists(atPath: dest.path) {
                 try FileManager.default.removeItem(at: dest)
             }
             try FileManager.default.copyItem(at: src, to: dest)
-            label.stringValue = ".\(ext): ✓  \(src.lastPathComponent)"
         } catch {
-            label.stringValue = ".\(ext): error – \(error.localizedDescription)"
+            showError("Failed to copy \(cinFilename): \(error.localizedDescription)")
+            return
         }
-        refreshLabels()
+
+        // Extract cname from .cin for the name field
+        let cinContent = (try? String(contentsOf: dest, encoding: .utf8)) ?? ""
+        let name = extractCname(from: cinContent)
+
+        // Auto-import matching .toml if it exists alongside the .cin
+        let tomlFilename = (cinFilename as NSString).deletingPathExtension + ".toml"
+        let tomlSrc = src.deletingLastPathComponent().appendingPathComponent(tomlFilename)
+        var tomlEntry: String? = nil
+        if FileManager.default.fileExists(atPath: tomlSrc.path) {
+            let tomlDest = dir.appendingPathComponent(tomlFilename)
+            if (try? FileManager.default.copyItem(at: tomlSrc, to: tomlDest)) != nil {
+                tomlEntry = tomlFilename
+            }
+        }
+
+        entries.append(EngineEntryJSON(cin: cinFilename, toml: tomlEntry, name: name))
+        saveEntries()
+        tableView.reloadData()
     }
 
-    private func refreshLabels() {
-        let dir = supportDir()
-        let hasCin  = FileManager.default.fileExists(atPath: dir.appendingPathComponent("table.cin").path)
-        let hasToml = FileManager.default.fileExists(atPath: dir.appendingPathComponent("config.toml").path)
-        if !hasCin  { cinLabel.stringValue  = ".cin:  not imported" }
-        if !hasToml { tomlLabel.stringValue = ".toml: not imported" }
-        if hasCin && hasToml {
-            statusLabel.stringValue = "Ready. Please relaunch the input method."
-            statusLabel.textColor = .systemGreen
-        } else {
-            statusLabel.stringValue = "Import both files to get started."
-            statusLabel.textColor = .secondaryLabelColor
-        }
+    @objc private func removeEngine() {
+        let row = tableView.selectedRow
+        guard row >= 0, row < entries.count else { return }
+        entries.remove(at: row)
+        saveEntries()
+        tableView.reloadData()
     }
 
-    private func supportDir() -> URL {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("Hukiime")
+    @objc private func done() { window?.close() }
+
+    // MARK: - NSTableViewDataSource / Delegate
+
+    func numberOfRows(in tableView: NSTableView) -> Int { entries.count }
+
+    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        let entry = entries[row]
+        let text: String
+        switch tableColumn?.identifier.rawValue {
+        case "cin":  text = entry.cin
+        case "toml": text = entry.toml ?? "—"
+        case "name": text = entry.name ?? "—"
+        default:     text = ""
+        }
+        let cell = NSTextField(labelWithString: text)
+        cell.lineBreakMode = .byTruncatingMiddle
+        return cell
+    }
+
+    // MARK: - Helpers
+
+    private func extractCname(from cin: String) -> String? {
+        for line in cin.components(separatedBy: .newlines) {
+            let t = line.trimmingCharacters(in: .whitespaces)
+            if t.hasPrefix("%tcname") || t.hasPrefix("%cname") {
+                let parts = t.components(separatedBy: .whitespaces)
+                if parts.count >= 2 { return parts.dropFirst().joined(separator: " ") }
+            }
+        }
+        return nil
+    }
+
+    private func showError(_ message: String) {
+        let alert = NSAlert()
+        alert.messageText = "Error"
+        alert.informativeText = message
+        alert.runModal()
     }
 }

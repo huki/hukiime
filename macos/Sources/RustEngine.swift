@@ -4,6 +4,7 @@ final class RustEngine {
     private let ptr: UnsafeMutableRawPointer
     let spaceIsIndex0: Bool
     let selkeys: [Character]
+    let imeName: String
 
     init?(cinContent: String, tomlContent: String) {
         guard let p = cinContent.withCString({ cin in
@@ -16,6 +17,12 @@ final class RustEngine {
             hukiime_free_string(sk)
         } else {
             selkeys = []
+        }
+        if let n = hukiime_get_ime_name(p) {
+            imeName = String(cString: n)
+            hukiime_free_string(n)
+        } else {
+            imeName = ""
         }
     }
 

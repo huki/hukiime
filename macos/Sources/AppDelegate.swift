@@ -3,6 +3,7 @@ import InputMethodKit
 
 class AppDelegate: NSObject, NSApplicationDelegate {
     var server: IMKServer!
+    var statusItem: NSStatusItem?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         guard
@@ -14,23 +15,43 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         NSLog("hukiime: IMKServer started (%@)", name)
 
         registerInputSource()
+        setupStatusItem()
 
-        if AppDelegate.loadEngine() == nil {
+        EngineManager.shared.load()
+        if EngineManager.shared.slots.isEmpty {
             showSetupWindow()
         }
     }
 
-    // MARK: - Engine loading (shared helper called from controllers too)
+    // MARK: - Engine loading (called from controllers)
 
     static func loadEngine() -> RustEngine? {
-        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
-            .appendingPathComponent("Hukiime")
-        guard
-            let dir = support,
-            let cin  = try? String(contentsOf: dir.appendingPathComponent("table.cin"),   encoding: .utf8),
-            let toml = try? String(contentsOf: dir.appendingPathComponent("config.toml"), encoding: .utf8)
-        else { return nil }
-        return RustEngine(cinContent: cin, tomlContent: toml)
+        return EngineManager.shared.current?.engine
+    }
+
+    // MARK: - Status item (menu bar)
+
+    func setupStatusItem() {
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        updateStatusItem(chinese: false)
+    }
+
+    func updateStatusItem(chinese: Bool, slot: EngineSlot? = nil) {
+        guard let btn = statusItem?.button else { return }
+        if !chinese {
+            btn.image = nil
+            btn.title = "EN"
+            return
+        }
+        let s = slot ?? EngineManager.shared.current
+        if let s = s, let img = EngineManager.shared.icon(for: s) {
+            img.size = NSSize(width: 18, height: 18)
+            btn.image = img
+            btn.title = ""
+        } else {
+            btn.image = nil
+            btn.title = s?.engine.imeName.isEmpty == false ? s!.engine.imeName : "中"
+        }
     }
 
     // MARK: - Input source registration
@@ -40,7 +61,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let err = TISRegisterInputSource(url)
         NSLog("hukiime: TISRegisterInputSource → %d", err)
 
-        // List what TIS can see after registration attempt
         let bundleId = Bundle.main.bundleIdentifier! as CFString
         let query = [kTISPropertyBundleID as String: bundleId] as CFDictionary
         let sources = TISCreateInputSourceList(query, true)?.takeRetainedValue() as? [TISInputSource]
@@ -49,7 +69,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - Setup
 
-    private func showSetupWindow() {
+    func showSetupWindow() {
         SetupWindowController.shared.showWindow(nil)
         NSApp.activate(ignoringOtherApps: true)
     }

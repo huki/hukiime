@@ -30,6 +30,10 @@ uint8_t hukiime_can_extend(void* engine, uint32_t key);
 /// Returns 1 if space selects index 0 (Dayi/Boshiamy), 0 otherwise.
 uint8_t hukiime_space_is_index0(void* engine);
 
+/// IME name from %tcname/%cname/%ename in the .cin file.
+/// Caller must free with hukiime_free_string().
+char* hukiime_get_ime_name(void* engine);
+
 /// Reset the engine to Idle (clear buffer and candidates).
 void hukiime_reset(void* engine);
 
@@ -38,6 +42,14 @@ void hukiime_free_string(char* s);
 
 /// Destroy the engine and free all memory.
 void hukiime_destroy(void* engine);
+
+/// Load engines.toml from support_dir. Returns JSON array of engine entries.
+/// Returns "[]" if file absent. Caller must free with hukiime_free_string().
+char* hukiime_load_engines_json(const char* support_dir);
+
+/// Save engines.toml to support_dir from a JSON array string.
+/// Returns 0 on success, -1 on error.
+int hukiime_save_engines_json(const char* support_dir, const char* json);
 
 #ifdef __cplusplus
 }
