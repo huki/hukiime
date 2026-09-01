@@ -71,29 +71,36 @@ class HukiimeInputController: IMKInputController {
         // BS when not composing: pass through to text client (engine would return Reset and consume it)
         if !composing, scalar.value == 0x08 { return false }
 
-        // On page 2+: handle selkey/space directly (engine only knows page-0 indices)
+        // On page 2+: handle selkey/space directly (engine only knows page-0 indices).
+        // But if the key can extend the current buffer it must go to the engine,
+        // otherwise extendable keys (e.g. second `-` of `=-`) get hijacked into a
+        // stale candidate commit — same class as Android B26/B27.
         if currentPage > 0, let eng = engine, !allCandidates.isEmpty {
             let ch = Character(scalar)
-            if scalar.value == 0x20 && eng.spaceIsIndex0 {
-                let absIdx = currentPage * pageSize
-                if absIdx < allCandidates.count {
-                    let word = allCandidates[absIdx]
-                    clearPreedit(client: sender); hideCandidates()
-                    commit(word, client: sender)
-                    eng.reset(); composing = false
+            if !eng.canExtend(scalar) {
+                if scalar.value == 0x20 && eng.spaceIsIndex0 {
+                    // Out-of-range space: consume, commit nothing (B3 parity)
+                    let absIdx = currentPage * pageSize
+                    if absIdx < allCandidates.count {
+                        let word = allCandidates[absIdx]
+                        clearPreedit(client: sender); hideCandidates()
+                        commit(word, client: sender)
+                        eng.reset(); composing = false
+                    }
+                    return true
                 }
-                return true
-            }
-            if let selIdx = eng.selkeys.firstIndex(of: ch) {
-                let relIdx = eng.spaceIsIndex0 ? selIdx + 1 : selIdx
-                let absIdx = currentPage * pageSize + relIdx
-                if absIdx < allCandidates.count {
-                    let word = allCandidates[absIdx]
-                    clearPreedit(client: sender); hideCandidates()
-                    commit(word, client: sender)
-                    eng.reset(); composing = false
+                if let selIdx = eng.selkeys.firstIndex(of: ch) {
+                    // Out-of-range selkey: consume, commit nothing (B3 parity)
+                    let relIdx = eng.spaceIsIndex0 ? selIdx + 1 : selIdx
+                    let absIdx = currentPage * pageSize + relIdx
+                    if absIdx < allCandidates.count {
+                        let word = allCandidates[absIdx]
+                        clearPreedit(client: sender); hideCandidates()
+                        commit(word, client: sender)
+                        eng.reset(); composing = false
+                    }
+                    return true
                 }
-                return true
             }
         }
 

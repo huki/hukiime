@@ -22,6 +22,11 @@ char* hukiime_get_candidates(void* engine);
 /// Selection key characters as a plain string. Caller must free with hukiime_free_string().
 char* hukiime_get_selkeys(void* engine);
 
+/// Returns 1 if the given key can extend the current buffer (valid longer
+/// prefix) — adapter should route such keys to hukiime_process_key instead of
+/// committing a candidate (B26/B27 parity).
+uint8_t hukiime_can_extend(void* engine, uint32_t key);
+
 /// Returns 1 if space selects index 0 (Dayi/Boshiamy), 0 otherwise.
 uint8_t hukiime_space_is_index0(void* engine);
 

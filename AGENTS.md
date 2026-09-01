@@ -24,6 +24,7 @@ hukiime/
 │   ├── hukiime-socket/      # Unix socket protocol (daemon ↔ adapter)
 │   ├── hukiime-wayland/     # zwp_input_method_v2 implementation
 │   ├── hukiime-test/        # Integration test tool
+│   ├── hukiime-macos/       # macOS FFI cdylib (hukiime_macos.dylib, IMKit 橋)
 │   ├── gtk-immodule/        # GTK3 IM module (C)
 │   │   ├── im-hukiime.c
 │   │   └── Makefile
@@ -442,6 +443,14 @@ hukiime-ctl remove 1
   - Fix (ime-core): B29 guard gains `&& !self.can_extend(key)` — only implicit-select-then-compose when the mode key is NOT a valid continuation of the current buffer; otherwise it falls through to the normal buffer-push and extends. `handle_candidate_open` left untouched (in CandidateOpen `can_extend` is always false, so a guard there would be a no-op).
    - Verified: `cargo test -p ime-core` 26/26 (1 new test `test_mode_key_extends_same_word` — `=`→`==`→`===` each shows 10 real candidates, not 區); workspace green; clippy clean (only pre-existing `collapsible_if` remains)
 
+### Completed ✓ (2026-09-01, macos-imkit)
+- [x] **B35**: macOS IMKit adapter 移植 master 修復 — `master` 全量 merge 入 `macos-imkit`（B4/B8/B9/B16/B19/B24/B25/B26-B30 等所有 ime-core/sidecar 修復隨 `hukiime-macos` FFI 自動帶入）+ Swift 端 page>0 攔接對齊 B26/B27
+  - `crates/hukiime-macos`：FFI 新增 `hukiime_can_extend(ptr, key)`（封裝 `ImeEngine::can_extend`），`hukiime_macos.h` 同步
+  - `macos/Sources/RustEngine.swift`：加 `canExtend(_:)`
+  - `macos/Sources/HukiimeInputController.swift`：`currentPage > 0` 的 selkey/space 攔接前改問 `eng.canExtend(scalar)` — 可延長鍵（例：`=-` 翻頁後再按 `-`）一律交還 engine 延長/開新序列，不再錯 commit 舊分頁候選（B26/B27 同類 bug 在 mac 上也在，經 FFI 共引擎一併修復）；out-of-range selkey/space 仍照舊「吞掉不 commit」（B3 parity 維持）
+  - 衝突解法：`Cargo.toml` workspace 保 `hukiime-tray` + `hukiime-macos` 兩 member；`CLAUDE.md` 保留 symlink → `AGENTS.md`
+  - 驗證：Linux 側 `cargo build` + `cargo test` 全綠（ime-core 26/26）、`nm -D` 確認 `hukiime_can_extend` 符號導出；Swift 側待 macOS（mac mini M4）`make bundle` 實測
+
 ### Completed ✓ (2026-09-02)
 - [x] **B34**: GTK3 候選視窗 — 單行 `GtkLabel`（10 候選擠一行）→ **直向候選列表**，與 Qt6 (B33) / Wayland 對齊
   - `im-hukiime.c`：全局改 `g_candidate_list`（`GtkBox` vertical）；`candidate_window_add_row()` 每候選一列「selkey 標籤 + 候選字」（`space_is_index0` 時首槽 ␣）；`candidate_window_show(cands[], n, selkeys, space_is_index0, cursor…)` 每次 clear+重建
@@ -540,6 +549,7 @@ sidecar (TOML schema) ──┼→ ime-core (ImeEngine trait + TableEngine state
   hukiime-test (socket integration test)
 
   Bypass: hukiime-android (JNI cdylib, engine runs inside IME process, no daemon)
+          hukiime-macos (FFI cdylib + IMKit Swift, branch macos-imkit, no daemon)
 ```
 
 Key code locations:
@@ -556,10 +566,12 @@ Key code locations:
 | Wayland key routing (14 branches) | `crates/hukiime-wayland/src/lib.rs:630-805` |
 | Sticky routing (forwarded_keys) | `crates/hukiime-wayland/src/lib.rs:556,692-702` |
 | Candidate popup (double-buffer, hide=attach null) | `crates/hukiime-wayland/src/lib.rs:124-317` |
-| Android JNI bridge | `crates/hukiime-android/src/lib.rs` (9 static natives) |
+| Android JNI bridge | `crates/hukiime-android/src/lib.rs` (10 static natives) |
 | IME service + key handling | `android/app/src/main/java/com/hukiime/ime/HukiimeIME.kt` |
 | Touch keyboard (canvas) | `android/app/.../DayiKeyboardView.kt` |
 | Candidate bar (swipe paging) | `android/app/.../CandidateBarView.kt` |
+| macOS FFI bridge | `crates/hukiime-macos/src/lib.rs` (10 C exports, B35 加 `hukiime_can_extend`) |
+| macOS IMKit controller (page>0 guard) | `macos/Sources/HukiimeInputController.swift:75-103` |
 
 ### Medium Term
 - [ ] xkbcommon integration (currently hardcoded US keyboard layout)
@@ -572,7 +584,7 @@ Key code locations:
 ### Long Term
 - [ ] Chewing (注音) integration (`ChewingEngine: ImeEngine`)
 - [ ] Windows TSF adapter (skeleton done in `windows-dev`; need preedit + candidate window + testing on VM)
-- [ ] macOS IMKit adapter
+- [x] macOS IMKit adapter (branch `macos-imkit`, 2026-09-01: Phase 1+2 + Setup window + B35 selkey/extend 對齊 master)
 - [ ] iOS keyboard extension
 
 ---

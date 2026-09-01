@@ -95,6 +95,19 @@ pub extern "C" fn hukiime_get_selkeys(ptr: *mut c_void) -> *mut c_char {
     to_cstring(s)
 }
 
+/// Returns 1 if the given key can extend the current buffer (i.e. buffer + key
+/// is a valid prefix of a longer entry). Adapter should route such keys to
+/// hukiime_process_key rather than committing a candidate (B26/B27 parity).
+#[no_mangle]
+pub extern "C" fn hukiime_can_extend(ptr: *mut c_void, key: u32) -> u8 {
+    if ptr.is_null() {
+        return 0;
+    }
+    let engine = unsafe { engine_ref(ptr) };
+    let ch = char::from_u32(key).unwrap_or('\0');
+    engine.can_extend(ch) as u8
+}
+
 /// Returns 1 if space selects index 0 (Dayi/Boshiamy style), 0 otherwise.
 #[no_mangle]
 pub extern "C" fn hukiime_space_is_index0(ptr: *mut c_void) -> u8 {

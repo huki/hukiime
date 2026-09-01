@@ -38,6 +38,10 @@ final class RustEngine {
         return (try? JSONDecoder().decode([String].self, from: data)) ?? []
     }
 
+    func canExtend(_ scalar: Unicode.Scalar) -> Bool {
+        hukiime_can_extend(ptr, scalar.value) != 0
+    }
+
     func reset() { hukiime_reset(ptr) }
 
     deinit { hukiime_destroy(ptr) }
