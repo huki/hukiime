@@ -442,6 +442,14 @@ hukiime-ctl remove 1
   - Fix (ime-core): B29 guard gains `&& !self.can_extend(key)` — only implicit-select-then-compose when the mode key is NOT a valid continuation of the current buffer; otherwise it falls through to the normal buffer-push and extends. `handle_candidate_open` left untouched (in CandidateOpen `can_extend` is always false, so a guard there would be a no-op).
    - Verified: `cargo test -p ime-core` 26/26 (1 new test `test_mode_key_extends_same_word` — `=`→`==`→`===` each shows 10 real candidates, not 區); workspace green; clippy clean (only pre-existing `collapsible_if` remains)
 
+### Completed ✓ (2026-09-02)
+- [x] **B34**: GTK3 候選視窗 — 單行 `GtkLabel`（10 候選擠一行）→ **直向候選列表**，與 Qt6 (B33) / Wayland 對齊
+  - `im-hukiime.c`：全局改 `g_candidate_list`（`GtkBox` vertical）；`candidate_window_add_row()` 每候選一列「selkey 標籤 + 候選字」（`space_is_index0` 時首槽 ␣）；`candidate_window_show(cands[], n, selkeys, space_is_index0, cursor…)` 每次 clear+重建
+  - `handle_response` 的 `show_candidates` 改為收集 raw 候選 `gchar **[10]`（標籤邏輯移到 view 端），不再拼成單行字串
+  - `set_cursor_location` 抽出共用 `candidate_window_position()`——定位算式原本重覆在 show + set_cursor_location 兩處（各一組 monitor_geo + clamp + move），現統一
+  - 游標定位、monitor clamp、越界翻上維持原樣（GTK3 原本就跟隨游標，本次只改版面為直列表）
+  - 驗證：`gcc -Wall -Wextra` 編譯無警告；`cargo build` + `cargo test`（9+1+2+7+26+2）全綠；需 `make && sudo install` + immodules cache 更新後實測
+
 ### Completed ✓ (2026-09-01, 5)
 - [x] **B33**: Qt6 候選視窗 — 單行 QLabel 固定螢幕下方中央 → **直向候選列表 + 跟隨游標定位**
   - `showCandidates(const QStringList &candidates)` — 每候選一列 `QFrame`（selkey 標籤 + 候選字）；slot 顯示仍遵守 `space_is_index0`（slot 0 = ␣）；深底淺字、圓角、`Qt::Popup`
@@ -555,7 +563,7 @@ Key code locations:
 
 ### Medium Term
 - [ ] xkbcommon integration (currently hardcoded US keyboard layout)
-- [ ] GTK3 candidate window follows cursor
+- [x] GTK3 candidate window: vertical list matching Qt6 (B33) / Wayland (B34, 2026-09-02)
 - [ ] XIM server support (for Wine/XWayland apps)
 - [x] Android: handle .cin/.toml reload without restarting IME (2026-08-31)
 - [x] hukiimed: hot reload on .cin/.toml/engines.toml change without restarting daemon (B28, 2026-09-01)

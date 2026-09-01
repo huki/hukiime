@@ -9,9 +9,11 @@
 #include <stdlib.h>
 #include <fcntl.h>
 
-/* ── global candidate window ─────────────────────────── */
+/* ── global candidate window (vertical list) ─────────── */
 static GtkWidget *g_candidate_window = NULL;
-static GtkWidget *g_candidate_label  = NULL;
+static GtkWidget *g_candidate_list   = NULL;
+
+static void candidate_window_hide (void);
 
 static void
 candidate_window_ensure (void)
@@ -29,7 +31,7 @@ candidate_window_ensure (void)
     GtkCssProvider *css = gtk_css_provider_new ();
     gtk_css_provider_load_from_data (css,
         "window { background-color: rgba(0,0,0,0.85); border-radius: 4px; padding: 4px; }"
-        "label  { color: white; font-size: 16px; }",
+        "label  { color: white; font-size: 14px; }",
         -1, NULL);
     gtk_style_context_add_provider_for_screen (
         gdk_screen_get_default (),
@@ -37,16 +39,39 @@ candidate_window_ensure (void)
         GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
     g_object_unref (css);
 
-    g_candidate_label = gtk_label_new ("");
-    gtk_container_add (GTK_CONTAINER (g_candidate_window), g_candidate_label);
+    g_candidate_list = gtk_box_new (GTK_ORIENTATION_VERTICAL, 2);
+    gtk_container_add (GTK_CONTAINER (g_candidate_window), g_candidate_list);
 }
 
 static void
-candidate_window_show (const gchar *text, gint cursor_x, gint cursor_y, gint cursor_h)
+candidate_window_clear (void)
 {
-    candidate_window_ensure ();
-    gtk_label_set_text (GTK_LABEL (g_candidate_label), text);
-    gtk_widget_show_all (g_candidate_window);
+    if (g_candidate_list == NULL) return;
+    GList *children = gtk_container_get_children (GTK_CONTAINER (g_candidate_list));
+    for (GList *l = children; l; l = l->next)
+        gtk_widget_destroy (GTK_WIDGET (l->data));
+    g_list_free (children);
+}
+
+static void
+candidate_window_add_row (const char *selkey, const char *cand)
+{
+    if (g_candidate_list == NULL) return;
+    GtkWidget *row = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 8);
+    GtkWidget *key_label  = gtk_label_new (selkey && selkey[0] ? selkey : " ");
+    GtkWidget *cand_label = gtk_label_new (cand ? cand : "");
+    gtk_label_set_xalign (GTK_LABEL (key_label), 0.0);
+    gtk_label_set_xalign (GTK_LABEL (cand_label), 0.0);
+    gtk_box_pack_start (GTK_BOX (row), key_label,  FALSE, FALSE, 0);
+    gtk_box_pack_start (GTK_BOX (row), cand_label, FALSE, FALSE, 0);
+    gtk_box_pack_start (GTK_BOX (g_candidate_list), row, FALSE, FALSE, 0);
+}
+
+static void
+candidate_window_position (gint cursor_x, gint cursor_y, gint cursor_h)
+{
+    if (g_candidate_window == NULL || !gtk_widget_is_visible (g_candidate_window))
+        return;
 
     GtkRequisition req;
     gtk_widget_get_preferred_size (g_candidate_window, NULL, &req);
@@ -73,6 +98,52 @@ candidate_window_show (const gchar *text, gint cursor_x, gint cursor_y, gint cur
         wy = 0;
 
     gtk_window_move (GTK_WINDOW (g_candidate_window), wx, wy);
+}
+
+static void
+candidate_window_show (const char *const *candidates, int n,
+                       const char *selkeys, gboolean space_is_index0,
+                       gint cursor_x, gint cursor_y, gint cursor_h)
+{
+    if (n == 0)
+    {
+        candidate_window_hide ();
+        return;
+    }
+
+    candidate_window_ensure ();
+    candidate_window_clear ();
+
+    int slen = selkeys ? (int)strlen (selkeys) : 0;
+    for (int i = 0; i < n && i < 10; i++)
+    {
+        char sk_buf[8];
+        const char *sk = " ";
+        if (space_is_index0)
+        {
+            if (i == 0)
+                sk = "\xe2\x90\xa3";       /* space selects index 0 */
+            else if (i - 1 < slen)
+            {
+                sk_buf[0] = selkeys[i - 1];
+                sk_buf[1] = '\0';
+                sk = sk_buf;
+            }
+        }
+        else
+        {
+            if (i < slen)
+            {
+                sk_buf[0] = selkeys[i];
+                sk_buf[1] = '\0';
+                sk = sk_buf;
+            }
+        }
+        candidate_window_add_row (sk, candidates[i]);
+    }
+
+    gtk_widget_show_all (g_candidate_window);
+    candidate_window_position (cursor_x, cursor_y, cursor_h);
 }
 
 static void
@@ -371,46 +442,36 @@ static void handle_response(HukiimeIMContext *ctx, const gchar *json)
     }
     else if (strstr(json, "\"type\":\"show_candidates\""))
     {
-        const gchar *selkeys = ctx->selkeys;
-        GString *text = g_string_new(NULL);
+        /* collect raw candidates (labels resolved on the view side) */
+        gchar *cands[10] = {0};
+        int n = 0;
         const gchar *p = strstr(json, "\"candidates\":[");
         if (p) {
             p += 14;
-            int idx = 0;
-            while (*p && *p != ']' && idx < 10) {
+            while (*p && *p != ']' && n < 10) {
                 if (*p == '"') {
                     p++;
-                    if (idx > 0) g_string_append_c(text, ' ');
-                    /* first slot: ␣ if space_is_index0, else selkeys[0] */
-                    if (idx == 0 && ctx->space_is_index0) {
-                        g_string_append(text, "\xe2\x90\xa3"); /* ␣ */
-                    } else if (idx == 0 && !ctx->space_is_index0) {
-                        if (strlen(selkeys) > 0)
-                            g_string_append_c(text, selkeys[0]);
-                    } else {
-                        int sk_idx = ctx->space_is_index0 ? idx - 1 : idx;
-                        if (sk_idx < (int)strlen(selkeys))
-                            g_string_append_c(text, selkeys[sk_idx]);
-                    }
+                    GString *text = g_string_new(NULL);
                     json_append_unescaped(text, &p);
-                    idx++;
+                    cands[n++] = g_string_free(text, FALSE);
                 } else {
                     p++;
                 }
             }
         }
-        if (text->len > 0) {
+        if (n > 0) {
             gint cx = 0, cy = 0, ch = 20;
             if (ctx->has_cursor_area) {
                 cx = ctx->cursor_area.x;
                 cy = ctx->cursor_area.y;
                 ch = ctx->cursor_area.height;
             }
-            candidate_window_show(text->str, cx, cy, ch);
+            candidate_window_show((const char *const *)cands, n, ctx->selkeys, ctx->space_is_index0, cx, cy, ch);
         } else {
             candidate_window_hide();
         }
-        g_string_free(text, TRUE);
+        for (int i = 0; i < n; i++)
+            g_free(cands[i]);
     }
 }
 
@@ -471,28 +532,7 @@ static void hukiime_im_context_set_cursor_location(GtkIMContext *im_ctx, GdkRect
     ctx->has_cursor_area = TRUE;
 
     /* if candidate window is visible, reposition it immediately */
-    if (g_candidate_window && gtk_widget_is_visible(g_candidate_window)) {
-        GtkRequisition req;
-        gtk_widget_get_preferred_size(g_candidate_window, NULL, &req);
-
-        GdkDisplay *display = gdk_display_get_default();
-        GdkMonitor *monitor = gdk_display_get_monitor_at_point(display, ctx->cursor_area.x, ctx->cursor_area.y);
-        if (!monitor) monitor = gdk_display_get_primary_monitor(display);
-        GdkRectangle monitor_geo = {0, 0, 1920, 1080};
-        if (monitor) gdk_monitor_get_geometry(monitor, &monitor_geo);
-        gint sw = monitor_geo.x + monitor_geo.width;
-        gint sh = monitor_geo.y + monitor_geo.height;
-
-        gint wx = ctx->cursor_area.x;
-        gint wy = ctx->cursor_area.y + ctx->cursor_area.height + 4;
-
-        if (wx + req.width > sw) wx = sw - req.width - 4;
-        if (wx < 0) wx = 0;
-        if (wy + req.height > sh) wy = ctx->cursor_area.y - req.height - 4;
-        if (wy < 0) wy = 0;
-
-        gtk_window_move(GTK_WINDOW(g_candidate_window), wx, wy);
-    }
+    candidate_window_position (ctx->cursor_area.x, ctx->cursor_area.y, ctx->cursor_area.height);
 }
 
 static gboolean deactivate_timeout(gpointer user_data)

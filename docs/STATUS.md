@@ -1,6 +1,6 @@
 # 開發狀態追蹤
 
-更新時間：2026-09-01（hukiimed 熱重載 B28 / Ambiguous `=`+延伸 B29 / `==`/`===` 候選 B30 / Qt6 Shift 偵測 B32 / Qt6 候選視窗直列 B33）
+更新時間：2026-09-02（GTK3 候選視窗直列 B34 / Qt6 候選視窗直列 B33 / Qt6 Shift 偵測 B32 / 觸碰符號頁 B31 / `==`/`===` 候選 B30 / Ambiguous `=`+延伸 B29 / hukiimed 熱重載 B28）
 
 > 完整 bug 說明與修復建議見 `AGENTS.md` 的「Pending Fixes」章節。
 > 此檔只記錄**進度**：`[ ]` 待做 / `[~]` 進行中 / `[x]` 完成 / `[!]` 擱置（附原因）
@@ -44,6 +44,7 @@
 | B16 | 死配置（maxkey/auto_full_up/endkeys） | [x] | 三者解析後從未使用：移除字段+解析+接線；`%maxkey`/`%endkey` 改忽略，既有 toml 鍵仍正常解析（serde 預設忽略未知鍵） |
 | B17 | Android JNI double-free 風險 | [x] | Rust 端 `FREED` 記錄已釋放指標使 destroy 冪等；Kotlin `RustEngine` 改 `AutoCloseable`，`Cleaner`（Holder 模式）GC 兜底 + `CleanerHolder→Companion.destroyNative` 靜態釋放；`close()`/Cleaner 雙路徑皆安全 |
 | B18 | Android /sdcard auto-import 失效 | [x] | 改讀 `getExternalFilesDir(null)`（app 專屬外部目錄，免權限、不受 scoped storage 限制，TV `adb push` 仍可用）；移除 `READ_EXTERNAL_STORAGE` 權限 |
+| B34 | GTK3 候選視窗仍為單行 label（與 Qt6 B33 / Wayland 直向列表不一致） | [x] | `im-hukiime.c` 候選視窗由單一 `GtkLabel` 改**直向列表**（`GtkBox` vertical，每候選一列 selkey 標籤＋候選字）；slot 顯示仍依 `space_is_index0`（slot 0=␣）；`candidate_window_show()` 每次 clear+重建、clamp monitor geo、游標下方/越界翻上；`set_cursor_location` 抽出共用 `candidate_window_position()` 去重；`gcc -Wall -Wextra` 編譯無警告、workspace build+test 全綠 |
 
 ### 低優先
 | ID | 項目 | 狀態 | 備註 |
@@ -78,6 +79,9 @@
 
 ## 已完成（2026-09-01 session, 3）
 - [x] B32 Qt6 實體鍵盤 Shift 偵測：修 Known Issue #5（聚焦後第一下 Shift 不切 mode）+ combo 誤觸發（Shift+A×N 放開多切一次）。`HukiimeInputContext` 引入 `QTimer`（350ms）+ `m_tap_pending`/`m_sent_after_arm`：press arm、非 Shift 鍵 press 判 combo 關 timer、release 一律清 pending 且僅 combo 未觸發才送 sentinel、timer 兜底 release 缺席；C++ build 綠 + qterminal 實測（單獨 tap 切 mode、combo 不切），Rust workspace build + test 全綠
+
+## 已完成（2026-09-02 session）
+- [x] B34 GTK3 候選視窗由單行 label 改**直向候選列表**（每候選一列：selkey 標籤＋候選字，`space_is_index0` 時首槽 ␣），與 Qt6 B33 / Wayland 對齊；`candidate_window_show()` 每次 clear+重建、維持游標定位與 monitor clamp，`set_cursor_location` 抽出共用 `candidate_window_position()` 消除重覆定位碼；`gcc -Wall -Wextra` 編譯無警告、cargo build+test 全綠
 
 ## 已完成（2026-08-31 session）
 - [x] B20 per-client（per-connection）狀態：`ServerState` 改為唯讀共享模板，每條 socket 連線獨立 `ClientState`（buffer/候選/分頁/模式/引擎）；`ImeEngine` 加 `Sync`+`clone_box()`，`SidecarConfig`/`CinTable`/`TrieNode` 加 `Clone`；server 移除 `Mutex`（一 task 一 client）；2 個 server.rs 單測（跨 client buffer 獨立 + 跨 client 模式獨立）；workspace build+test 全綠
