@@ -162,6 +162,20 @@ impl TableEngine {
             self.state = State::CandidateOpen;
             return ImeOutput::ShowCandidates(self.candidates.clone());
         }
+        // B29: a mode key (Dayi's `=`) is a root that opens an extended word
+        // (`=1`, `=a`, `=-`, …), never a continuation of the current word. It
+        // is not a selkey, so it reaches here after the space/enter checks.
+        // Implicit-select the first candidate and begin composing with it —
+        // parity with handle_candidate_open (old bug: `=` was pushed onto the
+        // buffer, `x=` was invalid → do_reset() swallowed the key).
+        if self.is_mode_key(key) && !self.candidates.is_empty() {
+            let word = self.candidates[0].clone();
+            self.reset_silent();
+            self.buffer.push(key);
+            self.state = State::Composing;
+            let next = self.evaluate();
+            return ImeOutput::CommitAndCompose(word, Box::new(next));
+        }
         // B25: extension-first, parity with B4 (Composing). A selkey that
         // continues a valid longer entry must extend the buffer — Dayi's `-`
         // is selkey index 3 AND the root of `=--`, so `=--` must be typable
@@ -799,6 +813,41 @@ a' 丁
         e.process_key('a'); // Composing (a' exists, no candidates yet)
         assert!(e.can_extend('\''), "selkey ' after 'a' extends (a' entry)");
         assert!(!e.can_extend('b'), "'ab' is not a valid prefix");
+    }
+
+    /// B29: a mode key (Dayi's `=`) pressed while an Ambiguous word is open
+    /// must commit that word's first candidate (implicit selection) and begin
+    /// composing the new `=X` extended word — parity with CandidateOpen.
+    /// Old bug: `x` (Ambiguous, ≥11 candidates, on page 2) then `=` pushed
+    /// `=` onto the buffer → `x=` is not a valid entry → do_reset() swallowed
+    /// the key, so the `=X` extension (e.g. `=1`, `=a`) was unreachable.
+    #[test]
+    fn test_ambiguous_mode_key_implicit_selection() {
+        let mut e = make_engine();
+        // 'x' has 12 candidates AND many longer prefixes → Ambiguous.
+        let out_x = e.process_key('x');
+        assert!(matches!(out_x, ImeOutput::ShowCandidates(_)),
+                "'x' should be Ambiguous (show candidates), got {:?}", out_x);
+        assert!(e.candidates().len() >= 11,
+                "'x' must have >=11 candidates for the page-2 repro, got {}",
+                e.candidates().len());
+        let first = e.candidates().first().cloned();
+
+        // '=' is a mode key, NOT a selkey → old code fell through to the
+        // buffer-push path and reset. It must instead commit the first
+        // candidate and start composing with '='.
+        match e.process_key('=') {
+            ImeOutput::CommitAndCompose(word, next) => {
+                assert_eq!(word, first.expect("'x' has candidates"),
+                        "must commit the first candidate (implicit selection)");
+                assert!(matches!(*next, ImeOutput::ShowCandidates(_))
+                        || matches!(*next, ImeOutput::UpdatePreedit(_)),
+                        "after commit the '=' should begin composing (e.g. '=a'), got {:?}",
+                        next);
+            }
+            other => panic!("'=' after Ambiguous 'x' must be CommitAndCompose, got {:?}", other),
+        }
+        assert_eq!(e.buffer(), &['='], "buffer must now hold the mode key '=' for the =X word");
     }
 
     /// B8: the '\x00' solo-modifier sentinel must be absorbed in every state and

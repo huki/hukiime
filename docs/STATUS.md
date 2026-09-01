@@ -1,6 +1,6 @@
 # 開發狀態追蹤
 
-更新時間：2026-09-01（hukiimed 熱重載 B28）
+更新時間：2026-09-01（hukiimed 熱重載 B28 / Ambiguous `=`+延伸 B29）
 
 > 完整 bug 說明與修復建議見 `AGENTS.md` 的「Pending Fixes」章節。
 > 此檔只記錄**進度**：`[ ]` 待做 / `[~]` 進行中 / `[x]` 完成 / `[!]` 擱置（附原因）
@@ -21,6 +21,8 @@
 | B26 | Android `=-`（實體鍵盤）完全失效 | [x] | `HukiimeIME.handleKey` 只要 `candidates` 非空就對 selkey 做 page-aware commit 攔截、鍵送不到 engine：`=`（候選 `[區]`）+`-`（selkey 3→abs 4）越界→被吞，`=-` 永遠進不去。修法：`ImeEngine` 新增 `can_extend(key)`（buffer-only、無狀態變更，鏡像 handle_composing/handle_ambiguous 的 `is_valid_prefix` 檢查）；Kotlin 攔截條件改 `candidates.isNotEmpty() && !eng.canExtend(key)`，可延長鍵一律交還 engine；加 JNI `canExtend` + `RustEngine.canExtend` + 2 個 ime-core 單測；ime-core 24/24、workspace 全綠（觸控鍵同路徑一併修復）|
 | B27 | Android page>0 時 root/selkey 被候選 commit 劫持、無法開新序列 | [x] | 與 B26 同根因：B26 的 `canExtend` 檢查同時覆蓋 page>0 場景——page>0 時 `abs=page*10+idx` 必然落進候選範圍（B3 的錯 commit 劫持），現在任何可延長鍵在 page>0 也會先送 engine 延長/開新序列，只剩真正的選字鍵才 commit |
 | B28 | `hukiimed` 改 `.cin`/`.toml`/`engines.toml` 需重啟 | [x] | `ServerState` 改為 `RwLock<Option<Vec<EngineSlot>>>` + version（`install()`/`snapshot()`/`defaults()`）；`ClientState::reload()` 每次讀取（500ms RELOAD_POLL）比對 version，落後則重建引擎（保留本端 zh/en + engine index，剩餘 buffer 先 `Commit`），server 主動推 `commit`+`engine_changed`+`config` 不斷連；`hukiimed.rs` 加 `watch_config` polling task（1s，`fs::metadata` mtime+len，零新依賴）→ `load_slots()`→`install()`，reload 失敗保留舊 bank 下輪重試；`socket_path()` 支援 `HUKIIME_SOCKET` 覆寫；workspace build+test 全綠 + 隔離 daemon 實測（連線上收 `commit a`+`engine_changed 二版`+`config 二版` 不斷線）|
+
+| B29 | 中文模式：≥11 候選翻到第二頁後按 `=`+字母/數字/符號，無 `=X` 延伸（`=` 被吞）| [x] | 根因：該單字（如 `x`，12 候選）處於 **Ambiguous**，`handle_ambiguous` 漏 mode-key 隱含選字分支——`=`（非 selkey）落到 buffer-push → `x=`無效 entry → `do_reset()` 吞鍵，`=1`/`=a` 無法輸入；`handle_candidate_open` 早已有此分支而 `handle_ambiguous` 沒有。修法：在 `handle_ambiguous` selkey 分支前補 mode-key 隱含選字（commit 第 1 候選 + 開新 buffer 續接），與 `handle_candidate_open` 一致；Android（JNI）與 daemon 共用此 engine 一併修復；加 1 個單測 `test_ambiguous_mode_key_implicit_selection`（`x` 12 候選 → `=` 回 `CommitAndCompose`、buffer=`['=']`）；ime-core 25/25、workspace build+test 全綠 |
 
 ### 中優先
 | ID | 項目 | 狀態 | 備註 |
@@ -60,6 +62,7 @@
 
 ## 已完成（2026-09-01 session）
 - [x] B28 `hukiimed` 熱重載：`ServerState` 熱換引擎庫（`install`/`snapshot`/version）+ `ClientState::reload()` 依版本自同步（保留本端 zh/en + engine index、先 commit 剩餘 buffer）+ 主動推 `commit`/`engine_changed`/`config` 不斷線；`hukiimed.rs` `watch_config`（1s polling，mtime+len，零新依賴）→ reload 失敗保留舊 bank；`socket_path()` 加 `HUKIIME_SOCKET` 覆寫。3 個 server.rs 新單測；workspace build+test 全綠；隔離 daemon 實測通過
+- [x] B29 中文模式 Ambiguous 狀態 `=`+字母/數字/符號 → `=X` 延伸被打斷（`=` 被吞）：`handle_ambiguous` 補 mode-key 隱含選字分支（與 `handle_candidate_open` 一致）；Android（JNI 共用 engine）與 daemon 一併修復；1 個 ime-core 新單測；ime-core 25/25、workspace build+test 全綠
 
 ## 已完成（2026-08-31 session）
 - [x] B20 per-client（per-connection）狀態：`ServerState` 改為唯讀共享模板，每條 socket 連線獨立 `ClientState`（buffer/候選/分頁/模式/引擎）；`ImeEngine` 加 `Sync`+`clone_box()`，`SidecarConfig`/`CinTable`/`TrieNode` 加 `Clone`；server 移除 `Mutex`（一 task 一 client）；2 個 server.rs 單測（跨 client buffer 獨立 + 跨 client 模式獨立）；workspace build+test 全綠
