@@ -4,7 +4,10 @@
 #include <QGuiApplication>
 #include <QTextCharFormat>
 #include <QVBoxLayout>
+#include <QHBoxLayout>
+#include <QLabel>
 #include <QScreen>
+#include <QWidget>
 #include <QGuiApplication>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -107,31 +110,90 @@ QString HukiimeInputContext::sendMessage(const QString &json)
     return result.trimmed();
 }
 
-void HukiimeInputContext::showCandidates(const QString &text)
-{
-    if (!m_candidate_window) {
-        m_candidate_window = new QWidget(nullptr, Qt::ToolTip | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint);
-        m_candidate_window->setAttribute(Qt::WA_TranslucentBackground);
-        m_candidate_window->setStyleSheet(
-            "background-color: rgba(0,0,0,210); border-radius: 4px; padding: 4px;");
-        m_candidate_label = new QLabel(m_candidate_window);
-        m_candidate_label->setStyleSheet("color: white; font-size: 16px; padding: 4px;");
-        QVBoxLayout *layout = new QVBoxLayout(m_candidate_window);
-        layout->setContentsMargins(4, 4, 4, 4);
-        layout->addWidget(m_candidate_label);
-    }
-    m_candidate_label->setText(text);
-    m_candidate_window->adjustSize();
+// ── candidate window (vertical list, follows the text cursor) ─────────────
 
-    // Position at bottom center of screen
+QPoint HukiimeInputContext::cursorAnchorGlobal()
+{
+    // Anchor at the text cursor. Qt IM modules have no set_cursor_location
+    // equivalent, so derive it from the focused widget's geometry (cursor is
+    // normally inside the widget's text area; using the widget rect keeps the
+    // window near the input line). Fallback: primary screen bottom-center.
+    if (m_focusObject) {
+        QWidget *w = qobject_cast<QWidget *>(m_focusObject);
+        if (w && w->isVisible()) {
+            return w->mapToGlobal(QPoint(0, w->height()));
+        }
+    }
     QScreen *screen = QGuiApplication::primaryScreen();
     if (screen) {
-        QRect sg = screen->geometry();
-        m_candidate_window->move(
-            (sg.width() - m_candidate_window->width()) / 2,
-            sg.height() - m_candidate_window->height() - 48);
+        const QRect sg = screen->virtualGeometry();
+        return QPoint(sg.center().x(), sg.bottom() - 48);
     }
+    return QPoint(0, 0);
+}
+
+void HukiimeInputContext::showCandidates(const QStringList &candidates)
+{
+    if (candidates.isEmpty()) { hideCandidates(); return; }
+
+    if (!m_candidate_window) {
+        m_candidate_window = new QWidget(nullptr,
+            Qt::Popup | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint);
+        m_candidate_window->setAttribute(Qt::WA_DeleteOnClose, false);
+        m_candidate_window->setStyleSheet(
+            "background-color: rgba(30,30,36,220); border-radius: 4px;");
+        m_candidate_layout = new QVBoxLayout(m_candidate_window);
+        m_candidate_layout->setContentsMargins(4, 4, 4, 4);
+        m_candidate_layout->setSpacing(2);
+    }
+
+    // Rebuild the vertical list (≤10 candidates per page).
+    QLayoutItem *item;
+    while ((item = m_candidate_layout->takeAt(0)) != nullptr) {
+        if (QWidget *row = item->widget()) row->deleteLater();
+        delete item;
+    }
+
+    for (int i = 0; i < candidates.size() && i < 10; ++i) {
+        const QString &text = candidates.at(i);
+        QString label;
+        auto selkeyLabel = [this](int idx) -> QString {
+            if (idx < 0 || idx >= m_selkeys.size()) return QStringLiteral("  ");
+            return QString(QChar(m_selkeys.at(idx))) + QStringLiteral(" ");
+        };
+        if (m_space_is_index0) {
+            label = (i == 0) ? QStringLiteral("\u2423 ") : selkeyLabel(i - 1);
+        } else {
+            label = selkeyLabel(i);
+        }
+        QFrame *row = new QFrame(m_candidate_window);
+        row->setFrameShape(QFrame::NoFrame);
+        row->setStyleSheet("background: transparent; border-radius: 2px;");
+        QHBoxLayout *rl = new QHBoxLayout(row);
+        rl->setContentsMargins(6, 2, 6, 2);
+        rl->setSpacing(8);
+        QLabel *keyL = new QLabel(label, row);
+        keyL->setStyleSheet("color: #8ab4f8; font-size: 13px;");
+        keyL->setFixedWidth(18);
+        QLabel *candL = new QLabel(text, row);
+        candL->setStyleSheet("color: #ffffff; font-size: 15px;");
+        rl->addWidget(keyL);
+        rl->addWidget(candL, 1);
+        m_candidate_layout->addWidget(row);
+    }
+
+    m_candidate_window->adjustSize();
+    const QRect avail = QGuiApplication::primaryScreen()->availableGeometry();
+    QPoint pos = cursorAnchorGlobal();
+    int w = m_candidate_window->width();
+    int h = m_candidate_window->height();
+    int x = qBound(4, pos.x(), avail.right() - w - 4);
+    int y = pos.y() + 4;                                   // below the cursor
+    if (y + h > avail.bottom()) y = pos.y() - h - 4;       // else above
+    if (y < avail.top()) y = avail.top() + 4;              // clamp
+    m_candidate_window->move(x, y);
     m_candidate_window->show();
+    m_candidate_window->raise();
 }
 
 void HukiimeInputContext::hideCandidates()
@@ -203,34 +265,21 @@ void HukiimeInputContext::handleResponse(const QString &json)
             }
             m_space_is_index0 = line.contains("\"space_is_index0\":true");
         } else if (line.contains("\"type\":\"show_candidates\"")) {
-            QString text;
+            QStringList cands;
             int cstart = line.indexOf("\"candidates\":[");
             if (cstart >= 0) {
                 int i = cstart + 14; // point to first " after [
-                int idx = 0;
-                while (i < line.length() && line[i] != ']' && idx < 10) {
+                while (i < line.length() && line[i] != ']' && cands.size() < 10) {
                     if (line[i] == '"') {
                         i++;
                         int end = line.indexOf('"', i);
                         if (end < 0) break;
-                        if (idx > 0) text += ' ';
-                        if (m_space_is_index0) {
-                            // slot 0 = space (␣); selkey k displayed at slot k+1
-                            if (idx == 0) text += QChar(0x2423); // ␣
-                            else if (idx - 1 < m_selkeys.size())
-                                text += QChar(m_selkeys.at(idx - 1));
-                        } else {
-                            // slot 0 = selkey 0; no space slot
-                            if (idx < m_selkeys.size())
-                                text += QChar(m_selkeys.at(idx));
-                        }
-                        text += line.mid(i, end - i);
+                        cands.append(line.mid(i, end - i));
                         i = end + 1;
-                        idx++;
                     } else { i++; }
                 }
             }
-            if (!text.isEmpty()) showCandidates(text);
+            if (!cands.isEmpty()) showCandidates(cands);
             else hideCandidates();
         } else if (line.contains("\"type\":\"reset\"")) {
             hideCandidates();

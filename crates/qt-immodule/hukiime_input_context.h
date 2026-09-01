@@ -7,6 +7,8 @@
 #include <QTimer>
 #include <QDebug>
 
+class QVBoxLayout;
+
 class HukiimeInputContext : public QPlatformInputContext
 {
     Q_OBJECT
@@ -45,10 +47,11 @@ private:
     void send_shift_sentinel();
     void on_shift_timer();
 
-    // Candidate window
-    QWidget *m_candidate_window = nullptr;
-    QLabel  *m_candidate_label  = nullptr;
-    void showCandidates(const QString &text);
+    // Candidate window (vertical candidate list, positioned near the text cursor)
+    QWidget     *m_candidate_window = nullptr;
+    QVBoxLayout *m_candidate_layout = nullptr;
+    void showCandidates(const QStringList &candidates);
     void hideCandidates();
+    QPoint cursorAnchorGlobal();
     QObject *m_focusObject = nullptr;
 };

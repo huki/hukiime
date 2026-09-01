@@ -442,6 +442,14 @@ hukiime-ctl remove 1
   - Fix (ime-core): B29 guard gains `&& !self.can_extend(key)` — only implicit-select-then-compose when the mode key is NOT a valid continuation of the current buffer; otherwise it falls through to the normal buffer-push and extends. `handle_candidate_open` left untouched (in CandidateOpen `can_extend` is always false, so a guard there would be a no-op).
    - Verified: `cargo test -p ime-core` 26/26 (1 new test `test_mode_key_extends_same_word` — `=`→`==`→`===` each shows 10 real candidates, not 區); workspace green; clippy clean (only pre-existing `collapsible_if` remains)
 
+### Completed ✓ (2026-09-01, 5)
+- [x] **B33**: Qt6 候選視窗 — 單行 QLabel 固定螢幕下方中央 → **直向候選列表 + 跟隨游標定位**
+  - `showCandidates(const QStringList &candidates)` — 每候選一列 `QFrame`（selkey 標籤 + 候選字）；slot 顯示仍遵守 `space_is_index0`（slot 0 = ␣）；深底淺字、圓角、`Qt::Popup`
+  - 跟隨游標：Qt IM module 沒有 `set_cursor_location`（GTK 有），新 `cursorAnchorGlobal()` 由聚焦 `QWidget` 幾何推導錨點（`mapToGlobal(0, height)`），無 widget 時 fallback 主螢幕中央下方；視窗優先在游標下方、越界翻上、clamp 到 `availableGeometry`
+  - `handleResponse` 的 show_candidates 解析改為收集 raw 候選 `QStringList`（標籤邏輯移到 view 端）；視窗每次更新重建 layout
+  - 驗證：`cmake --build build` 綠；`QT_IM_MODULE=hukiime QT_PLUGIN_PATH=<dir>/platforminputcontexts 結構` + 最小 Qt6 線編輯 app 實測直向列表 + 游標定位正確（qterminal 同路徑）
+  - Pitfall（實測踩過）：`QT_PLUGIN_PATH` 要指到「包含 `platforminputcontexts/` 子目錄」的上層目錄（Qt plugin 搜尋路徑是 `QT_PLUGIN_PATH + /platforminputcontexts/`），直接指平鋪目錄會**靜默**落回系統目錄的舊 .so
+
 ### Completed ✓ (2026-09-01, 3)
 - [x] **B32**: Qt6 實體鍵盤 Shift 偵測 — 修正兩件事：(1) Known Issue #5「聚焦後第一次 Shift 不切 mode」；(2) combo 誤觸發（按住 Shift 連按字母再放開，release 被誤判成「單獨 Shift」而多切一次 mode）
   - Root cause (1): 原邏輯依賴 Shift **release** 事件抵達才送 NUL sentinel；Qt 聚焦後第一下 Shift 的 release 事件常不到達（或 `m_shift_pending` 未在 press 時正確設定），故 toggle 失效，需先按任意鍵初始化 IM 才恢復
@@ -595,6 +603,8 @@ Key code locations:
 7. Wayland keycode = evdev code (**do NOT subtract 8**)
 8. Hyprland `done` event has no serial parameter
 9. Before Python replace: `print('found:', old in content)` to verify
+10. Qt6 plugin path: `QT_PLUGIN_PATH` must point to the **parent** of `platforminputcontexts/` (a flat dir silently falls back to the system-installed plugin)
+11. Qt6 candidate window is a vertical list anchored near the focused widget (`cursorAnchorGlobal()`), not screen bottom-center (B33)
 10. Avoid `sed -i 'Na\...'` inside macros — use Python replace instead
 11. `delete_surrounding_text` doesn't work for terminals — use virtual keyboard keycodes
 12. Key routing decision happens in Wayland adapter BEFORE sending to daemon
