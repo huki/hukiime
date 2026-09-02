@@ -27,6 +27,7 @@ private:
     bool connectSocket();
     QString sendMessage(const QString &json);
     void handleResponse(const QString &json);
+    QString readOneBatch(bool *is_reply);
 
     int m_sockfd = -1;
     bool m_connected = false;

@@ -275,7 +275,9 @@ where
                 candidate_layout_vertical: client.slots[client.current].ui.candidate_layout == CandidateLayout::Vertical,
                 ime_name: client.slots[client.current].ime_name.clone(),
             });
-            send_batch(&mut writer, msgs).await?;
+            // Push batch (is_reply=false): no `Reply` marker, so a client
+            // reading its own reply applies this and keeps waiting.
+            send_batch(&mut writer, msgs, false).await?;
             continue;
         }
 
@@ -283,7 +285,8 @@ where
             biased;
             _ = mode_rx.changed() => {
                 let new_mode = *mode_rx.borrow_and_update();
-                send_batch(&mut writer, vec![ServerMessage::ModeChanged { chinese: new_mode }]).await?;
+                // Push batch (is_reply=false): no `Reply` marker.
+                send_batch(&mut writer, vec![ServerMessage::ModeChanged { chinese: new_mode }], false).await?;
             }
             line_res = tokio::time::timeout(RELOAD_POLL, lines.next_line()) => {
                 match line_res {
@@ -292,7 +295,8 @@ where
                             Ok(m) => m,
                             Err(e) => {
                                 eprintln!("failed to parse message: {e}: {line}");
-                                send_batch(&mut writer, Vec::new()).await?;
+                                // Reply batch (is_reply=true) — client applies and stops.
+                                send_batch(&mut writer, Vec::new(), true).await?;
                                 continue;
                             }
                         };
@@ -301,7 +305,11 @@ where
                         // B35: compute BEFORE send_batch moves `responses`.
                         let carried_mode =
                             responses.iter().any(|m| matches!(m, ServerMessage::ModeChanged { .. }));
-                        send_batch(&mut writer, responses).await?;
+                        // Reply batch (is_reply=true): first line is `Reply`, so the
+                        // client stops after this batch (pushes ahead of it are
+                        // applied and kept waiting for — and never mistaken for —
+                        // this reply).
+                        send_batch(&mut writer, responses, true).await?;
                         // If this request flipped the shared zh/en mode AND the response
                         // batch already carried `ModeChanged` (SetChineseMode / NextEngine /
                         // Activate-FW), the watch channel also fired for this same flip.
@@ -330,14 +338,29 @@ where
     Ok(())
 }
 
-/// Send a batch of responses followed by the None sentinel (protocol rule:
-/// every request — and every server-initiated reload batch — ends with
-/// `{"type":"none"}` so clients break out of their read loop immediately).
-async fn send_batch<S>(writer: &mut S, msgs: Vec<ServerMessage>) -> anyhow::Result<()>
+/// Send a batch followed by the `None` sentinel (protocol rule: every batch
+/// ends with `{"type":"none"}` so clients can always break out of a read).
+///
+/// `is_reply` distinguishes the two kinds of batch so a client never confuses
+/// a server-initiated **push** (tray mode flip, hot reload) with the **reply**
+/// to its own request:
+/// - reply batch:   `Reply, [payload...] , None`
+/// - push batch:    `[payload...] , None`   (first line is not `Reply`)
+///
+/// A client reading its reply peeks each batch's first line: push → apply and
+/// keep reading; `Reply`-led → this is the reply, stop. This removes the
+/// off-by-one where a push batch queued ahead of a reply used to be consumed
+/// as that request's response.
+async fn send_batch<S>(writer: &mut S, msgs: Vec<ServerMessage>, is_reply: bool) -> anyhow::Result<()>
 where
     S: tokio::io::AsyncWriteExt + Unpin,
 {
-    for msg in msgs.into_iter().filter(|m| !matches!(m, ServerMessage::None)) {
+    if is_reply {
+        writer.write_all(b"{\"type\":\"reply\"}\n").await?;
+    }
+    for msg in msgs.into_iter().filter(|m| {
+        !matches!(m, ServerMessage::None | ServerMessage::Reply)
+    }) {
         let json = serde_json::to_string(&msg)?;
         writer.write_all(json.as_bytes()).await?;
         writer.write_all(b"\n").await?;
@@ -808,5 +831,61 @@ a' 丁
         assert!(shared.chinese_mode(), "shared zh/en mode preserved across reload");
         // Reload is idempotent once in sync.
         assert_eq!(client.reload(), (false, None));
+    }
+
+    // ───────────────────────── wire-format tests ─────────────────────────
+    //
+    // The fix for the off-by-one desync lives in the **shape** of the wire:
+    // a reply batch is `Reply, [payload...], None`; a push batch has no
+    // leading `Reply`. These tests assert that contract at the byte level.
+
+    async fn read_wire(mut reader: impl tokio::io::AsyncRead + Unpin) -> Vec<String> {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        loop {
+            let mut b = [0u8; 1];
+            match reader.read(&mut b).await {
+                Ok(0) => break,
+                Ok(_) => buf.push(b[0]),
+                Err(_) => break,
+            }
+        }
+        String::from_utf8_lossy(&buf).lines().map(|s| s.to_string()).collect()
+    }
+
+    /// A batch sent with `is_reply=true` must begin with the `Reply` marker,
+    /// then the payload, then the `None` sentinel — in that order.
+    #[tokio::test]
+    async fn reply_batch_wires_as_reply_marker_first() {
+        use tokio::io::AsyncWriteExt;
+        let (mut writer, reader) = tokio::io::duplex(65536);
+        send_batch(&mut writer, vec![ServerMessage::ModeChanged { chinese: true }], true).await.unwrap();
+        writer.shutdown().await.unwrap();
+        let body = read_wire(reader).await.join("\n");
+
+        let first = body.lines().next().unwrap_or("");
+        let last = body.lines().next_back().unwrap_or("");
+        assert!(first.contains("\"type\":\"reply\""), "first line must be Reply marker: {body:?}");
+        assert!(body.contains("\"type\":\"mode_changed\""), "payload missing: {body:?}");
+        assert!(last.contains("\"type\":\"none\""), "last line must be sentinel: {body:?}");
+    }
+
+    /// A batch sent with `is_reply=false` (push) must NOT begin with the
+    /// Reply marker — its first line is the payload. This is what lets a
+    /// client distinguish "push, apply and keep waiting" from "this is my
+    /// reply, stop".
+    #[tokio::test]
+    async fn push_batch_wires_without_reply_marker() {
+        use tokio::io::AsyncWriteExt;
+        let (mut writer, reader) = tokio::io::duplex(65536);
+        send_batch(&mut writer, vec![ServerMessage::ModeChanged { chinese: true }], false).await.unwrap();
+        writer.shutdown().await.unwrap();
+        let body = read_wire(reader).await.join("\n");
+
+        let first = body.lines().next().unwrap_or("");
+        let last = body.lines().next_back().unwrap_or("");
+        assert!(!first.contains("\"type\":\"reply\""), "push must NOT lead with Reply: {body:?}");
+        assert!(first.contains("\"type\":\"mode_changed\""), "first line should be payload: {body:?}");
+        assert!(last.contains("\"type\":\"none\""), "last line must be sentinel: {body:?}");
     }
 }

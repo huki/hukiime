@@ -96,30 +96,48 @@ impl SocketClient {
         self.writer.as_raw_fd()
     }
 
-    /// Read exactly one response batch: everything up to and including the
-    /// `None` sentinel that `send_batch` appends after every message. Returns the
-    /// decoded (sentinel-stripped) messages. Empty on EOF/error.
-    pub fn read_until_sentinel(&mut self) -> Vec<ServerMessage> {
-        let mut responses = Vec::new();
-        loop {
-            let mut line = String::new();
-            match self.reader.read_line(&mut line) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    if let Ok(resp) = serde_json::from_str::<ServerMessage>(trimmed) {
-                        match resp {
-                            ServerMessage::None => break, // sentinel: end of response
-                            other => responses.push(other),
-                        }
-                    }
-                }
+    /// Read one line (trimmed) or `None` on EOF/parse-level error.
+    fn read_line(&mut self) -> Option<String> {
+        let mut line = String::new();
+        match self.reader.read_line(&mut line) {
+            Ok(0) | Err(_) => None,
+            Ok(_) => {
+                let t = line.trim().to_string();
+                if t.is_empty() { return None; }
+                Some(t)
             }
         }
-        responses
+    }
+
+    /// Read the **first** line of a batch: either the `Reply` marker line
+    /// (this batch is a reply to our request) or some payload message (this
+    /// batch is a server-initiated push). Returns the decoded first line.
+    fn read_first_line(&mut self) -> Option<ServerMessage> {
+        let line = self.read_line()?;
+        serde_json::from_str::<ServerMessage>(&line).ok()
+    }
+
+    /// Read the remainder of a batch (after the first line) up to and
+    /// including the `None` terminator. The `None` sentinel itself is
+    /// consumed and not returned.
+    fn read_body(&mut self) -> Vec<ServerMessage> {
+        let mut msgs = Vec::new();
+        loop {
+            let Some(line) = self.read_line() else { break };
+            match serde_json::from_str::<ServerMessage>(&line) {
+                Ok(ServerMessage::None) => break,
+                Ok(m) => msgs.push(m),
+                Err(_) => continue,
+            }
+        }
+        msgs
+    }
+
+    /// Read one full batch: first line + rest of body.
+    fn read_batch(&mut self) -> (Option<ServerMessage>, Vec<ServerMessage>) {
+        let first = self.read_first_line();
+        let body = self.read_body();
+        (first, body)
     }
 
     pub fn send(&mut self, msg: ClientMessage) -> Vec<ServerMessage> {
@@ -137,15 +155,46 @@ impl SocketClient {
             }
         }
         let _ = self.writer.flush();
-        self.read_until_sentinel()
+        self.read_reply()
     }
 
-    /// Non-blocking drain of server-initiated push batches (e.g. a `ModeChanged`
-    /// the daemon sends when *another* client — the tray — flips the shared
-    /// zh/en mode). Each batch is `None`-terminated, so `read_until_sentinel`
-    /// consumes whole batches; the loop stops as soon as a batch is empty (the
-    /// socket's receive buffer then holds whole-batch boundaries, and an empty
-    /// result also guards against spinning on POLLHUP).
+    /// Read responses until we consume this request's **reply** batch. Any
+    /// push batch (no `Reply` marker) encountered first is applied as
+    /// server-initiated traffic and we keep waiting — a push can NEVER be
+    /// consumed as this request's reply (protocol guarantee via the
+    /// first-line marker). Returns the concatenation of all batches read,
+    /// in arrival order, ending at the reply batch.
+    pub fn read_reply(&mut self) -> Vec<ServerMessage> {
+        let mut out = Vec::new();
+        loop {
+            let (first, body) = self.read_batch();
+            match first {
+                Some(ServerMessage::Reply) => {
+                    // This batch is the reply to our request.
+                    out.extend(body);
+                    return out;
+                }
+                Some(_) => {
+                    // Push batch: apply its first line + body, keep waiting.
+                    if let Some(f) = first {
+                        out.push(f);
+                    }
+                    out.extend(body);
+                }
+                None => {
+                    // EOF/error: return whatever we have so far.
+                    return out;
+                }
+            }
+        }
+    }
+
+    /// Non-blocking drain of server-initiated push batches (e.g. a
+    /// `ModeChanged` the daemon sends when *another* client — the tray —
+    /// flips the shared zh/en mode). Uses `poll(fd,0)` gating so we never
+    /// block waiting for data that isn't there yet. Stops as soon as no
+    /// more data is queued (an empty batch also guards against spinning on
+    /// POLLHUP).
     pub fn drain_pushes(&mut self) -> Vec<ServerMessage> {
         let mut out = Vec::new();
         let fd = self.reader_fd();
@@ -155,11 +204,16 @@ impl SocketClient {
             if rc <= 0 || (pfd.revents & (libc::POLLIN | libc::POLLHUP)) == 0 {
                 break;
             }
-            let batch = self.read_until_sentinel();
-            if batch.is_empty() {
-                break;
+            // One push batch: first line is always a payload (never `Reply`),
+            // so read_first_line + read_body is the whole batch.
+            let (first, body) = self.read_batch();
+            match first {
+                Some(f) => {
+                    out.push(f);
+                    out.extend(body);
+                }
+                None => break, // EOF/error
             }
-            out.extend(batch);
         }
         out
     }
@@ -612,7 +666,7 @@ impl ImeState {
                     self.candidate_window.hide();
                 }
             }
-            ServerMessage::None | ServerMessage::Status { .. } | ServerMessage::EngineList { .. } => {}
+            ServerMessage::None | ServerMessage::Reply | ServerMessage::Status { .. } | ServerMessage::EngineList { .. } => {}
             ServerMessage::Config { selkeys, space_is_index0, candidate_layout_vertical, ime_name } => {
                 self.candidate_window.update_selkeys(selkeys, space_is_index0);
                 self.candidate_window.update_layout(candidate_layout_vertical);

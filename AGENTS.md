@@ -80,7 +80,18 @@ im-hukiime.so               libhukiime-qt-immodule.so    Hyprland Compositor
 - `DeleteSurrounding { offset, nchars }` — delete surrounding text (offset<0=Backspace, offset=0=Delete)
 - `Config { selkeys, space_is_index0 }` — sent on Activate to sync adapter state
 - `Reset` — clear composition buffer
+- `Reply` — batch marker (see below); never a payload, never applied by clients
 - `None` — do nothing
+
+**Batch wire format (reply-marker protocol, supersedes the bare None-sentinel-only convention above):**
+Every server→client transmission is a **batch** — a run of `ServerMessage` JSON lines ending with a `{"type":"none"}` sentinel. Two Kinds of batch:
+- **Reply batch** (answer to the client's just-sent request): **first line is `{"type":"reply"}`**, then the payload messages, then `none`.
+- **Push batch** (server-initiated, e.g. tray flips shared zh/en mode, hot reload): **no leading `reply` marker** — first line is the payload — then `none`.
+
+Clients MUST read batch-by-batch and only stop once they've consumed a **reply**-led batch (a push batch is applied inline, then they keep waiting). This is what keeps a push queued ahead of a reply from being mistaken for the reply (the one-key lag / off-by-one desync). All three desktop adapters implement this:
+- Wayland adapter: `SocketClient::read_reply()` (block until reply) + `drain_pushes()` (non-blocking `poll(fd,0)` for out-of-band pushes).
+- GTK3: `read_and_apply_reply()` (`im-hukiime.c`).
+- Qt6: `readOneBatch(bool *is_reply)` + `sendMessage()` loop (`hukiime_input_context.cpp`), `is_reply` classified from the first *complete line* (not the first recv chunk).
 
 ---
 
@@ -454,6 +465,21 @@ hukiime-ctl remove 1
   - 測試：`switching.rs` 4 個改寫為 `detect_switch` 純函數；`b20_mode_is_per_client` **翻轉**為 `b20_mode_is_shared`（b 切中文 → a 也變，反之亦然——單 IME 語意）；`reload_preserves_mode_and_commits_leftover_buffer` 改用 shared。ime-core 26 / switching 4 / sidecar 2 / tray 1 / cli 全綠
   - 驗證：workspace `cargo build` + `cargo test` 全綠；release 構建＋安裝＋重啟 service 後實測 OK（tray 翻模式 → 打字端即時切、無 desync）
   - 副作用：GTK3 / Qt6 adapter 也用「讀到第一個 None 就斷批」的 `send()`，所以 (b) 的雙送對它們**潛在地**也是風險（同一長連線、同一 flip 雙送 batch → 下一次 `send()` 讀到的第一行其實是上次的 push，不是本封回應）；GTK3 因 focus_out 即斷 socket（殘留批被丟）、Qt6 的長連線在實際使用中翻模式通常由自身觸發，風險較低但非免疫。本 fix 在 daemon 端修 (b) 一併消除三份 adapter 的隱患；(c) 的「收不到跨 client push」症狀只在 Wayland adapter 可感（GTK3/Qt6 靠自身 request-response 拿 ModeChanged）
+
+### Completed ✓ (2026-09-02, 3)
+- [x] **B36**: 每按一鍵回應都「遲一鍵」（push queue 在 reply 前面被誤當作 reply，永久 off-by-one 協議錯位）— 這是 B35 副作用段提到的根因 (b) 的**正式解法**。B35 在 daemon 端把雙送壓掉、緩解了症狀，但「push batch 跟 reply batch 長得一模一樣（都是 `[..., none]`）」這個結構性問題還在 —— 任何主動 push（tray 翻 shared mode、hot reload、Deactivate-FW）只要恰好排在某 client 的 reply 前面被它讀到，就會被當成該 client 的回應、真正的 reply 變成下一封的殘留 → 每封都錯位一格。
+  - **設計變更**：協議層引入 **reply marker**（協議級、結構化區分 push / reply，取代「靠第一行內容猜」的脆弱慣例）——`ServerMessage` 新增 `Reply` unit variant（序列化為 `{"type":"reply"}`）。每份 server→client 傳輸都是 **batch**（結尾 `{"type":"none"}` sentinel）：
+    - **Reply batch**（某 request 的回應）：首行 `{"type":"reply"}` → payload → `none`
+    - **Push batch**（server 主動）：無 `reply` 首行，首行 payload → `none`
+    - Client 一律「讀整 batch」，遇到 push（無 marker）先 apply、**繼續等**，直到讀到 reply（首行 marker）才停。push 永遠不可能被誤認為 reply。
+  - Fix (daemon `hukiime-socket/src/server.rs`): `send_batch(writer, msgs, is_reply)` —— `is_reply=true` 時先寫 `{"type":"reply"}`、payload 濾掉 `None`/`Reply`、結尾 `{"type":"none"}`。4 個 call site 分類：reload push→`false`、mode push→`false`、parse-error→`true`、正常 reply→`true`。
+  - Fix (adapter Wayland `hukiime-wayland/src/lib.rs`): `read_line`/`read_first_line`/`read_body`/`read_batch`/`read_reply`（`send()` 改調 `read_reply()`，loop 直到 `Reply`-led batch）；`drain_pushes()` 改走 `read_batch`（push 第一行必為 payload）；`apply_response` match 加 `Reply` 分支。
+  - Fix (GTK3 `gtk-immodule/im-hukiime.c`): 新增 `read_and_apply_reply()` —— batch-aware，首行判 `reply`，push apply、reply 才 stop；`send_message` 讀取段改成呼叫它。
+  - Fix (Qt6 `qt-immodule/hukiime_input_context.cpp`): `readOneBatch(bool *is_reply)` —— `is_reply` 依**首行**（非首個 recv chunk；避免 marker 被拆兩段 recv 時誤分類）判斷；`sendMessage` loop `readOneBatch` 直到 reply 或 EOF（guard 8）；移除 dead `socketHasData()`（舊 drain-until-empty 不夠：`socketHasData()` 在 reply 尚未入 buffer 時回 false → 下一鍵讀到上一鍵殘留，仍是同一 off-by-1；改 marker「block 直到 reply」才根治）。
+  - `hukiime-tray` / `hukiime-test` 驗證相容、無需改（`Reply` 能正常 deserial、不觸 `None` break）。
+  - 測試：`hukiime-socket` 2 個 wire-format test（`reply_batch_wires_as_reply_marker_first` + `push_batch_wires_without_reply_marker`，用 `tokio::io::duplex` 連對 socket 對，byte-level 斷言 marker/payload/sentinel 順序）。
+  - 驗證：workspace `cargo build` + `cargo test` 全綠（hukiime-socket 10 tests）；`gcc -Wall -Wextra`（GTK3）+ `cmake --build`（Qt6）無警告；clippy 無新警告。需 `make && sudo install`（GTK3）+ Qt6 .so 重新安裝 + 重啟 service 後實測。
+  - 文件：AGENTS.md「Batch wire format」+ `ServerMessage::Reply`；`docs/STATUS.md` B36 行。
 
 ### Completed ✓ (2026-09-02)
 - [x] **B34**: GTK3 候選視窗 — 單行 `GtkLabel`（10 候選擠一行）→ **直向候選列表**，與 Qt6 (B33) / Wayland 對齊
