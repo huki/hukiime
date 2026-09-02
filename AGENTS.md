@@ -442,6 +442,19 @@ hukiime-ctl remove 1
   - Fix (ime-core): B29 guard gains `&& !self.can_extend(key)` — only implicit-select-then-compose when the mode key is NOT a valid continuation of the current buffer; otherwise it falls through to the normal buffer-push and extends. `handle_candidate_open` left untouched (in CandidateOpen `can_extend` is always false, so a guard there would be a no-op).
    - Verified: `cargo test -p ime-core` 26/26 (1 new test `test_mode_key_extends_same_word` — `=`→`==`→`===` each shows 10 real candidates, not 區); workspace green; clippy clean (only pre-existing `collapsible_if` remains)
 
+### Completed ✓ (2026-09-02, 2)
+- [x] **B35**: 中文模式被「tray 切」回來後打不出中文 — 三個根因疊加：
+  - **(a) 模式本是 per-client（B20 的舊設計）**：tray 是獨立連線，它 `SetChineseMode` 只翻自己那份 `ClientState.switching.chinese_mode`，**對正在打字的 adapter 連線根本沒作用**。「tray 切回中文」從頭就不是跨 client 的。
+  - **(b) 雙送（daemon）**：模式共享化後，`set_chinese_mode()` 在 watch 上 publish 一次、`process_message` 的 responses 又帶一份 `ModeChanged`，同一 flip 送兩次 `[ModeChanged, None]`。客戶端 `send()` 一律「讀到第一個 None 就 break」→ 第一份當回應、第二份滯留在 socket buffer → 下一封 `send()` 讀到上一封的殘留 → **永久 off-by-one 協議錯位**（之後每封請求都錯位一格）。
+  - **(c) 跨 client push 沒人讀（adapter）**：daemon 往 adapter 那條長連線主動推 `[ModeChanged, None]`；但主迴圈的 `libc::poll` 只 watch Wayland `connection_fd`、**不看 daemon socket fd** → push 堆在 unread 區 → `state.chinese_mode` 永不更新、鍵全走 vk（英文）。
+  - **設計變更**：zh/en 模式改為**全域共享**（單 IME 狀態，fcitx/ibus 慣例；與 tray 的「一個 IME 一個模式」語意一致）——`ServerState.chinese_mode: AtomicBool` + `mode_tx: watch::Sender<bool>`（`set_chinese_mode()` 僅在實際翻轉時 publish，B10 no-op 不發）+ `subscribe_mode()`。這**反轉**了 B20 的 per-client mode（B20 調查段的「out of scope：per-client chinese_mode global sync」已於此實現）；buffer/候選/分頁/引擎 index 仍 per-client。
+  - Fix (daemon, `hukiime-socket/src/server.rs`): `SwitchingManager` 結構體移除 → `switching.rs` 改純函數 `detect_switch(msg, config, current) -> Option<bool>`（`ClientState` 不再持 `switching` 欄位）；`handle_client` 改 `tokio::select! { biased; _ = mode_rx.changed() => push [ModeChanged]; line = timeout(RELOAD_POLL, next_line) => ... }`，讓「其他 client 的 flip」能主動推給本連線；line-read 分支在 `process_message` 前後記 `prev_mode`/`carried_mode`（在 `send_batch` 移位前算），`send_batch` 後若「共享模式被翻轉 **且** 本封已帶 `ModeChanged`」→ `mode_rx.borrow_and_update()` 吃掉那次觸發（**否則** select! 那支會再送第二份 → 根因 (b)）。`Deactivate-FW` 靠的就是這條 push（responses 只有 `Reset`），故**不能**見翻轉就盲吃。
+  - Fix (adapter, `hukiime-wayland/src/lib.rs`): `SocketClient::reader_fd()`（fd for poll）/ `read_until_sentinel()`（讀剛好一個 `None`-terminated batch，從 `send` 抽出）/ `drain_pushes()`（`poll(fd,0)` 門控＋讀完整 batch，空 batch → break 防 POLLHUP 空轉）；`ImeState::apply_response()` 抽出回應 match（`ModeChanged` 去重 `chinese != self.chinese_mode`）；主迴圈改同時 poll `[Wayland fd, daemon socket fd]`（無 socket 時 fd=-1，POSIX poll 忽略之），sock POLLIN → `drain_pushes`＋`apply_response`（**第二次 dispatch 前**，狀態先更新再處理 pending Wayland 事件）。
+  - 協議不變式：每 batch 以 `{"type":"none"}\n` 結尾、`read_until_sentinel` 讀剛好一份 → (b)(c) 都守同一不變式。
+  - 測試：`switching.rs` 4 個改寫為 `detect_switch` 純函數；`b20_mode_is_per_client` **翻轉**為 `b20_mode_is_shared`（b 切中文 → a 也變，反之亦然——單 IME 語意）；`reload_preserves_mode_and_commits_leftover_buffer` 改用 shared。ime-core 26 / switching 4 / sidecar 2 / tray 1 / cli 全綠
+  - 驗證：workspace `cargo build` + `cargo test` 全綠；release 構建＋安裝＋重啟 service 後實測 OK（tray 翻模式 → 打字端即時切、無 desync）
+  - 副作用：GTK3 / Qt6 adapter 也用「讀到第一個 None 就斷批」的 `send()`，所以 (b) 的雙送對它們**潛在地**也是風險（同一長連線、同一 flip 雙送 batch → 下一次 `send()` 讀到的第一行其實是上次的 push，不是本封回應）；GTK3 因 focus_out 即斷 socket（殘留批被丟）、Qt6 的長連線在實際使用中翻模式通常由自身觸發，風險較低但非免疫。本 fix 在 daemon 端修 (b) 一併消除三份 adapter 的隱患；(c) 的「收不到跨 client push」症狀只在 Wayland adapter 可感（GTK3/Qt6 靠自身 request-response 拿 ModeChanged）
+
 ### Completed ✓ (2026-09-02)
 - [x] **B34**: GTK3 候選視窗 — 單行 `GtkLabel`（10 候選擠一行）→ **直向候選列表**，與 Qt6 (B33) / Wayland 對齊
   - `im-hukiime.c`：全局改 `g_candidate_list`（`GtkBox` vertical）；`candidate_window_add_row()` 每候選一列「selkey 標籤 + 候選字」（`space_is_index0` 時首槽 ␣）；`candidate_window_show(cands[], n, selkeys, space_is_index0, cursor…)` 每次 clear+重建

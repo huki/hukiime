@@ -1,6 +1,6 @@
 # 開發狀態追蹤
 
-更新時間：2026-09-02（GTK3 候選視窗直列 B34 / Qt6 候選視窗直列 B33 / Qt6 Shift 偵測 B32 / 觸碰符號頁 B31 / `==`/`===` 候選 B30 / Ambiguous `=`+延伸 B29 / hukiimed 熱重載 B28）
+更新時間：2026-09-02（B35 中文模式被 tray 切回後打不出中文：daemon 雙送 + Wayland 不收跨 client push / GTK3 候選視窗直列 B34 / Qt6 候選視窗直列 B33 / Qt6 Shift 偵測 B32 / 觸碰符號頁 B31 / `==`/`===` 候選 B30 / Ambiguous `=`+延伸 B29 / hukiimed 熱重載 B28）
 
 > 完整 bug 說明與修復建議見 `AGENTS.md` 的「Pending Fixes」章節。
 > 此檔只記錄**進度**：`[ ]` 待做 / `[~]` 進行中 / `[x]` 完成 / `[!]` 擱置（附原因）
@@ -44,6 +44,7 @@
 | B16 | 死配置（maxkey/auto_full_up/endkeys） | [x] | 三者解析後從未使用：移除字段+解析+接線；`%maxkey`/`%endkey` 改忽略，既有 toml 鍵仍正常解析（serde 預設忽略未知鍵） |
 | B17 | Android JNI double-free 風險 | [x] | Rust 端 `FREED` 記錄已釋放指標使 destroy 冪等；Kotlin `RustEngine` 改 `AutoCloseable`，`Cleaner`（Holder 模式）GC 兜底 + `CleanerHolder→Companion.destroyNative` 靜態釋放；`close()`/Cleaner 雙路徑皆安全 |
 | B18 | Android /sdcard auto-import 失效 | [x] | 改讀 `getExternalFilesDir(null)`（app 專屬外部目錄，免權限、不受 scoped storage 限制，TV `adb push` 仍可用）；移除 `READ_EXTERNAL_STORAGE` 權限 |
+| B35 | 中文模式被「tray 切」回來後打不出中文（Wayland adapter 收不到跨 client 的 ModeChanged）| [x] | 兩根因：**(a) daemon 雙送** `set_chinese_mode()` 在 watch publish 一次 + response batch 又帶一份 `ModeChanged` → 同 flip 兩份 `[ModeChanged,None]` → 客戶端讀到第一份 None 斷批，第二份滯留 → 下封 `send()` 錯位一格的**永久協議 desync**；**(b) adapter 只 poll Wayland fd**，收不到 daemon 主動 push → `chinese_mode` 不更新、鍵全走 vk 英文。修法：模式改**全域共享**（`ServerState.chinese_mode: AtomicBool` + `watch::Sender/Receiver`，B20 的 per-client mode 併入共享、`switching.rs` Refactor 為純函數 `detect_switch`）；daemon line-read 分支記 `prev_mode`/`carried_mode`，`send_batch` 後見「翻轉**且**本封已帶 `ModeChanged`」就 `borrow_and_update()` 吃掉那次觸發（Deactivate-FW 靠此 push、不能盲吃）；`main loop` 改 `tokio::select!` biased：`mode_rx.changed()` 優先 → 主動 push `[ModeChanged,None]`；adapter 加 `reader_fd()`/`read_until_sentinel()`/`drain_pushes()`（`poll(fd,0)` 門控、整 batch 邊界安全），主迴圈同時 poll Wayland fd + daemon sock fd，sock POLLIN → drain+apply 於第二次 dispatch 前；`ImeState::apply_response()` 抽出回應 match（`ModeChanged` 去重）；`b20_mode_is_per_client` 翻轉為 `b20_mode_is_shared`（單 IME 狀態，fcitx/ibus 慣例）；workspace build+test 全綠 + 安裝後實測 OK |
 | B34 | GTK3 候選視窗仍為單行 label（與 Qt6 B33 / Wayland 直向列表不一致） | [x] | `im-hukiime.c` 候選視窗由單一 `GtkLabel` 改**直向列表**（`GtkBox` vertical，每候選一列 selkey 標籤＋候選字）；slot 顯示仍依 `space_is_index0`（slot 0=␣）；`candidate_window_show()` 每次 clear+重建、clamp monitor geo、游標下方/越界翻上；`set_cursor_location` 抽出共用 `candidate_window_position()` 去重；`gcc -Wall -Wextra` 編譯無警告、workspace build+test 全綠 |
 
 ### 低優先
@@ -79,6 +80,9 @@
 
 ## 已完成（2026-09-01 session, 3）
 - [x] B32 Qt6 實體鍵盤 Shift 偵測：修 Known Issue #5（聚焦後第一下 Shift 不切 mode）+ combo 誤觸發（Shift+A×N 放開多切一次）。`HukiimeInputContext` 引入 `QTimer`（350ms）+ `m_tap_pending`/`m_sent_after_arm`：press arm、非 Shift 鍵 press 判 combo 關 timer、release 一律清 pending 且僅 combo 未觸發才送 sentinel、timer 兜底 release 缺席；C++ build 綠 + qterminal 實測（單獨 tap 切 mode、combo 不切），Rust workspace build + test 全綠
+
+## 已完成（2026-09-02 session, 2）
+- [x] B35 中文模式被「tray 切」回來後打不出中文：(a) daemon 對同一 flip 雙送 `ModeChanged`（watch push + response 各一份）造成客戶端協議錯位；(b) Wayland adapter 主迴圈 `poll` 只看 Wayland fd，daemon 主動 push 的跨 client 模式變更永不讀取。修法：**zh/en 模式改全域共享**（`ServerState.chinese_mode` + `watch` channel，`SwitchingManager` 併入 `detect_switch` 純函數）；daemon `tokio::select!{biased}` 讓 client 任務能收到「其他 client 翻模式」的 push、並在「本封回應已帶 ModeChanged 且確實翻轉」時 `borrow_and_update()` 吃掉雙送；adapter 加 `drain_pushes()`（非阻塞、整 batch 邊界）＋ 同時 poll Wayland fd 與 daemon sock fd，drain 出的 push 在第二次 dispatch 前先 `apply_response()`；`ModeChanged` 端去重（`chinese != self.chinese_mode`）+ `pending_popup` 不重複設。`b20_mode_is_per_client` 測試翻轉為 `b20_mode_is_shared`（單 IME 狀態慣例，與 tray 行為一致）；workspace build+test 全綠，安裝後實測（tray 翻模式 → 打字端即時切回中文、無 desync）通過
 
 ## 已完成（2026-09-02 session）
 - [x] B34 GTK3 候選視窗由單行 label 改**直向候選列表**（每候選一列：selkey 標籤＋候選字，`space_is_index0` 時首槽 ␣），與 Qt6 B33 / Wayland 對齊；`candidate_window_show()` 每次 clear+重建、維持游標定位與 monitor clamp，`set_cursor_location` 抽出共用 `candidate_window_position()` 消除重覆定位碼；`gcc -Wall -Wextra` 編譯無警告、cargo build+test 全綠
