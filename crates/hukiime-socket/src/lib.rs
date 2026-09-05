@@ -37,6 +37,15 @@ pub enum ServerMessage {
     DeleteSurrounding { offset: i32, nchars: i32 },
     Reset,
     None,
+    /// Marker line **first** in a batch that is a reply to a client
+    /// request — distinct from a push batch (tray mode flip, hot reload),
+    /// whose shape is unchanged (`[payload...] → None`). A client reading
+    /// its own reply peeks the first line of each batch: if it is
+    /// `Reply`, that batch is the reply and the client stops after it;
+    /// otherwise it is a push, so the client applies the batch and keeps
+    /// reading until it sees a `Reply`-led batch (its own reply) or EOF.
+    /// See `send_batch` in `server.rs`.
+    Reply,
     Config {
         selkeys: Vec<char>,
         space_is_index0: bool,

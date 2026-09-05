@@ -11,6 +11,7 @@
 #include <QGuiApplication>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <sys/poll.h>
 #include <unistd.h>
 #include <cerrno>
 
@@ -80,6 +81,45 @@ bool HukiimeInputContext::connectSocket()
     return true;
 }
 
+// Read exactly one complete batch: every line up to and including the
+// `{"type":"none"}` sentinel the server appends after each response batch.
+// Returns the batch text (sentinel included), or an empty string on
+// EOF / read error. If `is_reply` is supplied it is set to whether the
+// FIRST line of the batch was the `{"type":"reply"}` marker (i.e. this batch
+// is a reply to our request) — as opposed to a server-initiated push batch,
+// which has a payload first line.
+QString HukiimeInputContext::readOneBatch(bool *is_reply)
+{
+    QString result;
+    char buf[4096];
+    bool classified = false; // first-line reply classification pending
+    if (is_reply) *is_reply = false;
+    while (true) {
+        ssize_t n = ::read(m_sockfd, buf, sizeof(buf) - 1);
+        if (n > 0) {
+            result += QString::fromUtf8(buf, n);
+            // Classify once the FIRST LINE is complete (a newline has been
+            // seen). Deciding from the raw first recv() chunk would be wrong
+            // if the daemon delivered the marker split across two reads.
+            if (!classified && result.contains('\n')) {
+                classified = true;
+                if (is_reply) {
+                    const int nl = result.indexOf('\n');
+                    *is_reply = result.left(nl).contains("\"type\":\"reply\"");
+                }
+            }
+            if (result.contains("\"type\":\"none\""))
+                break; // sentinel: batch complete
+        } else if (n == 0) {
+            m_connected = false;
+            return {};
+        } else {
+            return {}; // failsafe timeout
+        }
+    }
+    return result.trimmed();
+}
+
 QString HukiimeInputContext::sendMessage(const QString &json)
 {
     if (!m_connected && !connectSocket()) return {};
@@ -90,22 +130,25 @@ QString HukiimeInputContext::sendMessage(const QString &json)
         return {};
     }
 
-    // Read until None sentinel ({"type":"none"}) — server always ends with it.
+    // B35 (reply-marker fix): the daemon tags the batch that is the reply to
+    // our request with a leading `{"type":"reply"}` line; other batches that
+    // arrive on this connection are server-initiated **pushes** (tray mode
+    // flip, hot reload) with no marker. Both kinds are `none`-terminated.
+    // Reading one full batch at a time and applying any push batch we meet —
+    // then keeping WAIT for a `reply`-led batch (our own reply) — is what
+    // makes a push queued ahead of the reply impossible to mistake for it.
+    // The read blocks (SO_RCVTIMEO failsafe) until the daemon sends our reply,
+    // so this always terminates at our own reply or on timeout/EOF.
     QString result;
-    char buf[4096];
-    while (true) {
-        ssize_t n = ::read(m_sockfd, buf, sizeof(buf) - 1);
-        if (n > 0) {
-            buf[n] = '\0';
-            result += QString::fromUtf8(buf, n);
-            if (result.contains("\"type\":\"none\""))
-                break; // sentinel received
-        } else if (n == 0) {
-            m_connected = false;
-            break;
-        } else {
-            break; // failsafe timeout
-        }
+    for (int guard = 0; guard < 8; ++guard) {
+        bool is_reply = false;
+        const QString batch = readOneBatch(&is_reply);
+        if (batch.isEmpty())
+            break; // EOF / read error: return what we have so far
+        if (!result.isEmpty()) result += "\n";
+        result += batch;
+        if (is_reply)
+            break; // this was our reply — done
     }
     return result.trimmed();
 }

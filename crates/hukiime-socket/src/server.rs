@@ -1,10 +1,11 @@
-use crate::switching::{SwitchResult, SwitchingManager};
+use crate::switching::detect_switch;
 use crate::{ClientMessage, EngineInfo, ServerMessage};
 use ime_core::{ImeEngine, ImeOutput};
-use sidecar::{abs_index, CandidateLayout, SwitchingConfig, UiConfig};
-use std::sync::atomic::{AtomicU64, Ordering};
+use sidecar::{abs_index, CandidateLayout, SwitchingConfig, SwitchingStyle, UiConfig};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::sync::watch;
 
 /// Read-only engine definition shared by all client connections (B20):
 /// one live engine instance per client, cloned from this template.
@@ -36,16 +37,54 @@ pub struct ServerState {
     slots: RwLock<Option<Vec<EngineSlot>>>,
     defaults: RwLock<Vec<bool>>,
     version: AtomicU64,
+    /// Shared zh/en mode for every client connection. The mode is a machine
+    /// property (like fcitx/ibus single IME state), not per-window state — a
+    /// tray poll or a second app must see the same mode the typing user set.
+    /// Buffer/candidates/page remain per-client (B20).
+    chinese_mode: AtomicBool,
+    /// Broadcast channel: `set_chinese_mode` publishes on actual flips so
+    /// every connected client (wayland adapter, second GTK/Qt app) is woken
+    /// to apply the new mode — a req→resp reply only reaches the client that
+    /// sent the switch (e.g. the tray). See `subscribe_mode` + `handle_client`.
+    mode_tx: watch::Sender<bool>,
 }
 
 impl ServerState {
     pub fn new_multi(slots: Vec<EngineSlot>) -> Self {
-        let defaults = slots.iter().map(|s| s.switching_config.default_chinese).collect();
+        let defaults: Vec<bool> = slots.iter().map(|s| s.switching_config.default_chinese).collect();
+        let initial = defaults.first().copied().unwrap_or(false);
+        // watch::channel starts with the current value; a fresh receiver sees
+        // it via `borrow()` and only wakes on the *next* `send` (a flip).
+        let (mode_tx, _rx) = watch::channel(initial);
         Self {
             slots: RwLock::new(Some(slots)),
             defaults: RwLock::new(defaults),
             version: AtomicU64::new(1),
+            chinese_mode: AtomicBool::new(initial),
+            mode_tx,
         }
+    }
+
+    pub fn chinese_mode(&self) -> bool {
+        self.chinese_mode.load(Ordering::Relaxed)
+    }
+
+    /// Set the shared mode; publish on the watch channel **only when it
+    /// actually flips** so idle clients are not woken for a no-op (B10).
+    pub fn set_chinese_mode(&self, v: bool) {
+        let prev = self.chinese_mode.load(Ordering::Relaxed);
+        self.chinese_mode.store(v, Ordering::Relaxed);
+        if prev != v {
+            // Best-effort: if all receivers dropped the sender errors — ignore,
+            // the AtomicBool already holds the authoritative value.
+            let _ = self.mode_tx.send(v);
+        }
+    }
+
+    /// A receiver a client task can `changed()`-await to learn about flips
+    /// initiated by *other* clients (B35: wayland adapter sync gap).
+    pub fn subscribe_mode(&self) -> watch::Receiver<bool> {
+        self.mode_tx.subscribe()
     }
 
     /// Hot-replace the engine bank (e.g. after engines.toml changed; hukiimed
@@ -89,13 +128,14 @@ fn clone_slot(slot: &EngineSlot) -> EngineSlot {
 }
 
 /// Per-connection state (B20): each socket client owns its own composition
-/// buffer, candidate list, page, zh/en mode, and active engine index.
+/// buffer, candidate list, page, and active engine index. The zh/en mode is
+/// NOT here — it is the shared `ServerState.chinese_mode`, so every client
+/// (typing app, tray poll, second window) agrees.
 pub struct ClientState {
     /// Shared engine bank (hot-reloadable); `slots` is this client's live copy.
     pub shared: Arc<ServerState>,
     pub slots: Vec<EngineSlot>,
     pub current: usize,
-    pub switching: SwitchingManager,
     pub candidate_page: usize,
     pub all_candidates: Vec<String>,
     /// Bank version this client's `slots` were built from (hot reload sync).
@@ -106,14 +146,11 @@ impl ClientState {
     pub fn new(shared: Arc<ServerState>) -> Self {
         let slots = shared.snapshot().iter().map(clone_slot).collect::<Vec<_>>();
         let version = shared.version.load(Ordering::Relaxed);
-        let default_chinese = shared.defaults().first().copied().unwrap_or(false);
-        let mut switching = SwitchingManager::new(slots.first().map(|s| s.switching_config.clone()).unwrap_or_default());
-        switching.chinese_mode = default_chinese;
+        let current = 0.min(slots.len().saturating_sub(1));
         Self {
             shared,
             slots,
-            current: 0,
-            switching,
+            current,
             candidate_page: 0,
             all_candidates: Vec::new(),
             last_version: version,
@@ -121,9 +158,10 @@ impl ClientState {
     }
 
     /// Re-sync this client with the shared bank after a hot reload.
-    /// Preserves this client's user state — zh/en mode and the active engine
-    /// index (clamped to the new bank) — while rebuilding every engine fresh
-    /// from the newly loaded tables/configs. Any leftover buffer is returned
+    /// Preserves this client's user state — the active engine index (clamped
+    /// to the new bank) — while rebuilding every engine fresh from the newly
+    /// loaded tables/configs. The zh/en mode is shared on `ServerState`, so it
+    /// is untouched by this per-client reload. Any leftover buffer is returned
     /// as `commit_text` for the caller to commit first (mirrors NextEngine).
     /// Returns `(reloaded, commit_text)`.
     pub fn reload(&mut self) -> (bool, Option<String>) {
@@ -139,14 +177,10 @@ impl ClientState {
         } else {
             None
         };
-        let chinese_mode = self.switching.chinese_mode;
         let cur = self.current;
         self.last_version = self.shared.version.load(Ordering::Relaxed);
         self.slots = bank.iter().map(clone_slot).collect();
         self.current = cur.min(self.slots.len() - 1);
-        // zh/en mode is user state: keep it across reloads.
-        self.switching.set_config(self.slots[self.current].switching_config.clone());
-        self.switching.chinese_mode = chinese_mode;
         (true, commit_text)
     }
 
@@ -212,6 +246,13 @@ where
     // polling the shared version while waiting for the next client message —
     // the 500 ms timeout is the reload detection cadence.
     const RELOAD_POLL: std::time::Duration = std::time::Duration::from_millis(500);
+    // B35: a client must learn about a zh/en flip initiated by *another*
+    // client (e.g. the tray toggling while this adapter is the one typing).
+    // `biased`: poll the mode channel first, so a pending flip is always
+    // observed-and-sent before we sit on the 500 ms reload-poll wait —
+    // `changed()` either resolves (we push) or is pending (we proceed), it is
+    // never "ready but dropped", so no flip is lost.
+    let mut mode_rx = client.shared.subscribe_mode();
     loop {
         // The bank changed since this client last synced: re-apply it.
         // Commit the leftover buffer (mirrors NextEngine), notify the adapter,
@@ -225,7 +266,7 @@ where
             msgs.push(ServerMessage::EngineChanged {
                 index: client.current,
                 ime_name: client.slots[client.current].ime_name.clone(),
-                chinese: client.switching.chinese_mode,
+                chinese: client.shared.chinese_mode(),
                 icon: client.slots[client.current].icon.clone(),
             });
             msgs.push(ServerMessage::Config {
@@ -234,40 +275,92 @@ where
                 candidate_layout_vertical: client.slots[client.current].ui.candidate_layout == CandidateLayout::Vertical,
                 ime_name: client.slots[client.current].ime_name.clone(),
             });
-            send_batch(&mut writer, msgs).await?;
+            // Push batch (is_reply=false): no `Reply` marker, so a client
+            // reading its own reply applies this and keeps waiting.
+            send_batch(&mut writer, msgs, false).await?;
             continue;
         }
 
-        match tokio::time::timeout(RELOAD_POLL, lines.next_line()).await {
-            Ok(Ok(Some(line))) => {
-                let msg: ClientMessage = match serde_json::from_str(&line) {
-                    Ok(m) => m,
-                    Err(e) => {
-                        eprintln!("failed to parse message: {e}: {line}");
-                        send_batch(&mut writer, Vec::new()).await?;
-                        continue;
-                    }
-                };
-                let responses = process_message(msg, &mut client);
-                send_batch(&mut writer, responses).await?;
+        tokio::select! {
+            biased;
+            _ = mode_rx.changed() => {
+                let new_mode = *mode_rx.borrow_and_update();
+                // Push batch (is_reply=false): no `Reply` marker.
+                send_batch(&mut writer, vec![ServerMessage::ModeChanged { chinese: new_mode }], false).await?;
             }
-            Ok(Ok(None)) => break, // client closed
-            Ok(Err(e)) => return Err(e.into()),
-            Err(_) => continue, // poll timeout: re-check the bank version on top
+            line_res = tokio::time::timeout(RELOAD_POLL, lines.next_line()) => {
+                match line_res {
+                    Ok(Ok(Some(line))) => {
+                        let msg: ClientMessage = match serde_json::from_str(&line) {
+                            Ok(m) => m,
+                            Err(e) => {
+                                eprintln!("failed to parse message: {e}: {line}");
+                                // Reply batch (is_reply=true) — client applies and stops.
+                                send_batch(&mut writer, Vec::new(), true).await?;
+                                continue;
+                            }
+                        };
+                        let prev_mode = client.shared.chinese_mode();
+                        let responses = process_message(msg, &mut client);
+                        // B35: compute BEFORE send_batch moves `responses`.
+                        let carried_mode =
+                            responses.iter().any(|m| matches!(m, ServerMessage::ModeChanged { .. }));
+                        // Reply batch (is_reply=true): first line is `Reply`, so the
+                        // client stops after this batch (pushes ahead of it are
+                        // applied and kept waiting for — and never mistaken for —
+                        // this reply).
+                        send_batch(&mut writer, responses, true).await?;
+                        // If this request flipped the shared zh/en mode AND the response
+                        // batch already carried `ModeChanged` (SetChineseMode / NextEngine /
+                        // Activate-FW), the watch channel also fired for this same flip.
+                        // Consume it now, otherwise the select! loop below pushes a SECOND
+                        // [ModeChanged, None] batch into this client's socket buffer and the
+                        // client — which always reads until the first None sentinel — gets
+                        // off by one response and every later request reads a response meant
+                        // for a different request (permanent protocol desync). Deactivate-FW
+                        // relies on the watch push (its response is only `Reset`), so only
+                        // consume when the batch actually reported the mode.
+                        if client.shared.chinese_mode() != prev_mode && carried_mode {
+                            // Single call is enough: borrow_and_update advances the
+                            // receiver to the latest published value, so the next
+                            // `mode_rx.changed()` in select! is pending again.
+                            let _ = mode_rx.borrow_and_update();
+                        }
+                    }
+                    Ok(Ok(None)) => break, // client closed
+                    Ok(Err(e)) => return Err(e.into()),
+                    Err(_) => continue, // poll timeout: re-check the bank / mode on top
+                }
+            }
         }
     }
     eprintln!("client disconnected");
     Ok(())
 }
 
-/// Send a batch of responses followed by the None sentinel (protocol rule:
-/// every request — and every server-initiated reload batch — ends with
-/// `{"type":"none"}` so clients break out of their read loop immediately).
-async fn send_batch<S>(writer: &mut S, msgs: Vec<ServerMessage>) -> anyhow::Result<()>
+/// Send a batch followed by the `None` sentinel (protocol rule: every batch
+/// ends with `{"type":"none"}` so clients can always break out of a read).
+///
+/// `is_reply` distinguishes the two kinds of batch so a client never confuses
+/// a server-initiated **push** (tray mode flip, hot reload) with the **reply**
+/// to its own request:
+/// - reply batch:   `Reply, [payload...] , None`
+/// - push batch:    `[payload...] , None`   (first line is not `Reply`)
+///
+/// A client reading its reply peeks each batch's first line: push → apply and
+/// keep reading; `Reply`-led → this is the reply, stop. This removes the
+/// off-by-one where a push batch queued ahead of a reply used to be consumed
+/// as that request's response.
+async fn send_batch<S>(writer: &mut S, msgs: Vec<ServerMessage>, is_reply: bool) -> anyhow::Result<()>
 where
     S: tokio::io::AsyncWriteExt + Unpin,
 {
-    for msg in msgs.into_iter().filter(|m| !matches!(m, ServerMessage::None)) {
+    if is_reply {
+        writer.write_all(b"{\"type\":\"reply\"}\n").await?;
+    }
+    for msg in msgs.into_iter().filter(|m| {
+        !matches!(m, ServerMessage::None | ServerMessage::Reply)
+    }) {
         let json = serde_json::to_string(&msg)?;
         writer.write_all(json.as_bytes()).await?;
         writer.write_all(b"\n").await?;
@@ -290,7 +383,7 @@ fn process_message(msg: ClientMessage, state: &mut ClientState) -> Vec<ServerMes
     if msg == ClientMessage::GetStatus {
         let cur = state.current;
         return vec![ServerMessage::Status {
-            chinese: state.switching.chinese_mode,
+            chinese: state.shared.chinese_mode(),
             engine_index: cur,
             ime_name: state.slots[cur].ime_name.clone(),
             icon: state.slots[cur].icon.clone(),
@@ -311,7 +404,7 @@ fn process_message(msg: ClientMessage, state: &mut ClientState) -> Vec<ServerMes
     // NextEngine: cycle EN → Engine[0] ZH → Engine[1] ZH → … → EN (per client)
     if msg == ClientMessage::NextEngine {
         let cur = state.current;
-        let chinese = state.switching.chinese_mode;
+        let chinese = state.shared.chinese_mode();
 
         // Commit any in-progress buffer before switching
         let raw_buffer: String = state.slots[cur].engine.buffer().iter().collect();
@@ -329,7 +422,7 @@ fn process_message(msg: ClientMessage, state: &mut ClientState) -> Vec<ServerMes
         };
 
         state.current = next_idx;
-        state.switching.chinese_mode = next_chinese;
+        state.shared.set_chinese_mode(next_chinese);
         state.slots[next_idx].engine.reset();
 
         let config_msg = ServerMessage::Config {
@@ -355,11 +448,16 @@ fn process_message(msg: ClientMessage, state: &mut ClientState) -> Vec<ServerMes
 
     let cur = state.current;
 
-    let switch_result = state.switching.handle(&msg);
-    if switch_result == SwitchResult::Switched {
+    // zh/en mode is SHARED across all clients (ServerState.chinese_mode). A
+    // switch here — SetChineseMode (app/tray/Ctrl+Space) or the standalone
+    // toggle key — applies to the whole daemon, so the tray's next poll sees
+    // it. Same-value resend is a no-op (B10).
+    let config = state.slots[cur].switching_config.clone();
+    if let Some(new_mode) = detect_switch(&msg, &config, state.shared.chinese_mode()) {
         let raw_buffer: String = state.slots[cur].engine.buffer().iter().collect();
         state.reset_composition();
-        let mode_changed = ServerMessage::ModeChanged { chinese: state.switching.chinese_mode };
+        state.shared.set_chinese_mode(new_mode);
+        let mode_changed = ServerMessage::ModeChanged { chinese: new_mode };
         if !raw_buffer.is_empty() {
             return vec![ServerMessage::Commit { text: raw_buffer }, mode_changed];
         }
@@ -370,9 +468,15 @@ fn process_message(msg: ClientMessage, state: &mut ClientState) -> Vec<ServerMes
     match &msg {
         ClientMessage::Activate => {
             state.reset_composition();
+            // Framework style: activating an input field turns Chinese mode
+            // ON (fcitx/ibus convention). Standalone leaves the shared mode
+            // untouched.
+            if config.style == SwitchingStyle::Framework {
+                state.shared.set_chinese_mode(true);
+            }
             return vec![
                 ServerMessage::Reset,
-                ServerMessage::ModeChanged { chinese: state.switching.chinese_mode },
+                ServerMessage::ModeChanged { chinese: state.shared.chinese_mode() },
                 ServerMessage::Config {
                     selkeys: state.slots[cur].engine.selkeys().to_vec(),
                     space_is_index0: state.slots[cur].engine.space_is_index0(),
@@ -383,13 +487,17 @@ fn process_message(msg: ClientMessage, state: &mut ClientState) -> Vec<ServerMes
         }
         ClientMessage::Deactivate => {
             state.slots[cur].engine.reset();
+            // Framework style: deactivating turns Chinese mode OFF.
+            if config.style == SwitchingStyle::Framework {
+                state.shared.set_chinese_mode(false);
+            }
             return vec![ServerMessage::Reset];
         }
         _ => {}
     }
 
     // English mode
-    if !state.switching.chinese_mode {
+    if !state.shared.chinese_mode() {
         if let ClientMessage::KeyEvent { key, modifiers } = msg {
             return match key {
                 '\x00' => vec![ServerMessage::None],
@@ -622,20 +730,25 @@ a' 丁
         )
     }
 
-    /// Fresh per-connection state from the shared template (same path as
-    /// handle_client).
-    fn new_client() -> ClientState {
+    /// One shared template + two per-connection clients that share BOTH the
+    /// (hot-reloadable) engine bank AND the zh/en mode — the exact shape
+    /// `handle_client` builds. Both clients own independent buffers; the mode
+    /// is the single `shared.chinese_mode`.
+    fn two_clients() -> (Arc<ServerState>, ClientState, ClientState) {
         let shared = Arc::new(ServerState::new_multi(vec![template_slot()]));
-        ClientState::new(shared)
+        (
+            shared.clone(),
+            ClientState::new(shared.clone()),
+            ClientState::new(shared),
+        )
     }
 
     /// B20 core: one client's in-progress composition must survive another
     /// client's Activate/reset. Old global ServerState wiped both.
     #[test]
     fn b20_client_a_buffer_survives_client_b_activate() {
-        let mut a = new_client();
-        let mut b = new_client();
-        a.switching.chinese_mode = true;
+        let (shared, mut a, mut b) = two_clients();
+        shared.set_chinese_mode(true);
 
         // a: start composing 'a' (Composing, no candidates yet)
         let out = process_message(ClientMessage::KeyEvent { key: 'a', modifiers: Default::default() }, &mut a);
@@ -653,37 +766,43 @@ a' 丁
         assert!(b.slots[0].engine.buffer().is_empty(), "b stays idle");
     }
 
-    /// B20: per-client zh/en mode. Switching b to Chinese must not flip a,
-    /// and a (still English) commits literals while b composes.
+    /// zh/en mode is SHARED across clients (single IME state, like fcitx/ibus):
+    /// switching b to Chinese flips a too, and (back in English) a's key
+    /// commits a literal — both see the same global mode.
     #[test]
-    fn b20_mode_is_per_client() {
-        let mut a = new_client();
-        let mut b = new_client();
-        assert!(!a.switching.chinese_mode);
-        assert!(!b.switching.chinese_mode);
+    fn b20_mode_is_shared() {
+        let (_, mut a, mut b) = two_clients();
+        assert!(!a.shared.chinese_mode());
 
+        // b requests Chinese: the SHARED mode flips, a sees it too.
         let out = process_message(ClientMessage::SetChineseMode { chinese: true }, &mut b);
         assert!(out.iter().any(|m| matches!(m, ServerMessage::ModeChanged { chinese: true })), "{out:?}");
-        assert!(b.switching.chinese_mode);
-        assert!(!a.switching.chinese_mode, "a's mode must be unaffected by b's toggle");
+        assert!(a.shared.chinese_mode(), "shared mode must flip");
 
-        // Same key 'a', different outcomes per client
+        // Same key 'a' now composes for BOTH clients (shared Chinese mode).
         let out_a = process_message(ClientMessage::KeyEvent { key: 'a', modifiers: Default::default() }, &mut a);
-        assert!(out_a.iter().any(|m| matches!(m, ServerMessage::Commit { ref text } if text == "a")), "English a commits literal: {out_a:?}");
+        assert!(out_a.iter().any(|m| matches!(m, ServerMessage::Preedit { .. })), "a composes (shared ZH): {out_a:?}");
 
         let out_b = process_message(ClientMessage::KeyEvent { key: 'a', modifiers: Default::default() }, &mut b);
-        assert!(out_b.iter().any(|m| matches!(m, ServerMessage::Preedit { .. })), "Chinese a composes: {out_b:?}");
+        assert!(out_b.iter().any(|m| matches!(m, ServerMessage::Preedit { .. })), "b composes: {out_b:?}");
         assert_eq!(b.slots[0].engine.buffer(), &['a']);
+
+        // Back to English (via a this time); a 'a' key now commits a literal
+        // for both — the global mode is what each client reads.
+        let _ = process_message(ClientMessage::SetChineseMode { chinese: false }, &mut a);
+        assert!(!a.shared.chinese_mode());
+        let out_a = process_message(ClientMessage::KeyEvent { key: 'a', modifiers: Default::default() }, &mut a);
+        assert!(out_a.iter().any(|m| matches!(m, ServerMessage::Commit { ref text } if text == "a")), "English a commits literal: {out_a:?}");
     }
 
     /// Hot reload: after `install()` swaps the bank, `reload()` re-syncs the
     /// client — a leftover buffer is surfaced as commit text, the fresh engine
-    /// starts Idle, and the client's zh/en mode is preserved across the reload.
+    /// starts Idle, and the shared zh/en mode is preserved across the reload.
     #[test]
-    fn reload_resyncs_client_preserving_mode_and_buffer() {
+    fn reload_preserves_mode_and_commits_leftover_buffer() {
         let shared = Arc::new(ServerState::new_multi(vec![template_slot()]));
+        shared.set_chinese_mode(true);
         let mut client = ClientState::new(Arc::clone(&shared));
-        client.switching.chinese_mode = true;
 
         // Leftover in-progress buffer from the pre-reload engine.
         let _ = process_message(ClientMessage::KeyEvent { key: 'a', modifiers: Default::default() }, &mut client);
@@ -709,8 +828,64 @@ a' 丁
         assert!(reloaded);
         assert_eq!(commit.as_deref(), Some("a"), "leftover buffer must be committed");
         assert!(client.slots[0].engine.buffer().is_empty(), "fresh engine starts Idle");
-        assert!(client.switching.chinese_mode, "zh/en mode preserved across reload");
+        assert!(shared.chinese_mode(), "shared zh/en mode preserved across reload");
         // Reload is idempotent once in sync.
         assert_eq!(client.reload(), (false, None));
+    }
+
+    // ───────────────────────── wire-format tests ─────────────────────────
+    //
+    // The fix for the off-by-one desync lives in the **shape** of the wire:
+    // a reply batch is `Reply, [payload...], None`; a push batch has no
+    // leading `Reply`. These tests assert that contract at the byte level.
+
+    async fn read_wire(mut reader: impl tokio::io::AsyncRead + Unpin) -> Vec<String> {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        loop {
+            let mut b = [0u8; 1];
+            match reader.read(&mut b).await {
+                Ok(0) => break,
+                Ok(_) => buf.push(b[0]),
+                Err(_) => break,
+            }
+        }
+        String::from_utf8_lossy(&buf).lines().map(|s| s.to_string()).collect()
+    }
+
+    /// A batch sent with `is_reply=true` must begin with the `Reply` marker,
+    /// then the payload, then the `None` sentinel — in that order.
+    #[tokio::test]
+    async fn reply_batch_wires_as_reply_marker_first() {
+        use tokio::io::AsyncWriteExt;
+        let (mut writer, reader) = tokio::io::duplex(65536);
+        send_batch(&mut writer, vec![ServerMessage::ModeChanged { chinese: true }], true).await.unwrap();
+        writer.shutdown().await.unwrap();
+        let body = read_wire(reader).await.join("\n");
+
+        let first = body.lines().next().unwrap_or("");
+        let last = body.lines().next_back().unwrap_or("");
+        assert!(first.contains("\"type\":\"reply\""), "first line must be Reply marker: {body:?}");
+        assert!(body.contains("\"type\":\"mode_changed\""), "payload missing: {body:?}");
+        assert!(last.contains("\"type\":\"none\""), "last line must be sentinel: {body:?}");
+    }
+
+    /// A batch sent with `is_reply=false` (push) must NOT begin with the
+    /// Reply marker — its first line is the payload. This is what lets a
+    /// client distinguish "push, apply and keep waiting" from "this is my
+    /// reply, stop".
+    #[tokio::test]
+    async fn push_batch_wires_without_reply_marker() {
+        use tokio::io::AsyncWriteExt;
+        let (mut writer, reader) = tokio::io::duplex(65536);
+        send_batch(&mut writer, vec![ServerMessage::ModeChanged { chinese: true }], false).await.unwrap();
+        writer.shutdown().await.unwrap();
+        let body = read_wire(reader).await.join("\n");
+
+        let first = body.lines().next().unwrap_or("");
+        let last = body.lines().next_back().unwrap_or("");
+        assert!(!first.contains("\"type\":\"reply\""), "push must NOT lead with Reply: {body:?}");
+        assert!(first.contains("\"type\":\"mode_changed\""), "first line should be payload: {body:?}");
+        assert!(last.contains("\"type\":\"none\""), "last line must be sentinel: {body:?}");
     }
 }

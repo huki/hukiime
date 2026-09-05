@@ -4,6 +4,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <sys/poll.h>
 #include <unistd.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -290,6 +291,78 @@ static void disconnect_from_daemon(HukiimeIMContext *ctx)
     ctx->connected = FALSE;
 }
 
+/* Read server batches until we consume this request's **reply** batch.
+
+ * Protocol (post "reply marker" fix): the daemon marks the batch that is a
+ * reply to our request with a leading `{"type":"reply"}` line; any batch that
+ * is a server-initiated **push** (tray mode flip, hot reload) has no such
+ * marker. Both kinds end with the `{"type":"none"}` sentinel. Reading one
+ * sentinel-terminated batch per batch — rather than "first sentinel = done" —
+ * is what stops a push queued ahead of our reply from being mistaken for it
+ * (the one-key lag / off-by-one desync). Push batches are applied inline and
+ * we keep waiting; we stop only after the first `reply`-led batch. */
+static void read_and_apply_reply(HukiimeIMContext *ctx)
+{
+    while (ctx->connected)
+    {
+        /* -- first line of the next batch -- */
+        GString *first = g_string_new(NULL);
+        char ch;
+        int got_first = 0;
+        while (read(ctx->sockfd, &ch, 1) == 1)
+        {
+            if (ch == '\n') { got_first = 1; break; }
+            g_string_append_c(first, ch);
+        }
+        if (!got_first)
+        {
+            if (first->len > 0)
+                handle_response(ctx, first->str);
+            g_string_free(first, TRUE);
+            return; /* EOF / error: stop reading */
+        }
+
+        int is_reply = first->len > 0 && strstr(first->str, "\"type\":\"reply\"") != NULL;
+
+        /* First line of a push batch is a payload → apply it. The reply
+         * marker line itself is not applied. */
+        if (first->len > 0 && !is_reply)
+            handle_response(ctx, first->str);
+        g_string_free(first, TRUE);
+
+        /* -- remainder of this batch, up to its `none` sentinel -- */
+        int batch_done = 0;
+        while (!batch_done)
+        {
+            GString *line = g_string_new(NULL);
+            int got = 0;
+            while (read(ctx->sockfd, &ch, 1) == 1)
+            {
+                if (ch == '\n') { got = 1; break; }
+                g_string_append_c(line, ch);
+            }
+            if (!got)
+            {
+                if (line->len > 0)
+                    handle_response(ctx, line->str);
+                g_string_free(line, TRUE);
+                return; /* EOF / error mid-batch */
+            }
+            int is_none = line->len > 0 && strstr(line->str, "\"type\":\"none\"") != NULL;
+            if (line->len > 0 && !is_none)
+                handle_response(ctx, line->str);
+            g_string_free(line, TRUE);
+            if (is_none)
+                batch_done = 1;
+        }
+
+        /* One batch consumed: stop iff it was our reply; otherwise it was a
+         * push, so keep waiting for the real reply. */
+        if (is_reply)
+            return;
+    }
+}
+
 static gchar *send_message(HukiimeIMContext *ctx, const gchar *json)
 {
     if (!ctx->connected)
@@ -312,38 +385,12 @@ static gchar *send_message(HukiimeIMContext *ctx, const gchar *json)
             return NULL;
     }
 
-    /* Long failsafe only — normal termination is via None sentinel from server. */
+    /* Long failsafe only — normal termination is via the per-batch
+     * `{"type":"none"}` sentinels read in `read_and_apply_reply`. */
     struct timeval tv = {5, 0};
     setsockopt(ctx->sockfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
-    GString *line = g_string_new(NULL);
-    char ch;
-    ssize_t n;
-
-    while ((n = read(ctx->sockfd, &ch, 1)) == 1)
-    {
-        if (ch == '\n')
-        {
-            if (line->len > 0)
-            {
-                if (strstr(line->str, "\"type\":\"none\""))
-                {
-                    g_string_assign(line, "");
-                    break; /* sentinel received — no more responses for this request */
-                }
-                handle_response(ctx, line->str);
-                g_string_assign(line, "");
-            }
-        }
-        else
-        {
-            g_string_append_c(line, ch);
-        }
-    }
-    if (line->len > 0 && !strstr(line->str, "\"type\":\"none\""))
-        handle_response(ctx, line->str);
-
-    g_string_free(line, TRUE);
+    read_and_apply_reply(ctx);
     return NULL;
 }
 

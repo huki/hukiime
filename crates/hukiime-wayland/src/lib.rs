@@ -89,6 +89,57 @@ impl SocketClient {
         })
     }
 
+    /// Raw fd of the daemon socket for the main-loop poll. `try_clone` shares
+    /// the same underlying connection (and receive buffer) as `reader`, so this
+    /// fd reports POLLIN exactly when a server-initiated push batch is queued.
+    pub fn reader_fd(&self) -> i32 {
+        self.writer.as_raw_fd()
+    }
+
+    /// Read one line (trimmed) or `None` on EOF/parse-level error.
+    fn read_line(&mut self) -> Option<String> {
+        let mut line = String::new();
+        match self.reader.read_line(&mut line) {
+            Ok(0) | Err(_) => None,
+            Ok(_) => {
+                let t = line.trim().to_string();
+                if t.is_empty() { return None; }
+                Some(t)
+            }
+        }
+    }
+
+    /// Read the **first** line of a batch: either the `Reply` marker line
+    /// (this batch is a reply to our request) or some payload message (this
+    /// batch is a server-initiated push). Returns the decoded first line.
+    fn read_first_line(&mut self) -> Option<ServerMessage> {
+        let line = self.read_line()?;
+        serde_json::from_str::<ServerMessage>(&line).ok()
+    }
+
+    /// Read the remainder of a batch (after the first line) up to and
+    /// including the `None` terminator. The `None` sentinel itself is
+    /// consumed and not returned.
+    fn read_body(&mut self) -> Vec<ServerMessage> {
+        let mut msgs = Vec::new();
+        loop {
+            let Some(line) = self.read_line() else { break };
+            match serde_json::from_str::<ServerMessage>(&line) {
+                Ok(ServerMessage::None) => break,
+                Ok(m) => msgs.push(m),
+                Err(_) => continue,
+            }
+        }
+        msgs
+    }
+
+    /// Read one full batch: first line + rest of body.
+    fn read_batch(&mut self) -> (Option<ServerMessage>, Vec<ServerMessage>) {
+        let first = self.read_first_line();
+        let body = self.read_body();
+        (first, body)
+    }
+
     pub fn send(&mut self, msg: ClientMessage) -> Vec<ServerMessage> {
         let json = match serde_json::to_string(&msg) {
             Ok(j) => j,
@@ -104,26 +155,67 @@ impl SocketClient {
             }
         }
         let _ = self.writer.flush();
-        let mut responses = Vec::new();
+        self.read_reply()
+    }
+
+    /// Read responses until we consume this request's **reply** batch. Any
+    /// push batch (no `Reply` marker) encountered first is applied as
+    /// server-initiated traffic and we keep waiting — a push can NEVER be
+    /// consumed as this request's reply (protocol guarantee via the
+    /// first-line marker). Returns the concatenation of all batches read,
+    /// in arrival order, ending at the reply batch.
+    pub fn read_reply(&mut self) -> Vec<ServerMessage> {
+        let mut out = Vec::new();
         loop {
-            let mut line = String::new();
-            match self.reader.read_line(&mut line) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() {
-                        continue;
+            let (first, body) = self.read_batch();
+            match first {
+                Some(ServerMessage::Reply) => {
+                    // This batch is the reply to our request.
+                    out.extend(body);
+                    return out;
+                }
+                Some(_) => {
+                    // Push batch: apply its first line + body, keep waiting.
+                    if let Some(f) = first {
+                        out.push(f);
                     }
-                    if let Ok(resp) = serde_json::from_str::<ServerMessage>(trimmed) {
-                        match resp {
-                            ServerMessage::None => break, // sentinel: end of response
-                            other => responses.push(other),
-                        }
-                    }
+                    out.extend(body);
+                }
+                None => {
+                    // EOF/error: return whatever we have so far.
+                    return out;
                 }
             }
         }
-        responses
+    }
+
+    /// Non-blocking drain of server-initiated push batches (e.g. a
+    /// `ModeChanged` the daemon sends when *another* client — the tray —
+    /// flips the shared zh/en mode). Uses `poll(fd,0)` gating so we never
+    /// block waiting for data that isn't there yet. Stops as soon as no
+    /// more data is queued (an empty batch also guards against spinning on
+    /// POLLHUP).
+    pub fn drain_pushes(&mut self) -> Vec<ServerMessage> {
+        let mut out = Vec::new();
+        let fd = self.reader_fd();
+        loop {
+            let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+            let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+            if rc <= 0 || (pfd.revents & (libc::POLLIN | libc::POLLHUP)) == 0 {
+                break;
+            }
+            // One push batch: first line is always a payload (never `Reply`),
+            // so read_first_line + read_body is the whole batch.
+            let (first, body) = self.read_batch();
+            match first {
+                Some(f) => {
+                    out.push(f);
+                    out.extend(body);
+                }
+                None => break, // EOF/error
+            }
+        }
+        out
     }
 
     fn reconnect(&mut self) -> bool {
@@ -504,6 +596,98 @@ impl ImeState {
             pending_popup: None,
             ime_name: String::new(),
         }
+    }
+
+    /// Apply one decoded daemon message to the live Wayland input method.
+    /// Shared by the request-response path (`SocketClient::send`) and the
+    /// push-drain path (`drain_pushes`), so both update state identically.
+    /// `im`/`compositor`/`shm`/`qh` are cloned out by the caller only inside
+    /// `ShowCandidates`; everything else mutates disjoint fields of `self`.
+    pub fn apply_response(&mut self, response: ServerMessage, qh: &QueueHandle<ImeState>) {
+        match response {
+            ServerMessage::Commit { text } => {
+                if let Some(im) = &self.im {
+                    im.commit_string(text);
+                    im.commit(self.serial);
+                }
+                self.candidate_window.hide();
+                self.composing = false;
+            }
+            ServerMessage::Preedit { text } => {
+                self.composing = !text.is_empty();
+                if let Some(im) = &self.im {
+                    let len = text.len() as i32;
+                    im.set_preedit_string(text, len, len);
+                    im.commit(self.serial);
+                }
+                // Hide candidate window on preedit update (e.g. after Backspace).
+                self.candidate_window.hide();
+            }
+            ServerMessage::Reset => {
+                if self.composing {
+                    if let Some(im) = &self.im {
+                        im.set_preedit_string(String::new(), 0, 0);
+                        im.commit(self.serial);
+                    }
+                }
+                self.candidate_window.hide();
+                self.composing = false;
+            }
+            ServerMessage::DeleteSurrounding { offset, nchars } => {
+                let keycode = if offset < 0 { 14u32 } else { 111u32 }; // Backspace=14, Delete=111
+                if let Some(vk) = &self.vk {
+                    use std::time::{SystemTime, UNIX_EPOCH};
+                    let t = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u32;
+                    for _ in 0..nchars {
+                        vk.key(t, keycode, 1); // pressed
+                        vk.key(t + 1, keycode, 0); // released
+                    }
+                }
+            }
+            ServerMessage::ModeChanged { chinese } => {
+                // B35 dedupe: ignore re-reporting of the mode we hold (the
+                // daemon may echo our own SetChineseMode flip AND a cross-client
+                // tray flip; setting `pending_popup` twice spams the popup).
+                if chinese != self.chinese_mode {
+                    self.chinese_mode = chinese;
+                    self.pending_popup = Some(mode_popup_text(chinese, &self.ime_name));
+                }
+            }
+            ServerMessage::ShowCandidates { candidates } => {
+                if !candidates.is_empty() {
+                    self.candidate_window.show(
+                        candidates,
+                        self.compositor.as_ref(),
+                        self.shm.as_ref(),
+                        self.im.as_ref(),
+                        qh,
+                    );
+                } else {
+                    self.candidate_window.hide();
+                }
+            }
+            ServerMessage::None | ServerMessage::Reply | ServerMessage::Status { .. } | ServerMessage::EngineList { .. } => {}
+            ServerMessage::Config { selkeys, space_is_index0, candidate_layout_vertical, ime_name } => {
+                self.candidate_window.update_selkeys(selkeys, space_is_index0);
+                self.candidate_window.update_layout(candidate_layout_vertical);
+                self.ime_name = ime_name;
+            }
+            ServerMessage::EngineChanged { index: _, ime_name, chinese, icon: _ } => {
+                self.ime_name = ime_name.clone();
+                self.chinese_mode = chinese;
+                // Engine switch always pops (even if mode is unchanged) to confirm.
+                self.pending_popup = Some(mode_popup_text(chinese, &ime_name));
+            }
+        }
+    }
+}
+
+/// Popup label for a zh/en flip: the IME name in Chinese mode, "EN" otherwise.
+fn mode_popup_text(chinese: bool, ime_name: &str) -> String {
+    if chinese {
+        if ime_name.is_empty() { "中".to_string() } else { ime_name.to_string() }
+    } else {
+        "EN".to_string()
     }
 }
 
@@ -930,26 +1114,60 @@ pub fn run() -> anyhow::Result<()> {
         // When mode popup is active, dispatch with a timeout so we can dismiss
         // it after 1 second even with no incoming Wayland events.
         event_queue.dispatch_pending(&mut state)?;
-        if let Some(guard) = event_queue.prepare_read() {
-            let timeout_ms: i32 = if state.pending_popup.is_some() {
-                500
-            } else {
-                match state.mode_popup_dismiss_at {
-                    Some(dismiss_at) => {
-                        let now = Instant::now();
-                        if now >= dismiss_at {
-                            0
-                        } else {
-                            (dismiss_at - now).as_millis().min(i32::MAX as u128) as i32
-                        }
+
+        // B35: poll (a) the Wayland connection fd (if a read guard can be
+        // prepared) and (b) the daemon socket, so a server-initiated push
+        // (e.g. a ModeChanged the daemon sent because the tray flipped the
+        // shared mode) wakes this loop even when no Wayland event is queued.
+        let timeout_ms: i32 = if state.pending_popup.is_some() {
+            500
+        } else {
+            match state.mode_popup_dismiss_at {
+                Some(dismiss_at) => {
+                    let now = Instant::now();
+                    if now >= dismiss_at {
+                        0
+                    } else {
+                        (dismiss_at - now).as_millis().min(i32::MAX as u128) as i32
                     }
-                    None => -1,
                 }
-            };
-            let raw_fd = guard.connection_fd().as_raw_fd();
-            let mut pfd = libc::pollfd { fd: raw_fd, events: libc::POLLIN, revents: 0 };
-            unsafe { libc::poll(&mut pfd, 1, timeout_ms); }
-            let _ = guard.read();
+                None => -1,
+            }
+        };
+        // Descriptor [0] is the Wayland connection fd (-1 when no read guard),
+        // [1] is the daemon socket. Per POSIX, a pollfd with fd == -1 is
+        // ignored and reports revents = 0, so poll'ing both unconditionally is
+        // safe. The read guard must stay alive for as long as we hold its fd.
+        let sock_fd: i32 = match &state.socket {
+            Some(s) => s.reader_fd(),
+            None => -1,
+        };
+        let guard = event_queue.prepare_read();
+        let wl_fd = guard.as_ref().map(|g| g.connection_fd().as_raw_fd()).unwrap_or(-1);
+        let mut pfds = [
+            libc::pollfd { fd: wl_fd, events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: sock_fd, events: libc::POLLIN, revents: 0 },
+        ];
+        unsafe { libc::poll(pfds.as_mut_ptr(), 2, timeout_ms); }
+        let wl_revents = pfds[0].revents;
+        let sock_revents = pfds[1].revents;
+        // Dispatch Wayland events if any arrived.
+        if let Some(g) = guard {
+            if wl_revents & libc::POLLIN != 0 {
+                let _ = g.read();
+            }
+        }
+        // Drain any daemon push before the second dispatch so state is current
+        // when pending Wayland events (e.g. a focus change queued alongside)
+        // are processed in that second dispatch.
+        if sock_revents & libc::POLLIN != 0 {
+            if let Some(socket) = &mut state.socket {
+                let pushes = socket.drain_pushes();
+                let qh = event_queue.handle();
+                for resp in pushes {
+                    state.apply_response(resp, &qh);
+                }
+            }
         }
         event_queue.dispatch_pending(&mut state)?;
         event_queue.flush()?;
@@ -976,76 +1194,8 @@ pub fn run() -> anyhow::Result<()> {
             } else {
                 vec![]
             };
-            if let Some(im) = &state.im {
-                for response in responses {
-                    match response {
-                        ServerMessage::Commit { text } => {
-                            im.commit_string(text);
-                            im.commit(state.serial);
-                            state.candidate_window.hide();
-                            state.composing = false;
-                        }
-                        ServerMessage::Preedit { text } => {
-                            state.composing = !text.is_empty();
-                            let len = text.len() as i32;
-                            im.set_preedit_string(text, len, len);
-                            im.commit(state.serial);
-                            // Hide candidate window on preedit update (e.g. after Backspace).
-                            state.candidate_window.hide();
-                        }
-                        ServerMessage::Reset => {
-                            if state.composing {
-                                im.set_preedit_string(String::new(), 0, 0);
-                                im.commit(state.serial);
-                            }
-                            state.candidate_window.hide();
-                            state.composing = false;
-                        }
-                        ServerMessage::DeleteSurrounding { offset, nchars } => {
-                            let keycode = if offset < 0 { 14u32 } else { 111u32 }; // Backspace=14, Delete=111
-                            if let Some(vk) = &state.vk {
-                                use std::time::{SystemTime, UNIX_EPOCH};
-                                let t = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u32;
-                                for _ in 0..nchars {
-                                    vk.key(t, keycode, 1); // pressed
-                                    vk.key(t + 1, keycode, 0); // released
-                                }
-                            }
-                        }
-                        ServerMessage::ModeChanged { chinese } => {
-                            state.chinese_mode = chinese;
-                            let text = if chinese {
-                                if state.ime_name.is_empty() { "中".to_string() } else { state.ime_name.clone() }
-                            } else {
-                                "EN".to_string()
-                            };
-                            state.pending_popup = Some(text);
-                        }
-                        ServerMessage::ShowCandidates { candidates } => {
-                            if !candidates.is_empty() {
-                                state.candidate_window.show(candidates, compositor_clone.as_ref(), shm_clone.as_ref(), im_clone.as_ref(), &qh);
-                            } else {
-                                state.candidate_window.hide();
-                            }
-                        }
-                        ServerMessage::None | ServerMessage::Status { .. } | ServerMessage::EngineList { .. } => {}
-                        ServerMessage::Config { selkeys, space_is_index0, candidate_layout_vertical, ime_name } => {
-                            state.candidate_window.update_selkeys(selkeys, space_is_index0);
-                            state.candidate_window.update_layout(candidate_layout_vertical);
-                            state.ime_name = ime_name;
-                        }
-                        ServerMessage::EngineChanged { index: _, ime_name, chinese, icon: _ } => {
-                            state.ime_name = ime_name.clone();
-                            state.chinese_mode = chinese;
-                            let text = if chinese {
-                                if ime_name.is_empty() { "中".to_string() } else { ime_name.clone() }
-                            } else {
-                                "EN".to_string()
-                            };
-                            state.pending_popup = Some(text);
-                        }
-                    }
-                }
+            for response in responses {
+                state.apply_response(response, &qh);
             }
         }
 
