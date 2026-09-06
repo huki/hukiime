@@ -454,6 +454,17 @@ hukiime-ctl remove 1
   - Fix (ime-core): B29 guard gains `&& !self.can_extend(key)` — only implicit-select-then-compose when the mode key is NOT a valid continuation of the current buffer; otherwise it falls through to the normal buffer-push and extends. `handle_candidate_open` left untouched (in CandidateOpen `can_extend` is always false, so a guard there would be a no-op).
    - Verified: `cargo test -p ime-core` 26/26 (1 new test `test_mode_key_extends_same_word` — `=`→`==`→`===` each shows 10 real candidates, not 區); workspace green; clippy clean (only pre-existing `collapsible_if` remains)
 
+### Completed ✓ (2026-09-06, macOS UX)
+- [x] **B39**: macOS 單 icon 重設計 + IMK 系統選單 + engine 配置格式修正
+  - 移除 `MenuBarController.swift`（NSStatusItem 第二個 icon）+ `ComponentInputModeDict`（TIS 雙模式 `.chinese`/`.english`）
+  - 中/En 切回**內部 `chineseMode` flag**（Shift-tap / Ctrl+Space / IMK 選單觸發），menu bar icon 固定 `dayi3.tiff`（`tsInputMethodIconFileKey`），不再隨模式切換
+  - 新增 IMK `menu()` override：「中文/English」toggle + engine 列（`EngineManager.slots` + `selectIndex(_:)`）+「開啟設定…」→ `NSApp.delegate.showSetupWindow()`；取代原 NSStatusItem 下拉
+  - `AppDelegate` 移除 `setupStatusItem()` / `updateStatusItem()` / `statusItem` 欄位；`HukiimeInputController.toggleMode()` 簡化為純 flag flip（不通知 AppDelegate）
+  - `Info.plist`：`tsInputMethodIconFileKey = dayi3.tiff`（`CFBundleIconFile = dayi3`）；無 `ComponentInputModeDict`
+  - `Makefile`：`icns` target（`icons/dayi3.png` → `iconutil -c icns`）、`bundle` 依賴 `icns`、`Info.plist` 自動 patch
+  - 配置格式修正：`~/Library/Application Support/Hukiime/` 改 `engines.toml`（`[[engine]] cin="dayi3.cin" toml="dayi3.toml"`），Setup 視窗 + `EngineManager.load()` 皆走同一路徑（消除 legacy `table.cin`/`config.toml` 與 Setup 分離的雙軌）
+  - macOS 行為對齊 vChewing/OpenVanilla：靜態 icon、中/En 不影響圖示、IMK 選單提供 mode + engine + Setup；Linux/Windows/Android 的「切中/En 改圖示」保留（各自平台慣例）
+
 ### Completed ✓ (2026-09-01, macos-imkit)
 - [x] **B37**: macOS IMKit adapter 移植 master 修復 — `master` 全量 merge 入 `macos-imkit`（B4/B8/B9/B16/B19/B24/B25/B26-B30 等所有 ime-core/sidecar 修復隨 `hukiime-macos` FFI 自動帶入）+ Swift 端 page>0 攔接對齊 B26/B27
   - `crates/hukiime-macos`：FFI 新增 `hukiime_can_extend(ptr, key)`（封裝 `ImeEngine::can_extend`），`hukiime_macos.h` 同步

@@ -113,6 +113,60 @@ class HukiimeInputController: IMKInputController {
         return handleEngineKey(scalar, client: sender)
     }
 
+    // MARK: - IMKit Menu (system input source menu)
+
+    @objc override func menu() -> NSMenu! {
+        let menu = NSMenu()
+
+        // Mode
+        let modeTitle = chineseMode ? "中文" : "English"
+        let modeItem = NSMenuItem(title: modeTitle, action: #selector(toggleModeFromMenu), keyEquivalent: "")
+        modeItem.target = self
+        menu.addItem(modeItem)
+
+        menu.addItem(.separator())
+
+        // Engine list
+        for (i, slot) in EngineManager.shared.slots.enumerated() {
+            let name = slot.engine.imeName.isEmpty ? slot.cinFilename : slot.engine.imeName
+            let item = NSMenuItem(title: name, action: #selector(selectEngine(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = i
+            item.state = (i == EngineManager.shared.currentIndex) ? .on : .off
+            menu.addItem(item)
+        }
+
+        menu.addItem(.separator())
+
+        // Setup
+        let setupItem = NSMenuItem(title: "開啟設定…", action: #selector(showPreferences(_:)), keyEquivalent: "")
+        setupItem.target = self
+        menu.addItem(setupItem)
+
+        return menu
+    }
+
+    @objc func toggleModeFromMenu() {
+        toggleMode()
+    }
+
+    @objc func selectEngine(_ sender: NSMenuItem) {
+        let idx = sender.tag
+        guard idx != EngineManager.shared.currentIndex else { return }
+        if composing, let c = client() {
+            let raw = engine?.preedit ?? ""
+            if !raw.isEmpty { commit(raw, client: c) }
+            clearPreedit(client: c)
+        }
+        hideCandidates()
+        composing = false
+        EngineManager.shared.selectIndex(idx)
+    }
+
+    @objc override func showPreferences(_ sender: Any!) {
+        (NSApp.delegate as? AppDelegate)?.showSetupWindow()
+    }
+
     // MARK: - Engine switching
 
     private func switchToNextEngine(client: Any!) {
@@ -124,10 +178,7 @@ class HukiimeInputController: IMKInputController {
         hideCandidates()
         composing = false
 
-        guard let slot = EngineManager.shared.nextEngine() else { return }
-        if let appDelegate = NSApp.delegate as? AppDelegate {
-            appDelegate.updateStatusItem(chinese: chineseMode, slot: slot)
-        }
+        _ = EngineManager.shared.nextEngine()
     }
 
     // MARK: - Shift tap
@@ -153,14 +204,11 @@ class HukiimeInputController: IMKInputController {
     }
 
     private func toggleMode() {
-        chineseMode.toggle()
+        chineseMode = !chineseMode
         if !chineseMode {
             hideCandidates()
             engine?.reset()
             composing = false
-        }
-        if let appDelegate = NSApp.delegate as? AppDelegate {
-            appDelegate.updateStatusItem(chinese: chineseMode)
         }
     }
 
