@@ -27,12 +27,16 @@ hukiime/
 │   ├── gtk-immodule/        # GTK3 IM module (C)
 │   │   ├── im-hukiime.c
 │   │   └── Makefile
-│   └── qt-immodule/         # Qt6 IM module (C++)
-│       ├── hukiime_input_context.h
-│       ├── hukiime_input_context.cpp
-│       ├── hukiime_plugin.cpp
-│       ├── hukiime.json
-│       └── CMakeLists.txt
+│   ├── qt-immodule/         # Qt6 IM module (C++)
+│   │   ├── hukiime_input_context.h
+│   │   ├── hukiime_input_context.cpp
+│   │   ├── hukiime_plugin.cpp
+│   │   ├── hukiime.json
+│   │   └── CMakeLists.txt
+│   └── xim-immodule/        # XIM server adapter for X11/XWayland/Wine (C, libxcb-imdkit)
+│       ├── im-hukiime-xim.c
+│       ├── test_xim_client.c
+│       └── Makefile
 ```
 
 ---
@@ -51,10 +55,10 @@ When features are stable, squash commits and merge to `main`.
 ### Data Flow
 
 ```
-App (GTK3)                   App (Qt6)                    App (foot/terminator/GTK4)
-    ↓ GTK_IM_MODULE=hukiime      ↓ QT_IM_MODULE=hukiime       ↓ GTK_IM_MODULE=wayland
-im-hukiime.so               libhukiime-qt-immodule.so    Hyprland Compositor
-    ↓ Unix socket                ↓ Unix socket                ↓ zwp_input_method_v2
+App (GTK3)                   App (Qt6)                    App (foot/terminator/GTK4)   App (X11/Wine)
+    ↓ GTK_IM_MODULE=hukiime      ↓ QT_IM_MODULE=hukiime       ↓ GTK_IM_MODULE=wayland        ↓ XMODIFIERS=@im=hukiime-xim
+im-hukiime.so               libhukiime-qt-immodule.so    Hyprland Compositor          im-hukiime-xim (XIM server)
+    ↓ Unix socket                ↓ Unix socket                ↓ zwp_input_method_v2          ↓ Unix socket
                     hukiimed (daemon)
                           ↓
                     ImeEngine trait
@@ -230,6 +234,14 @@ sudo install -m 755 build/libhukiime-qt-immodule.so \
 # Use Qt6 module
 QT_IM_MODULE=hukiime <qt-app>
 
+# Install XIM server (X11 / XWayland / Wine apps)
+cd crates/xim-immodule
+make                                    # 編譯 im-hukiime-xim + test_xim_client
+sudo install -m 755 im-hukiime-xim /usr/local/bin/
+DISPLAY=:1 im-hukiime-xim &             # 起 XIM server（需 daemon 已跑）
+XMODIFIERS=@im=hukiime-xim <x11-app>    # 跑 X11 app
+DISPLAY=:1 ./test_xim_client            # 自動 E2E 測試（不需 xdotool）
+
 # systemd (production)
 systemctl --user start hukiimed hukiime-wayland
 systemctl --user stop hukiimed hukiime-wayland
@@ -293,6 +305,21 @@ hukiime-ctl remove 1
 - [x] Cursor rectangle: works automatically via zwp_input_popup_surface_v2
 - [x] Qt6 IM module (QPlatformInputContext plugin)
 - [x] Caps Lock fix (mods_locked in cur_mods for virtual keyboard)
+
+### Completed ✓ (2026-09-12)
+- [x] XIM server adapter (X11/XWayland/Wine) — `crates/xim-immodule/` 全新並列 C + libxcb-imdkit adapter，零改 daemon/ime-core/既有 adapter
+  - [x] M1 PoC：XIM registration、IC lifecycle、event dispatch、commit "hi"、passthrough — E2E 驗證通過
+  - [x] `im-hukiime-xim.c` v2（590 行）：routing 對齊 GTK3 `filter_keypress`、B36 socket 協議（reply-marker + push/None-sentinel 批次邊界）、Shift tap NUL 哨兵、Ctrl+Space toggle、Ctrl/Alt combo passthrough、`show_candidates` 目前只 log（候選視窗待補）
+  - [x] Imdkit sync 協議完全確認：client 端對每一則 `SYNCHRONOUS` 訊息自動回 `sync_reply`（`clientprotocolhandler.c` 三處 auto-ack），`use_sync_mode=true`/`use_sync_event=false`，`client->sync` 只在 IM→client passthrough forward 時被設——無死鎖風險、pump X 事件即過
+  - [x] `test_xim_client.c`（程式化 E2E 測試 client，不需 xdotool/GUI）：5 個 scenario（S1 Ctrl+C→forward、S2 Shift tap→press forward+release NUL、S3 h→commit/preedit、S4 Ctrl+Space→consumed、S5 h→complementary path）；用 `imdkit` client 庫（`-lxcb-imdkit`）+ `xcb_create_nested_list` 建 IC + set_ic_focus；pump `xcb_poll_for_event`+`xcb_xim_filter_event` 讓 auto-ack 回流
+  - [x] Makefile 加 `test_xim_client` target + `all`（`make` 一次編出兩支 binary）
+  - [x] **E2E 實測通過**（2026-09-12）：S1 forward、S2 press forward+release consumed、S3 preedit 鳥、S4 consumed（daemon flushed composing buffer as Commit）、S5 commit h——两条路（ZH preedit / EN commit）都走通
+    - **client 端三坑**：(1) `xcb_xim_open` 是 async，open 協定三步 reply（OPEN → ENCODING → EXTENSION）要靠本端 pump `xcb_poll_for_event` + `xcb_xim_filter_event` 推進 imdkit 的 `open_state` 到 `XIM_OPEN_DONE`；create_ic retry loop 每次 pump 一輪再試、`sent==false` 不 break (2) `xcb_xim_create_ic` 的 reply callback **不可傳 NULL**（imdkit 收到 CREATE_IC_REPLY 時若 `callback.create_ic==NULL` 就不通知 client，`g_ic` 永遠不設） (3) daemon 在 `SetChineseMode` 時會把 composing buffer flush 成 `Commit`（server.rs:461-463）——S4 按 Ctrl+Space 前 S3 有 preedit 殘留，client 會收到 `R_COMMIT` 而非 `R_NONE`；S4 assertion 改接受 `R_COMMIT` 為合法
+  - [x] **CJK 亂碼修復**（2026-09-12）：XIM commit 走 byte-level 協定、`xcb_im_commit_string`（imdkit）不代轉碼；X11 client（xterm/Wine）預設 COMPOUND_TEXT，裸送 UTF-8 被當單字元解 → 中文全糊。修法：adapter 宣告 `{UTF8_STRING, COMPOUND_TEXT}`，收 `XCB_XIM_ENCODING_NEGOTIATION` 記 client 選的 encoding（`g_chosen_im_enc`），`wire_encode()` 送 commit/preedit 前依協商結果轉（UTF8 直送／CT 用 `xcb_utf8_to_compound_text`／XLC 失敗回退裸 UTF-8）；`main()` 加 `xcb_compound_text_init()`。GTK3/Qt6/Wayland 全程 straight UTF-8 無此 bug（XIM 路徑專屬）。xterm 實測 CJK 正常
+  - [x] **編輯鍵（BS/Space/Del/Tab）routing 調查**（2026-09-12）：回報「打中文字時按 BS/Space/Del/Tab 亂刪」→ 追 server log 證實這些鍵全 `forward()` 回 app（`composing=false`、字碼已 commit），非送進 daemon。這是正確行為：commit 之後即歸 app 端編輯（BS 退字／Space 插空格／Del 刪字／Tab 插 tab），hukiime 不介入。**次日結論**：使用者確認「app 正常編輯即可」（= forward 給 app 正確），見下條 E2E 驗證
+  - [x] **編輯鍵 idle forward E2E 驗證**（2026-09-13）：使用者結論「app 正常編輯即可」（forward 給 app 正確、不需退整字）。`test_xim_client.c` 加 `editing_key_scenarios()`：先按 ESC（daemon `key=='\x1b'` → `engine.reset()` → `Reset`，清 composing）再驗 BS(22)/Space(65)/Del(119)/Tab(23)，每鍵 assert press+release 各 1 筆 forward（共 2）；4 鍵全 2 forwards 通過。關鍵踩坑：BS press 曾在緊接 S5（留下 composing='h'）後測出「只 1 筆」——是**測試序**問題非 adapter bug：composing=true 時 BS 按設計進 daemon 清 composing，加 ESC reset 到 idle 後 4 鍵全正常。另加 `setvbuf(stdout,_IOLBF)` 修 stdout 全緩衝導致 stderr（forward 計數）跑到 stdout（scenario 標題）前面、輸出亂序
+  - [ ] 候選視窗（Wayland popup 風格，X11 app 顯示；`show_candidates` 目前只 log）
+  - 技術計畫：`docs/xim-impl-plan.md`（M1 function 對照表 + 風險 R1–R10）；決策：採 fcitx5 5.1.21 `src/frontend/xim/` 藍圖、**不用** gcin 私有 wire、XIM 端放棄 solo-shift（push 模型物理收不到）、只支援 Ctrl+Space
 
 ### Completed ✓ (2026-05-11)
 - [x] Android IME (InputMethodService, no daemon/socket)
@@ -603,7 +630,7 @@ Key code locations:
 ### Medium Term
 - [ ] xkbcommon integration (currently hardcoded US keyboard layout)
 - [x] GTK3 candidate window: vertical list matching Qt6 (B33) / Wayland (B34, 2026-09-02)
-- [ ] XIM server support (for Wine/XWayland apps)
+- [~] XIM server support (for Wine/XWayland apps) — `crates/xim-immodule/` adapter **M1 E2E 實測通過**（test_xim_client 5 scenario 全綠：zh preedit / en commit 兩路都通）；**CJK 亂碼已修**（encoding 協商 CT/UTF8，`wire_encode()`）+ xterm 實測中文正常；**編輯鍵 idle forward 已驗證**（2026-09-13）：commit 後 BS/Space/Del/Tab forward 回 app 為正確行為（見 XIM-specific notes #10/#11），使用者確認「app 正常編輯即可」，`editing_key_scenarios()` E2E 4 鍵全 2 forwards 通過；候選視窗待補（技術計畫見 `docs/xim-impl-plan.md`）；Wine 端待實測
 - [x] Android: handle .cin/.toml reload without restarting IME (2026-08-31)
 - [x] hukiimed: hot reload on .cin/.toml/engines.toml change without restarting daemon (B28, 2026-09-01)
 - [ ] 繁轉簡輸出模式 (Traditional→Simplified conversion on commit; char lookup table from OpenCC dict; toggle in UI; shared in ime-core)
@@ -625,7 +652,7 @@ Key code locations:
    `stop && sleep 2 && start` instead of `restart`.
    `ExecStopPost=/bin/sleep 0.5` in service file helps but doesn't fully prevent it.
 3. ~~**Multi-engine reload**: adding/removing engines via `hukiime-ctl` requires restarting hukiimed.~~ — **RESOLVED (B28, 2026-09-01)**: `hukiimed` polls the config files and calls `ServerState::install()` on change, so `.cin`/`.toml`/`engines.toml` edits now hot-reload live (see Completed 2026-09-01).
-4. **Wine/XWayland**: no XIM support, Chinese input not available in Wine apps.
+4. **Wine/XWayland**: XIM adapter `im-hukiime-xim` 已編譯完成（`crates/xim-immodule/`），E2E 實測通過——`test_xim_client` 5 scenario 全綠（zh preedit / en commit 兩路都通）；候選視窗尚未實現；Wine 端待實測
 5. ~~**Qt6 first Shift**: first Shift after focusing may not trigger mode switch.~~ — **RESOLVED (B32, 2026-09-01)**: Qt6 module now uses a 350 ms `QTimer` tap-detection fallback so a lone Shift toggles mode even if the *release* event is dropped by Qt after focus; a Shift+letter combo (letter pressed before release) correctly does **not** toggle (see Completed 2026-09-01, 3).
 
 ---
@@ -692,6 +719,20 @@ Key code locations:
 33. Samsung One UI 7 suppresses `onCreateCandidatesView` / `setCandidatesViewShown` — do NOT use the system candidates view; always embed candidates in the input view instead
 34. `onEvaluateInputViewShown()` overridden to return `true` — input view always shown (compact 1-row when physical keyboard connected)
 35. Physical keyboard mode: CandidateBarView shows [中/EN] + IME name (chinese only) + candidates all in one row; [中/EN] tap toggles mode via `onModeToggle` callback
+
+### XIM-specific notes
+
+1. Build: `cd crates/xim-immodule && make`（`-l xcb-imdkit -l xcb-util -l xcb`）；`make all` 一次出 server + test client
+2. X keycode = evdev + 8（US: h=43, a=38, ==21, Space=65, Shift_L=50, Ctrl_L=37, C=46）
+3. Modifier masks: `XCB_MOD_MASK_SHIFT=1`、`XCB_MOD_MASK_CONTROL=4`、`XCB_MOD_MASK_1=8`
+4. Imdkit sync 協議：client 端對每一則 `SYNCHRONOUS` 訊息自動回 `sync_reply`（`clientprotocolhandler.c` 三處 auto-ack）——IM 端 `use_sync_mode=true` / `use_sync_event=false`、無死鎖、pump X 事件即過
+5. `client->sync` 只在 IM→client passthrough forward 時被設（`imdkit.c:846`），`_xcb_im_handle_sync_reply` 解鎖
+6. XIM 端**放棄** solo-shift（push 模型物理收不到 release 事件）、只支援 Ctrl+Space 切模式
+7. `show_candidates` 目前只 log 不彈窗（候選視窗待補；盲打階段）
+8. 啟動：先起 daemon、再 `DISPLAY=:1 ./im-hukiime-xim &`、最後 `XMODIFIERS=@im=hukiime-xim <x11-app>`
+9. `test_xim_client` 是程式化 E2E 測試（合成 `xcb_key_press_event_t` 經 `xcb_xim_forward_event` 送入 server；不需 xdotool/GUI）
+10. **XIM encoding 協商**（CJK 必備）：commit/preedit 前必經 `wire_encode()` 依 `g_chosen_im_enc` 轉碼（UTF8 直送、CT 用 `xcb_utf8_to_compound_text`）。不可傳 NULL 給 `xcb_utf8_to_compound_text` 的 locale 參數；XLC 失敗回退裸 UTF-8 保底 ASCII。`main()` 先 `xcb_compound_text_init()`
+11. **本機 X server 即時 keymap 已用 `xmodmap -pke` 實測**（US，2026-09-12）：q=24…p=33、a=38…l=46、`'`=48、z=52…m=58、`=21`、space=65、BS=22、Tab=23、Return=36、Del=119、←=113。routing gate `im-hukiime-xim.c:438` 對 BS/Space/Del/Return/ESC：`!(chinese_mode && composing)` 即 forward 回 app——**commit 之後（composing=false）這些鍵本就該歸 app 編輯**，非 bug
 
 ---
 

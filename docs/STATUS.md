@@ -1,6 +1,6 @@
 # 開發狀態追蹤
 
-更新時間：2026-09-02（B35 中文模式被 tray 切回後打不出中文：daemon 雙送 + Wayland 不收跨 client push / GTK3 候選視窗直列 B34 / Qt6 候選視窗直列 B33 / Qt6 Shift 偵測 B32 / 觸碰符號頁 B31 / `==`/`===` 候選 B30 / Ambiguous `=`+延伸 B29 / hukiimed 熱重載 B28）
+更新時間：2026-09-13（XIM server adapter M1 完成＋編譯＋server live；xterm 實測 CJK 正常；編輯鍵 idle forward E2E 驗證通過；候選視窗待補）
 
 > 完整 bug 說明與修復建議見 `AGENTS.md` 的「Pending Fixes」章節。
 > 此檔只記錄**進度**：`[ ]` 待做 / `[~]` 進行中 / `[x]` 完成 / `[!]` 擱置（附原因）
@@ -94,6 +94,21 @@
 ## 已完成（2026-08-30 session）
 - [x] B24 extend-mode（`=` 開頭）selkey 選不到候選 → 清空 buffer（`=1`/`=2`/`=3`/`=8` 等；`ime-core` 移除 `in_extend_mode()` 守門 + 死代碼，out-of-range selkey 吞掉保留 buffer；含實測 + 2 個單測）
 - [x] B14 `hukiime-ctl` 重複 `add` / `remove` 殘留（含實測：重複 add 被擋、外部 .cin 不受 remove 影響）
+
+## 待做（2026-09-12 session）— [~] 進行中
+- [~] **XIM server support**（Wine/XWayland/GTK3/Qt4 等 X11 app）— 全新並列 adapter `crates/xim-immodule/`，零改 daemon/ime-core/既有 adapter
+  - [x] M1 PoC：XIM registration、IC lifecycle、event dispatch、commit "hi"、passthrough——E2E 驗證通過
+  - [x] `im-hukiime-xim.c` v2（590 行）：routing 對齊 GTK3 `filter_keypress`、B36 socket 協議（reply-marker + push/None-sentinel）、Shift tap NUL 哨兵、Ctrl+Space toggle、Ctrl/Alt combo passthrough；`gcc -Wall -Wextra` 編譯無警告
+  - [x] Imdkit sync 協議完全確認：client 端對每一則 `SYNCHRONOUS` 訊息自動回 `sync_reply`（`clientprotocolhandler.c` 三處 auto-ack）；server 端 `use_sync_mode=true` / `use_sync_event=false`；`client->sync` 只在 IM→client passthrough forward 時被設（`imdkit.c:846`）、`_xcb_im_handle_sync_reply`（`protocolhandler.c:828`）解鎖——pump X 事件即過、無死鎖
+  - [x] `test_xim_client.c`：程式化 E2E client（不需 xdotool/GUI），5 個 scenario（S1 Ctrl+C→forward、S2 Shift tap→press forward+release NUL、S3 h→commit/preedit、S4 Ctrl+Space→consumed toggle、S5 h→complementary path），用 `imdkit` client 庫 + `xcb_create_nested_list` 建 IC + `set_ic_focus`；pump `xcb_poll_for_event` + `xcb_xim_filter_event` 讓 auto-ack 回流
+  - [x] Makefile 加 `test_xim_client` + `all` target（`make` 一次編出兩支 binary）
+  - [x] E2E 實測：S3/S5 一個 commit、一個 preedit 兩條路都走通（`create_ic` retry loop + 不可 NULL 的 callback 兩坑已解）
+  - [x] **CJK 亂碼修復**：XIM commit 走 byte-level 協定、`xcb_im_commit_string`（imdkit）不代轉碼。X11 client 端（xterm/Wine）預設 COMPOUND_TEXT，原「送裸 UTF-8」被當單字元解 → 中文全糊。修法：adapter 宣告 `{UTF8_STRING, COMPOUND_TEXT}`、在 `xim_cb` 收 `XCB_XIM_ENCODING_NEGOTIATION` 記下 client 選的 encoding（`g_chosen_im_enc`），`wire_encode()` 送 commit/preedit 前依協商結果轉（UTF8 直送、CT 用 `xcb_utf8_to_compound_text`、XLC 失敗回退裸 UTF-8 保底 ASCII）；`main()` 加 `xcb_compound_text_init()`。imdkit 內建表（`lcUniConv/*.h`）非依賴 `/usr/lib/X11/locale`，XLC 純 escape 規范、charset 無關。一致性：GTK3/Qt6/Wayland 全程 Unicode/UTF-8 straight，無此 bug；**XIM 路徑專屬**。xterm 實測 CJK 正常
+  - [x] **編輯鍵（BS/Space/Del/Tab）routing 調查**（2026-09-12）：回報「打中文字後按 BS/Space/Del/Tab 刪字」。追 server log（`/tmp/ramdisk/xim-server.log`）證實：打字（se8→黃、s 8 ; 8→頌…）全正確 commit；編輯段 BS×3/Del/←/Space×8/Tab×2 皆命中 `route_press` gate `im-hukiime-xim.c:438` 的 `!(chinese_mode && composing)` → **`forward()` 回 app**（commit 後 `composing=false`），daemon 無 RESET/COMMIT/PREEDIT 跟隨。**判定：非 bug** — commit 之後這些鍵本就歸 app 端正常編輯（BS 退字、Space 插空格、Del 刪字、Tab 插 tab），hukiime 不介入。待釐清使用者期望（見下）
+   - [x] **次日結論**（2026-09-13）：使用者確認「app 正常編輯即可」（forward 回 app 正確、不需退整字重組）——上條「非 bug」判定定案
+   - [x] **編輯鍵 idle forward E2E 驗證**（2026-09-13）：`test_xim_client.c` 加 `editing_key_scenarios()`（先送 ESC 讓 daemon `engine.reset()`→`Reset` 清 composing，再驗 BS 22/Space 65/Del 119/Tab 23，每鍵 assert press+release 各 1 筆 forward=共 2）。4 鍵全 2 forwards 通過。踩坑：BS press 曾在緊接 S5（留下 composing='h'）後測出「只 1 筆」——**測試序**問題非 adapter bug（composing=true 時 BS 按設計進 daemon 清 composing）；另加 `setvbuf(stdout,_IOLBF)` 修 stdout 全緩衝造成 stderr 跑到 stdout 前、輸出亂序
+   - [ ] 候選視窗（`show_candidates` 目前只 log 不彈窗；盲打階段先跳過）
+  - 技術計畫：`docs/xim-impl-plan.md`（M1 function 對照表 + 風險 R1–R10）；決策：採 fcitx5 5.1.21 `src/frontend/xim/` 藍圖、**不用** gcin 私有 wire、XIM 端放棄 solo-shift（push 模型物理收不到 release 事件）、只支援 Ctrl+Space
 
 ## 已完成（2026-08-28 session）
 - [x] 全檔代碼審視（11 crates + Android Kotlin，三批次並行）
