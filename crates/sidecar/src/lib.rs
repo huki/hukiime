@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 /// IME behavior configuration (corresponds to a .toml sidecar file)
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct SidecarConfig {
     pub mode: ModeConfig,
@@ -40,7 +40,7 @@ pub struct SwitchingConfig {
     /// standalone = IME manages zh/en switching itself
     /// framework  = switching is managed by an external framework
     pub style: SwitchingStyle,
-    /// Toggle key: shift / ctrl+space / alt
+    /// Toggle key: shift / ctrl+space
     pub toggle_key: ToggleKey,
     /// Whether to start in Chinese mode by default
     pub default_chinese: bool,
@@ -59,11 +59,10 @@ pub enum SwitchingStyle {
 pub enum ToggleKey {
     Shift,
     CtrlSpace,
-    Alt,
 }
 
 /// Mode key configuration
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct ModeConfig {
     /// Key that enters extended mode, e.g. "=". None means no extended mode.
@@ -71,7 +70,7 @@ pub struct ModeConfig {
 }
 
 /// Selection key configuration
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct SelectionConfig {
     /// Selection key list, index 0 = first selection key.
@@ -80,30 +79,27 @@ pub struct SelectionConfig {
     /// true  = space selects index 0, selkeys[0] selects index 1
     /// false = selkeys[0] selects index 0 (conventional IME behavior)
     pub space_is_index0: bool,
-    /// End keys — pressing these commits index 0 immediately
-    pub endkeys: Vec<char>,
+}
+
+impl SelectionConfig {
+    /// Convert a selkey list index to the actual candidate index.
+    /// With space_is_index0, space takes slot 0 and selkeys shift by one.
+    pub fn abs_index(&self, selkey_idx: usize) -> usize {
+        abs_index(self.space_is_index0, selkey_idx)
+    }
+}
+
+/// Free-function form for callers without a SelectionConfig instance.
+pub fn abs_index(space_is_index0: bool, selkey_idx: usize) -> usize {
+    if space_is_index0 { selkey_idx + 1 } else { selkey_idx }
 }
 
 /// Commit behavior configuration
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct CommitConfig {
     /// Auto-commit when there is only one candidate and no longer prefix
     pub auto_commit_single: bool,
-    /// Auto-commit when the maximum key length is reached
-    pub auto_full_up: bool,
-    /// Space key behavior in the ambiguous state
-    pub space_in_ambiguous: SpaceAmbiguousAction,
-}
-
-#[derive(Debug, Deserialize, Default, PartialEq, Clone)]
-#[serde(rename_all = "snake_case")]
-pub enum SpaceAmbiguousAction {
-    /// Space confirms the key sequence and shows the candidate window
-    #[default]
-    ShowCandidates,
-    /// Space commits the first candidate directly (skips candidate window)
-    CommitFirst,
 }
 
 impl Default for SidecarConfig {
@@ -129,7 +125,6 @@ impl Default for SelectionConfig {
         Self {
             selkeys: vec!['\'', '[', ']', '-', '\\', '"', '{', '}', '_'],
             space_is_index0: false,
-            endkeys: vec![],
         }
     }
 }
@@ -138,8 +133,6 @@ impl Default for CommitConfig {
     fn default() -> Self {
         Self {
             auto_commit_single: true,
-            auto_full_up: true,
-            space_in_ambiguous: SpaceAmbiguousAction::default(),
         }
     }
 }
@@ -174,9 +167,15 @@ pub struct EnginesConfig {
     pub engine: Vec<EngineEntry>,
 }
 
-pub fn config_dir() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-    PathBuf::from(home).join(".config").join("hukiime")
+pub fn config_dir() -> anyhow::Result<PathBuf> {
+    let home = std::env::var("HOME").map_err(|_| {
+        anyhow::anyhow!("HOME is not set; cannot locate ~/.config/hukiime (refusing to fall back to /tmp)")
+    })?;
+    Ok(PathBuf::from(home).join(".config").join("hukiime"))
+}
+
+pub fn tables_dir() -> anyhow::Result<PathBuf> {
+    Ok(config_dir()?.join("tables"))
 }
 
 /// Directory where icon PNG files should be installed.
@@ -189,7 +188,7 @@ pub fn icons_dirs() -> Vec<PathBuf> {
 }
 
 pub fn load_engines() -> anyhow::Result<Option<EnginesConfig>> {
-    let path = config_dir().join("engines.toml");
+    let path = config_dir()?.join("engines.toml");
     if !path.exists() {
         return Ok(None);
     }
@@ -199,7 +198,7 @@ pub fn load_engines() -> anyhow::Result<Option<EnginesConfig>> {
 }
 
 pub fn save_engines(config: &EnginesConfig) -> anyhow::Result<()> {
-    let dir = config_dir();
+    let dir = config_dir()?;
     std::fs::create_dir_all(&dir)?;
     let path = dir.join("engines.toml");
     let content = toml::to_string(config).map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -230,8 +229,6 @@ space_is_index0 = true
 
 [commit]
 auto_commit_single = true
-auto_full_up = true
-space_in_ambiguous = "show_candidates"
 "#;
         let config = parse(toml_str).unwrap();
 
@@ -239,11 +236,6 @@ space_in_ambiguous = "show_candidates"
         assert_eq!(config.selection.selkeys, vec!['\'', '[', ']', '-', '\\']);
         assert!(config.selection.space_is_index0);
         assert!(config.commit.auto_commit_single);
-        assert!(config.commit.auto_full_up);
-        assert_eq!(
-            config.commit.space_in_ambiguous,
-            SpaceAmbiguousAction::ShowCandidates
-        );
     }
 
     #[test]

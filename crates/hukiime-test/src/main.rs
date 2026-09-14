@@ -31,13 +31,14 @@ impl TestClient {
                 Ok(_) => {
                     let trimmed = line.trim();
                     if trimmed.is_empty() { continue; }
-                    match serde_json::from_str::<ServerMessage>(trimmed) {
-                        Ok(resp) => {
-                            eprintln!("← {:?}", resp);
-                            responses.push(resp);
-                        }
-                        Err(e) => eprintln!("parse error: {e}: {trimmed}"),
-                    }
+            match serde_json::from_str::<ServerMessage>(trimmed) {
+                Ok(ServerMessage::Reply) => { /* batch marker — skip, keep reading */ }
+                Ok(resp) => {
+                    eprintln!("← {:?}", resp);
+                    responses.push(resp);
+                }
+                Err(e) => eprintln!("parse error: {e}: {trimmed}"),
+            }
                 }
                 Err(_) => break,
             }

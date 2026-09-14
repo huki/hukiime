@@ -1,12 +1,12 @@
 /// Parse .cin input method table files.
 ///
 /// The .cin format consists of three sections:
-///   1. Header: directives starting with % (ename, cname, selkey, maxkey, ...)
+///   1. Header: directives starting with % (ename, cname, selkey, space_style, ...)
 ///   2. Keyname: key character → display name mapping
 ///   3. Chardef: key sequence → candidate characters (same sequence may appear
 ///      multiple times to provide multiple candidates)
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct CinTable {
     /// English name (%ename)
     pub ename: Option<String>,
@@ -15,12 +15,8 @@ pub struct CinTable {
     /// Selection key order, index 0 = first selection key.
     /// Note: space key is not here; it is controlled by the sidecar config.
     pub selkey: Vec<char>,
-    /// Maximum key length (%maxkey), 0 means not set
-    pub maxkey: usize,
     /// Space key behavior hint (%space_style)
     pub space_style: Option<u8>,
-    /// End keys (%endkey) — pressing these keys commits index 0 candidate immediately
-    pub endkey: Vec<char>,
     /// keyname: single character key → display name for the root/component
     pub keyname: std::collections::HashMap<char, String>,
     /// chardef trie root node
@@ -28,7 +24,7 @@ pub struct CinTable {
 }
 
 /// Trie node; each node represents the prefix of a key sequence.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct TrieNode {
     /// Children: next key character → child TrieNode
     pub children: std::collections::HashMap<char, TrieNode>,
@@ -183,16 +179,12 @@ fn parse_header_line(line: &str, _lineno: usize, table: &mut CinTable) -> Result
             }
         }
         "%selkey" => {
-            table.selkey = rest.chars().collect();
-        }
-        "%maxkey" => {
-            table.maxkey = rest.parse::<usize>().unwrap_or(0);
+            // Filter whitespace: a space in the selkey list would collide with
+            // the space_is_index0 convention and the lone-Shift toggle sentinel.
+            table.selkey = rest.chars().filter(|c| !c.is_whitespace()).collect();
         }
         "%space_style" => {
             table.space_style = rest.parse::<u8>().ok();
-        }
-        "%endkey" => {
-            table.endkey = rest.chars().collect();
         }
         // Other directives (%gen_inp, %encoding, %keep_key_case, ...) are ignored
         _ => {}
@@ -355,5 +347,13 @@ z 心
         let input = "# this is a comment\n%ename test\n%chardef begin\na 字\n%chardef end\n";
         let table = parse(input).unwrap();
         assert_eq!(table.ename.as_deref(), Some("test"));
+    }
+
+    #[test]
+    fn test_selkey_filters_whitespace() {
+        // A stray space (or tab) in the %selkey value must not become a selkey.
+        let input = "%ename t\n%selkey ' [ ] a\tb\n%chardef begin\na 字\n%chardef end\n";
+        let table = parse(input).unwrap();
+        assert_eq!(table.selkey, vec!['\'', '[', ']', 'a', 'b']);
     }
 }
