@@ -65,6 +65,24 @@ impl ServerState {
         }
     }
 
+    /// An empty server: no engine bank yet, but the socket can already be
+    /// bound and clients accepted. `hukiimed` uses this to drop the open-boot
+    /// window where the socket did not exist until `load_slots()` finished —
+    /// clients that connect during the brief `.cin`/`.toml` parse now queue on
+    /// the listener and get a benign reply (see `process_message`) instead of
+    /// `ECONNREFUSED`/a dropped connection, then are served normally once
+    /// `install()` lands the bank.
+    pub fn new_empty() -> Self {
+        let (mode_tx, _rx) = watch::channel(false);
+        Self {
+            slots: RwLock::new(None),
+            defaults: RwLock::new(Vec::new()),
+            version: AtomicU64::new(0),
+            chinese_mode: AtomicBool::new(false),
+            mode_tx,
+        }
+    }
+
     pub fn chinese_mode(&self) -> bool {
         self.chinese_mode.load(Ordering::Relaxed)
     }
@@ -193,15 +211,8 @@ impl ClientState {
 }
 
 #[cfg(unix)]
-pub async fn run_server(shared: Arc<ServerState>) -> anyhow::Result<()> {
-    use crate::socket_path;
-    use tokio::net::UnixListener;
-    let path = socket_path();
-    if path.exists() {
-        std::fs::remove_file(&path)?;
-    }
-    let listener = UnixListener::bind(&path)?;
-    eprintln!("hukiime listening on: {}", path.display());
+pub async fn run_server(shared: Arc<ServerState>, listener: tokio::net::UnixListener) -> anyhow::Result<()> {
+    eprintln!("hukiime listening on: {}", crate::socket_path().display());
     loop {
         let (stream, _) = listener.accept().await?;
         let shared = Arc::clone(&shared);
@@ -214,11 +225,8 @@ pub async fn run_server(shared: Arc<ServerState>) -> anyhow::Result<()> {
 }
 
 #[cfg(windows)]
-pub async fn run_server(shared: Arc<ServerState>) -> anyhow::Result<()> {
-    use tokio::net::TcpListener;
-    let addr = format!("127.0.0.1:{}", crate::PORT);
-    let listener = TcpListener::bind(&addr).await?;
-    eprintln!("hukiime listening on tcp: {}", addr);
+pub async fn run_server(shared: Arc<ServerState>, listener: tokio::net::TcpListener) -> anyhow::Result<()> {
+    eprintln!("hukiime listening on tcp: 127.0.0.1:{}", crate::PORT);
     loop {
         let (stream, _) = listener.accept().await?;
         let shared = Arc::clone(&shared);
@@ -379,6 +387,17 @@ fn page_candidates(all: &[String], page: usize) -> Vec<String> {
 // state: per-connection state; each client's buffer/candidates/mode are
 // fully independent (B20). No locking needed — one task owns one client.
 fn process_message(msg: ClientMessage, state: &mut ClientState) -> Vec<ServerMessage> {
+    // The engine bank is not loaded yet (a client connected during the brief
+    // bind-then-load window; see `hukiimed` main + `ServerState::new_empty`).
+    // There is no engine to serve — reply benignly for ANY message so the
+    // client neither panics (no `slots[cur]`) nor desyncs. The client retries
+    // (tray re-polls; the wayland adapter re-sends) and gets a real reply once
+    // `install()` lands the bank. A lone `None` keeps the `reply/none` batch
+    // invariant intact.
+    if state.slots.is_empty() {
+        return vec![ServerMessage::None];
+    }
+
     // GetStatus: report this client's own mode/engine
     if msg == ClientMessage::GetStatus {
         let cur = state.current;

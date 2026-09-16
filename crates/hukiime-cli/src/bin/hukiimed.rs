@@ -8,10 +8,34 @@ use std::time::{Duration, SystemTime};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let slots = load_slots()?;
-    let shared = Arc::new(ServerState::new_multi(slots));
+    // Fix 3: bind the socket FIRST (empty bank) so it exists the instant the
+    // daemon starts, then load the .cin/.toml tables on a blocking thread and
+    // `install()` the bank. Clients that connect during the parse (tray poll,
+    // wayland adapter Activate) now queue on the listener and get a benign
+    // reply (see `process_message`) instead of `ECONNREFUSED`, so the open-
+    // boot "icon shows ?" window shrinks to sub-millisecond. `spawn_blocking`
+    // keeps the current_thread runtime from stalling on the blocking parse.
+    let shared = Arc::new(ServerState::new_empty());
+    let listener = early_bind().await?;
     tokio::spawn(watch_config(Arc::clone(&shared)));
-    run_server(shared).await
+    let slots = tokio::task::spawn_blocking(load_slots).await??;
+    shared.install(slots);
+    run_server(shared, listener).await
+}
+
+/// Bind the daemon socket before any engine is loaded. Both platform variants
+/// are `async` so a single `early_bind().await?` in `main` type-checks on both.
+#[cfg(unix)]
+async fn early_bind() -> anyhow::Result<tokio::net::UnixListener> {
+    let path = hukiime_socket::socket_path();
+    if path.exists() {
+        std::fs::remove_file(&path)?;
+    }
+    Ok(tokio::net::UnixListener::bind(&path)?)
+}
+#[cfg(windows)]
+async fn early_bind() -> anyhow::Result<tokio::net::TcpListener> {
+    Ok(tokio::net::TcpListener::bind(format!("127.0.0.1:{}", hukiime_socket::PORT)).await?)
 }
 
 fn load_one_engine(cin_path: &PathBuf, toml_path: Option<&PathBuf>, icon: Option<String>) -> anyhow::Result<EngineSlot> {

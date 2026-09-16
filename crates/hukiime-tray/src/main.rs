@@ -275,17 +275,23 @@ async fn query_status() -> anyhow::Result<TrayState> {
     anyhow::bail!("no status in response")
 }
 
-// ── Main ──────────────────────────────────────────────────────────────────
-
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    let state = Arc::new(Mutex::new(TrayState {
+/// Tray state shown while the daemon socket is unreachable (pre-first-query,
+/// or after a poll failure): `connected:false` → the red "?" glyph.
+fn disconnected_state() -> TrayState {
+    TrayState {
         chinese: false,
         connected: false,
         engine_index: 0,
         ime_name: String::new(),
         icon: None,
-    }));
+    }
+}
+
+// ── Main ──────────────────────────────────────────────────────────────────
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let state = Arc::new(Mutex::new(disconnected_state()));
     let sni_name = format!("org.kde.StatusNotifierItem-{}-1", std::process::id());
 
     let conn = Builder::session()?
@@ -293,6 +299,28 @@ async fn main() -> anyhow::Result<()> {
         .serve_at("/StatusNotifierItem", StatusNotifierItemImpl { state: state.clone() })?
         .build()
         .await?;
+
+    // Fix 1: read the daemon's real state *before* registering with the SNI
+    // watcher. Previously the tray registered first — waybar/waybar-equivalent
+    // fetches `icon_pixmap` as soon as the item appears, and at that moment the
+    // shared state was still the initial `connected:false`, so the first visible
+    // frame was always the red "?" — only after the poll loop's first 250 ms tick
+    // (and the daemon's socket was up) did it flip to 中/EN. A bounded retry here
+    // covers the open-boot race (compositor's tray host ready, daemon still
+    // binding/loading); by the time we register, the icon already reflects the
+    // daemon. If the daemon is genuinely down it keeps the "?" (the intended
+    // "not connected" warning), and the poll loop below recovers it.
+    for attempt in 0..8 {
+        match query_status().await {
+            Ok(ns) => { *state.lock().unwrap() = ns; break; }
+            Err(_) => {
+                *state.lock().unwrap() = disconnected_state();
+                if attempt + 1 != 8 {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            }
+        }
+    }
 
     let watcher = StatusNotifierWatcherProxy::new(&conn).await?;
     // Retry registration until the tray host (e.g. waybar) is ready.
@@ -317,13 +345,7 @@ async fn main() -> anyhow::Result<()> {
         loop {
             let new_state = match query_status().await {
                 Ok(s) => s,
-                Err(_) => TrayState {
-                    chinese: false,
-                    connected: false,
-                    engine_index: 0,
-                    ime_name: String::new(),
-                    icon: None,
-                },
+                Err(_) => disconnected_state(),
             };
 
             let changed = {
