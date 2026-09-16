@@ -33,6 +33,14 @@
 #include <xcb/xcb.h>
 #include <xcb/xcb_aux.h>
 #include <xcb/xproto.h>
+
+// Xlib (for the self-drawn candidate window) must come before the imdkit
+// headers so its `Display`/`Window` typedefs are not shadowed.
+#include <X11/Xlib.h>
+#include <X11/Xutil.h>
+#include <cairo/cairo.h>
+#include <cairo/cairo-xlib.h>
+
 #include <xcb-imdkit/imdkit.h>
 #include <xcb-imdkit/imclient.h>
 #include <xcb-imdkit/ximproto.h>
@@ -100,6 +108,12 @@ static xcb_im_input_context_t *g_focused_ic = NULL; // single-active-IC assumpti
 static int g_chosen_im_enc = 0;
                                               // (XIM apps focus one widget at a time)
 
+// Candidate layout constants (shared with the window; also used to size the
+// per-ctx candidate buffer below).
+#define CAND_MAX      10
+#define CAND_ROW_H    28
+#define CAND_W        60
+
 // --- per-input-context state (one socket per IC, mirrors GTK3) -------------
 typedef struct {
     int   sockfd;
@@ -112,6 +126,7 @@ typedef struct {
     bool  chinese_mode;     // local mirror (synced via mode_changed)
     bool  composing;        // daemon has an active buffer (synced via preedit)
     uint8_t pressed_key;    // last keycode seen pressed (auto-repeat guard)
+    char  cands[CAND_MAX][64]; // current candidate page (max 10)
 } XimCtx;
 
 static void xim_ctx_free(void *data) {
@@ -162,6 +177,95 @@ static char *wire_encode(const char *utf8, size_t *outlen) {
 static void ctx_handle_response(XimCtx *ctx, const char *json);
 static void draw_preedit(XimCtx *ctx, const char *s);
 static char *wire_encode(const char *utf8, size_t *outlen);
+
+// --- candidate window (self-drawn X11 + cairo, GTK3 B34 / Wayland parity) ---
+static Display *g_xdisp      = NULL;   // Xlib connection used only for the window
+static Window    g_cand_win  = 0;      // 0 = not created yet
+static XimCtx   *g_cand_ctx  = NULL;   // owns the current candidate list
+static int       g_cand_n    = 0;
+
+static void cand_hide(void) {
+    // XUnmapWindow is a no-op on an already-unmapped window, so no state check.
+    if (g_xdisp && g_cand_win) XUnmapWindow(g_xdisp, g_cand_win);
+    g_cand_ctx = NULL;
+    g_cand_n   = 0;
+}
+
+// selkey label for row i (mirrors the Wayland CandidateWindow::selkey_for).
+static const char *cand_selkey_for(XimCtx *ctx, int i) {
+    static char buf[8];
+    if (i == 0 && ctx->space_is_index0) return "\xe2\x90\xa3"; // ␣
+    int si = ctx->space_is_index0 ? i - 1 : i;
+    if (si >= 0 && ctx->selkeys[si]) { buf[0] = ctx->selkeys[si]; buf[1] = 0; return buf; }
+    return " ";
+}
+
+static void cand_draw(XimCtx *ctx, int n) {
+    if (!g_xdisp) return;
+    int h = CAND_ROW_H * n;
+    cairo_surface_t *sf = cairo_xlib_surface_create(g_xdisp, g_cand_win,
+                            DefaultVisual(g_xdisp, DefaultScreen(g_xdisp)),
+                            CAND_W, h);
+    cairo_t *cr = cairo_create(sf);
+    for (int i = 0; i < n; i++) {
+        if (i % 2 == 0) cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 0.85);
+        else            cairo_set_source_rgba(cr, 0.1, 0.1, 0.1, 0.90);
+        cairo_rectangle(cr, 0, i * CAND_ROW_H, CAND_W, CAND_ROW_H);
+        cairo_fill(cr);
+        cairo_set_source_rgb(cr, 1, 1, 1);
+        cairo_select_font_face(cr, "Noto Sans CJK TC",
+                               CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
+        cairo_set_font_size(cr, 14.0);
+        double y = i * CAND_ROW_H + (CAND_ROW_H - 7);
+        cairo_move_to(cr, 5,  y);
+        cairo_show_text(cr, cand_selkey_for(ctx, i));
+        cairo_move_to(cr, 24, y);
+        cairo_show_text(cr, ctx->cands[i]);
+    }
+    cairo_destroy(cr);
+    cairo_surface_destroy(sf);
+    XFlush(g_xdisp);
+}
+
+// Display-only vertical list (parity with the GTK3 / Qt6 / Wayland windows,
+// which are also non-interactive; selection is via the physical selkeys).
+// anchored below/above the pointer, clamped to the screen.
+static void cand_show(XimCtx *ctx, int n, int ax, int ay) {
+    if (n <= 0) { cand_hide(); return; }
+    if (!g_xdisp) { g_cand_ctx = NULL; g_cand_n = 0; return; } // no Xlib -> no window
+    if (n > CAND_MAX) n = CAND_MAX;
+    int h = CAND_ROW_H * n;
+    int scr = DefaultScreen(g_xdisp); // int screen index (macros expect this, not Screen*)
+
+    XSetWindowAttributes wa;
+    wa.override_redirect = True;
+    wa.background_pixmap = None;
+    if (!g_cand_win) {
+        g_cand_win = XCreateWindow(g_xdisp, RootWindow(g_xdisp, scr),
+                                    0, 0, CAND_W, h, 0,
+                                    DefaultDepth(g_xdisp, scr), InputOutput,
+                                    DefaultVisual(g_xdisp, scr),
+                                    CWOverrideRedirect | CWBackPixmap, &wa);
+    } else {
+        XResizeWindow(g_xdisp, g_cand_win, CAND_W, h);
+    }
+
+    int sw = DisplayWidth(g_xdisp, scr);
+    int sh = DisplayHeight(g_xdisp, scr);
+    int wx = ax;
+    int wy = ay + 4;                      // below anchor
+    if (wx + CAND_W > sw) wx = sw - CAND_W - 4;
+    if (wx < 0) wx = 0;
+    if (wy + h > sh) wy = ay - h - 4;     // flip above when it would overflow
+    if (wy < 0) wy = 0;
+
+    g_cand_ctx = ctx;
+    g_cand_n   = n;
+    XMoveWindow(g_xdisp, g_cand_win, wx, wy);
+    XMapRaised(g_xdisp, g_cand_win);
+    cand_draw(ctx, n);
+    dbg("candidate window mapped at (%d,%d) %dx%d n=%d", wx, wy, CAND_W, h, n);
+}
 
 // --- socket bridge ---------------------------------------------------------
 static int socket_connect(XimCtx *ctx) {
@@ -339,6 +443,7 @@ static void ctx_handle_response(XimCtx *ctx, const char *json) {
         free(ctx->preedit); ctx->preedit = NULL;
         ctx->composing = false;
         draw_preedit(ctx, "");
+        cand_hide();
     }
     else if (strstr(json, "\"type\":\"preedit\"")) {
         char text[4096] = "";
@@ -347,6 +452,11 @@ static void ctx_handle_response(XimCtx *ctx, const char *json) {
         ctx->preedit = strdup(text);
         ctx->composing = ctx->preedit && ctx->preedit[0] != '\0';
         draw_preedit(ctx, ctx->preedit ? ctx->preedit : "");
+        // Hide the candidate window until a show_candidates in this same
+        // batch re-shows it (the daemon sends Preedit before ShowCandidates).
+        // Mirrors the Wayland adapter: pressing a key with no candidates must
+        // not leave a stale candidate list on screen.
+        cand_hide();
     }
     else if (strstr(json, "\"type\":\"reset\"")) {
         free(ctx->preedit); ctx->preedit = NULL;
@@ -381,7 +491,60 @@ static void ctx_handle_response(XimCtx *ctx, const char *json) {
         dbg("config selkeys='%s' space0=%d", ctx->selkeys, (int)ctx->space_is_index0);
     }
     else if (strstr(json, "\"type\":\"show_candidates\"")) {
-        dbg("show_candidates (window pending, Task 6)");
+        // Parse the "candidates" array (UTF-8, \uXXXX-decoded) into ctx->cands.
+        int n = 0;
+        const char *p = strstr(json, "\"candidates\":[");
+        if (p) {
+            p += strlen("\"candidates\":[");
+            while (*p && *p != ']' && n < CAND_MAX) {
+                if (*p == '"') {
+                    p++;
+                    char *c = ctx->cands[n];
+                    int i = 0;
+                    while (*p && *p != '"' && i < (int)sizeof(ctx->cands[0]) - 1) {
+                        if (*p == '\\' && p[1] == 'u' && strlen(p) >= 6) {
+                            int cp = 0;
+                            for (int k = 2; k < 6; k++) {
+                                char d = p[k]; cp <<= 4;
+                                if (d >= '0' && d <= '9') cp += d - '0';
+                                else if (d >= 'a' && d <= 'f') cp += d - 'a' + 10;
+                                else if (d >= 'A' && d <= 'F') cp += d - 'A' + 10;
+                            }
+                            char u[4] = {0}; int ul = 0;
+                            if (cp < 0x80)          { u[0] = cp; ul = 1; }
+                            else if (cp < 0x800)    { u[0] = 0xC0 | (cp >> 6); u[1] = 0x80 | (cp & 0x3F); ul = 2; }
+                            else                     { u[0] = 0xE0 | (cp >> 12); u[1] = 0x80 | ((cp >> 6) & 0x3F); u[2] = 0x80 | (cp & 0x3F); ul = 3; }
+                            memcpy(c + i, u, ul); i += ul;
+                            p += 6;
+                        } else {
+                            c[i++] = *p; p++;
+                        }
+                    }
+                    c[i] = '\0';
+                    n++;
+                    while (*p && *p != '"') p++;
+                    if (*p == '"') p++;
+                } else {
+                    p++;
+                }
+            }
+        }
+        dbg("show_candidates n=%d first='%s'", n, n > 0 ? ctx->cands[0] : "");
+        if (n > 0) {
+            int ax = 0, ay = 0;
+            if (g_xdisp) {
+                Window rret = None, child = None;
+                int rx = 0, ry = 0, wx = 0, wy = 0;
+                unsigned int m = 0;
+                if (XQueryPointer(g_xdisp, DefaultRootWindow(g_xdisp),
+                                  &rret, &child, &rx, &ry, &wx, &wy, &m)) {
+                    ax = rx; ay = ry;
+                }
+            }
+            cand_show(ctx, n, ax, ay);
+        } else {
+            cand_hide();
+        }
     }
     else if (strstr(json, "\"type\":\"delete_surrounding\"")) {
         dbg("delete_surrounding (pending, Task 8)");
@@ -530,6 +693,7 @@ static void xim_cb(xcb_im_t *im, xcb_im_client_t *client,
         if (ctx) {
             if (ctx->connected) ctx_send(ctx, "{\"type\":\"deactivate\"}");
             socket_disconnect(ctx);
+            cand_hide();
         }
         if (ic == g_focused_ic) g_focused_ic = NULL;
         dbg("IC destroyed");
@@ -551,7 +715,7 @@ static void xim_cb(xcb_im_t *im, xcb_im_client_t *client,
             free(ctx->preedit); ctx->preedit = NULL;
             ctx->composing = false;
             ctx->preedit_started = false;
-            if (ic == g_focused_ic) g_focused_ic = NULL;
+            if (ic == g_focused_ic) { g_focused_ic = NULL; cand_hide(); }
             if (ctx->connected) ctx_send(ctx, "{\"type\":\"deactivate\"}");
         }
         dbg("IC focus unset");
@@ -564,6 +728,7 @@ static void xim_cb(xcb_im_t *im, xcb_im_client_t *client,
             ctx->composing = false;
             ctx->preedit_started = false;
             draw_preedit(ctx, "");
+            cand_hide();
         }
         break;
     }
@@ -607,6 +772,11 @@ int main(void) {
     }
     init_key_tables();
     xcb_compound_text_init(); // XLC tables needed if a client negotiates COMPOUND_TEXT
+
+    // Xlib connection (separate handle) used only to host the self-drawn
+    // candidate window; the IM wire still flows over the imdkit/xcb connection.
+    g_xdisp = XOpenDisplay(NULL);
+
     int screen = 0;
     xcb_connection_t *c = xcb_connect(NULL, &screen);
     if (c == NULL || xcb_connection_has_error(c)) {

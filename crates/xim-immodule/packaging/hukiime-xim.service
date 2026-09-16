@@ -1,0 +1,17 @@
+[Unit]
+Description=hukiime XIM server (X11 / XWayland / Wine adapter)
+Documentation=https://github.com/huki/hukiime
+# Soft ordering behind the engine daemon; the adapter also self-reconnects,
+# so this is not a hard dependency.
+After=network.target hukiimed.service
+
+[Service]
+Type=simple
+# Single X display on this host; override via `systemctl --user edit` for others.
+Environment=DISPLAY=:1
+ExecStart=/usr/local/bin/im-hukiime-xim
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,11 @@
+# Start the hukiime XIM server (idempotent: no-op if already running).
+#
+# The hukiime *daemon* (hukiimed) is the real engine owner and is expected to
+# be running already (systemd user service or a terminal). The XIM server is
+# just an X11 adapter that forwards key events to the daemon over the Unix
+# socket at /run/user/<uid>/hukiime.sock — it only needs DISPLAY and the daemon.
+if command -v im-hukiime-xim >/dev/null 2>&1; then
+    if ! pgrep -x im-hukiime-xim >/dev/null 2>&1; then
+        im-hukiime-xim >/dev/null 2>&1 || true
+    fi
+fi

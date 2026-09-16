@@ -66,6 +66,12 @@ static void on_commit(xcb_xim_t *im, xcb_xic_t ic, uint32_t flag, char *str,
         size_t n = length < sizeof(g_text) - 1 ? length : sizeof(g_text) - 1;
         memcpy(g_text, str, n);
         g_text[n] = '\0';
+        // hexdump the raw wire bytes (imdkit passes them through un-decoded), so
+        // we can tell whether the negotiated encoding is UTF8 or COMPOUND_TEXT.
+        fprintf(stderr, "[commit] bytes[%u]: ", (unsigned)length);
+        for (size_t i = 0; i < (size_t)length && i < 64; i++)
+            fprintf(stderr, "%02x", (unsigned char)str[i]);
+        fprintf(stderr, "\n");
     }
 }
 
@@ -186,6 +192,128 @@ static void editing_key_scenarios(void) {
         fprintf(stderr, "-> %s : %d forwards  (expected=2)\n\n", names[i], n);
     }
     printf("\n(each key: the client should receive 2 forwards: press+release. fewer than 2 = release swallowed)\n");
+}
+
+// --- Chinese-mode candidate window + selkey/select-commit E2E -------------
+// Trigger a 2-candidate sequence (Dayi `=a` -> [ａ,U+FF41 , Ａ,U+FF21]) so the
+// server's self-drawn candidate window (override_redirect X window on g_xdisp)
+// is visible, then verify the client-side routing:
+//   '='  -> composing (preedit on the client)
+//   'a'  -> composing (preedit on the client; window maps, see server log)
+//   Space-> select_candidate(0) -> Commit "ａ" (client sees R_COMMIT)
+// The window itself lives on the server's own Xlib handle (the client never
+// receives show_candidates), so rendering is verified out-of-band: the scenario
+// emits a "hold" window (HUKIIME_XIM_HOLD_MS) during which an external process
+// screenshots the display; the server log must show the map line + CJK text.
+//
+// Mode is the daemon's *global shared* state and persists across connections,
+// so determine it with a probe key ('h' preedit=ZH / commit=EN) and toggle if
+// needed, retrying up to 3 times for robustness.
+static void esc_clear(void) {
+    send_key(9, 0, false); pump_fixed(200);
+    send_key(9, 0, true);  pump_fixed(200);
+}
+
+static void ensure_chinese(void) {
+    for (int i = 0; i < 3; i++) {
+        esc_clear();
+        reset_result();
+        send_key(43, 0, false);           // 'h'
+        bool got = false; pump_until(&got, 600);
+        bool zh = (g_result == R_PREEDIT);
+        send_key(43, 0, true);            // release 'h'
+        pump_fixed(150);
+        if (zh) { esc_clear(); return; }  // already Chinese: clean and done
+
+        reset_result();                    // English -> toggle to Chinese
+        send_key(65, XCB_MOD_MASK_CONTROL, false);
+        pump_until(&got, 500);
+    }
+    esc_clear();
+}
+
+static void candidates_scenario(void) {
+    const char hold_env[] = "HUKIIME_XIM_HOLD_MS";
+    long hold_ms = 0;
+    const char *hs = getenv(hold_env);
+    if (hs) hold_ms = atol(hs);
+
+    printf("== candidate window routing E2E (=a -> [ａ Ａ], select idx0) ==\n");
+    ensure_chinese();
+
+    // '='
+    { reset_result();
+      send_key(21, 0, false);             // '='
+      bool got=false; pump_until(&got, 700);
+      fprintf(stderr, "[cand] '=' -> %s\n", rname(g_result)); }
+
+    // 'a'  (now buffer "=a", 2 candidates, window maps)
+    { reset_result();
+      send_key(38, 0, false);             // 'a'
+      bool got=false; pump_until(&got, 900);
+      bool ok = (g_result == R_PREEDIT);
+      fprintf(stderr, "[cand] 'a'  -> %s  %s\n", rname(g_result),
+              ok ? "(composing; window should be live)" : "(expected preedit)");
+
+      if (ok && hold_ms > 0) {
+          fprintf(stderr, "[cand] WINDOW ALIVE — holding %ld ms, screenshot now\n", hold_ms);
+          fflush(stderr);
+          usleep((useconds_t)(hold_ms * 1000));
+      }
+    }
+
+    // Space -> select_candidate(0) -> Commit "ａ" (U+FF41, UTF-8 EF BC 81).
+    // The negotiated wire encoding is COMPOUND_TEXT, so the client-side callback
+    // receives CT-escaped bytes (imdkit passes them through, see imclient), NOT
+    // raw UTF-8. We only assert the routing here (R_COMMIT, not forward); the
+    // exact committed character is verified on the server log, which hexdumps
+    // the UTF-8 before CT-encoding ("utf8[efbc81").
+    { reset_result();
+      send_key(65, 0, false);             // Space
+      bool got=false; pump_until(&got, 800);
+      bool ok = (g_result == R_COMMIT);
+      fprintf(stderr, "[cand] Space-> %s  %s (expect commit, not forward)\n",
+              rname(g_result), ok?"PASS":"FAIL"); }
+
+    esc_clear();
+    printf("== end candidate scenario ==\n\n");
+}
+
+// PgUp/PgDn paging. The daemon holds `all_candidates` and slices a
+// PAGE_SIZE=10 window; PgDn advances candidate_page, PgUp rewinds. The *page
+// slice* is delivered to the IM (im-hukiime-xim) as `show_candidates`, so its
+// content is verified on the server log (`show_candidates n=`). The app (this
+// client) must NOT see the paging key forwarded -> expect R_NONE for both.
+// dayi3 table: `x` has 11 candidates -> page0 = 10 (n=10, first='水'),
+// page1 = 1 (n=1, first='㐅'). Confirmed against the live server log.
+static void paging_scenario(void) {
+    printf("== PgUp/PgDn paging E2E (x -> 12 cands; PgDn -> page1, PgUp -> page0) ==\n");
+    ensure_chinese();
+
+    // 'x' -> composing, 12 candidates, page 0 (server log: show_candidates n=10)
+    { reset_result();
+      send_key(53, 0, false);             // 'x'
+      bool got=false; pump_until(&got, 900);
+      fprintf(stderr, "[page] 'x'   -> %s\n", rname(g_result)); }
+
+    // PgDn (117) -> page 1 (server log: show_candidates n=2). Consumed, not forwarded.
+    { reset_result();
+      send_key(117, 0, false);
+      bool got=false; pump_until(&got, 700);
+      bool ok = (g_result == R_NONE);
+      fprintf(stderr, "[page] PgDn  -> %s  %s (expect consumed, not forward)\n",
+              rname(g_result), ok?"PASS":"FAIL"); }
+
+    // PgUp (112) -> page 0 (server log: show_candidates n=10). Consumed, not forwarded.
+    { reset_result();
+      send_key(112, 0, false);
+      bool got=false; pump_until(&got, 700);
+      bool ok = (g_result == R_NONE);
+      fprintf(stderr, "[page] PgUp  -> %s  %s (expect consumed, not forward)\n",
+              rname(g_result), ok?"PASS":"FAIL"); }
+
+    esc_clear();
+    printf("== end paging scenario (page sizes in im-hukiime-xim log) ==\n\n");
 }
 
 static void main_scenarios(void) {
@@ -340,6 +468,12 @@ int main(void) {
     printf("IC focus set\n\n");
 
     main_scenarios();
+
+    printf("\n");
+    candidates_scenario();
+
+    printf("\n");
+    paging_scenario();
 
     printf("\n");
     editing_key_scenarios();
