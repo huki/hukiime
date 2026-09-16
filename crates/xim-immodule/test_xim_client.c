@@ -1,19 +1,23 @@
-// hukiime-xim E2E 測試 client（純自動化，不需 xdotool/GUI）。
+// hukiime-xim E2E test client (fully automated, no xdotool/GUI needed).
 //
-// 用 imdkit client 庫（-lxcb-imdkit）連到本目錄的 im-hukiime-xim server，
-// 建 IC + focus，然後「手工合成」xcb_key_press_event_t 經 xcb_xim_forward_event
-// 送入 server。server 依 routing 決定：commit（daemon 送出）／forward（passthrough
-// 回傳）／preedit（組字中）。client 端三個回呼（commit_string / forward_event /
-// preedit_draw）分別記錄結果，pump X 事件讓 imdkit 庫自動回 SYNC ack（不會死鎖）。
+// Uses the imdkit client library (-lxcb-imdkit) to connect to the im-hukiime-xim
+// server in this directory, creates an IC + focus, then "hand-synthesizes"
+// xcb_key_press_event_t and sends it to the server via xcb_xim_forward_event.
+// The server decides by routing: commit (sent by the daemon) / forward
+// (passthrough) / preedit (composing). The three client-side callbacks
+// (commit_string / forward_event / preedit_draw) each record the result;
+// X events are pumped so the imdkit library auto-acks the SYNC protocol (no deadlock).
 //
-// 用法：
-//   DISPLAY=:1 ./im-hukiime-xim &        # 先起 server
-//   DISPLAY=:1 ./test_xim_client          # 再跑 client
+// Usage:
+//   DISPLAY=:1 ./im-hukiime-xim &        # start the server first
+//   DISPLAY=:1 ./test_xim_client          # then run the client
 //
-// 每個 scenario 的觀測結果會印出，由人對照 server routing 是否正確。
-// 注意：daemon 的 zh/en 模式是「全域共享」且跨連線保留，所以這裡不斷言絕對模式，
-//       而是用「Ctrl+Space 切一次模式」把 EN commit 與 ZH preedit 兩條路都在同一
-//       次 run 內各自跑到一次（step 3 與 step 5 分處 toggle 兩側）。
+// Each scenario's observed result is printed; verify the server routing by eye.
+// Note: the daemon's zh/en mode is "globally shared" and persists across connections,
+//       so this does NOT assert an absolute mode; instead it uses "Ctrl+Space to
+//       toggle the mode once" so that both the EN-commit and ZH-preedit paths are
+//       each exercised once within a single run (step 3 and step 5 sit on opposite
+//       sides of the toggle).
 
 #include <stdio.h>
 #include <stdarg.h>
@@ -32,13 +36,13 @@ static xcb_window_t g_win = 0;
 static xcb_xim_t *g_im = NULL;
 static xcb_xic_t g_ic = 0;
 
-// --- 觀測結果（每次 scenario 前清、pump 期間填） ---------------------------
+// --- Observed result (cleared before each scenario, filled during pump) ----
 typedef enum { R_NONE, R_COMMIT, R_FORWARD, R_PREEDIT, R_DONE } R;
 static R g_result = R_NONE;
 static char g_text[512] = "";
 static uint16_t g_fwd_detail = 0;
 static uint16_t g_fwd_state = 0;
-// --- forward 累積記錄（一次場景內可能收到多筆 press+release）---
+// --- Forward accumulation log (a single scenario may receive multiple press+release) ---
 #define FWD_CAP 16
 static int g_fwd_count = 0;
 static uint16_t g_fwd_details[FWD_CAP];
@@ -52,7 +56,7 @@ static void reset_result(void) {
     g_fwd_count = 0;
 }
 
-// --- callbacks（imdkit client 端） -----------------------------------------
+// --- callbacks (imdkit client side) ----------------------------------------
 static void on_commit(xcb_xim_t *im, xcb_xic_t ic, uint32_t flag, char *str,
                       uint32_t length, uint32_t *keysym, size_t nKeySym,
                       void *user_data) {
@@ -89,24 +93,25 @@ static void on_preedit_draw(xcb_xim_t *im, xcb_xic_t ic,
 }
 
 static void on_sync_cb(xcb_xim_t *im, xcb_xic_t ic, void *user_data) {
-    (void)im; (void)ic; (void)user_data; // imdkit 庫自動 ack，這裡不需做事
+    (void)im; (void)ic; (void)user_data; // the imdkit library auto-acks; nothing to do here
 }
 
-// xcb_xim_create_ic 的 reply callback（server 回 CREATE_IC_REPLY 時 imdkit 調它）。
-// callback 為 NULL 時 imdkit 收到 reply 也不會通知 client，所以 g_ic 永遠為 0 → create_ic 失敗
+// Reply callback for xcb_xim_create_ic (imdkit invokes it when the server sends CREATE_IC_REPLY).
+// If the callback is NULL, imdkit does not notify the client even upon receiving the reply,
+// so g_ic would stay 0 forever -> create_ic fails.
 static void on_ic_created(xcb_xim_t *im, xcb_xic_t ic, void *user_data) {
     (void)im; (void)user_data;
     g_ic = ic;
     fprintf(stderr, "[client] got CREATE_IC_REPLY ic=%u\n", ic);
 }
 
-// --- 事件 pump：等回呼觸發或逾時 ------------------------------------------
+// --- Event pump: wait for a callback to fire or timeout --------------------
 static void pump_until(bool *got, int timeout_ms) {
     int waited = 0;
     while (waited < timeout_ms) {
         xcb_generic_event_t *ev = xcb_poll_for_event(g_conn);
         if (ev) {
-            (void)xcb_xim_filter_event(g_im, ev); // 分出 XIM 訊息 → 觸發回呼 + auto-ack
+            (void)xcb_xim_filter_event(g_im, ev); // extract XIM messages -> fire callbacks + auto-ack
             free(ev);
         }
         *got = (g_result != R_NONE);
@@ -116,7 +121,7 @@ static void pump_until(bool *got, int timeout_ms) {
     }
 }
 
-// 送一鍵（press 或 release）。
+// Send one key (press or release).
 static void send_key(uint8_t code, uint16_t state, bool release) {
     xcb_key_press_event_t ev;
     memset(&ev, 0, sizeof(ev));
@@ -135,7 +140,7 @@ static const char *rname(R r) {
     }
 }
 
-// 固定時長泵送（不管 g_result，純等 imdkit auto-ack 回流 + forward 回傳）。
+// Pump for a fixed duration (ignoring g_result; purely waits for imdkit auto-ack + forward reply).
 static void pump_fixed(int ms) {
     int waited=0;
     while (waited < ms) {
@@ -145,12 +150,12 @@ static void pump_fixed(int ms) {
     }
 }
 
-// 送一個「真實按鍵」（press + release），統計 client 端收到幾筆 forward。
-// 回傳 forward 筆數、並印出各筆 detail/state。
+// Send a "real key" (press + release), counting how many forwards the client side receives.
+// Returns the forward count and prints each detail/state.
 static int do_edit_key(const char *name, uint8_t code) {
     reset_result();
     send_key(code, 0, false);                    // press
-    pump_fixed(350);                             // 等 SYNCHRONOUS forward 回傳 + auto-ack
+    pump_fixed(350);                             // wait for SYNCHRONOUS forward reply + auto-ack
     int after_press = g_fwd_count;
     send_key(code, 0, true);                     // release
     pump_fixed(350);
@@ -162,31 +167,32 @@ static int do_edit_key(const char *name, uint8_t code) {
 }
 
 static void editing_key_scenarios(void) {
-    printf("== idle 編輯鍵 press+release forward 驗證（composing=false 路徑）==\n");
-    printf("期望：每鍵 press+release 都 forward 給 app（client 應收到 2 筆同 detail）\n\n");
+    printf("== idle editing-key press+release forward verification (composing=false path) ==\n");
+    printf("expect: each key's press+release both forward to the app (client should receive 2 with the same detail)\n\n");
 
-    // 清 composing：S5 留下 'h' 在 buffer（composing=true），先按 ESC 讓 daemon 發 Reset，
-    // 之後 adapter ctx->composing=false， editing 鍵才走 idle forward 路徑。
-    send_key(9, 0, false);   // ESC press  -> daemon reset（route_press 非 BS/Space/Del 列表，但 daemon 端 ESC = reset）
+    // Clear composing: S5 left 'h' in the buffer (composing=true), so press ESC first to
+    // make the daemon send Reset; then the adapter's ctx->composing=false and editing keys
+    // take the idle-forward path.
+    send_key(9, 0, false);   // ESC press  -> daemon reset (route_press is not on the BS/Space/Del list, but ESC = reset on the daemon side)
     pump_fixed(300);
-    send_key(9, 0, true);   // ESC release（route_release 一律 forward）
+    send_key(9, 0, true);   // ESC release (route_release always forwards)
     pump_fixed(300);
 
-    // 直接用 keycode（US 鍵盤，見 AGENTS.md XIM notes #2）
+    // Keycodes directly (US keyboard; see AGENTS.md XIM notes #2)
     const uint8_t keymap[4] = { 22 /*BS*/, 65 /*Space*/, 119 /*Del*/, 23 /*Tab*/ };
     const char *names[4] = { "BackSpace", "Space", "Delete", "Tab" };
     for (int i=0;i<4;i++){
         int n = do_edit_key(names[i], keymap[i]);
-        fprintf(stderr, "-> %s : %d forwards  (期望=2)\n\n", names[i], n);
+        fprintf(stderr, "-> %s : %d forwards  (expected=2)\n\n", names[i], n);
     }
-    printf("\n(每鍵 client 應各收到 2 筆 forward：press+release。少於 2 = release 被吃掉)\n");
+    printf("\n(each key: the client should receive 2 forwards: press+release. fewer than 2 = release swallowed)\n");
 }
 
 static void main_scenarios(void) {
     printf("== hukiime-xim server routing E2E ==\n");
-    printf("note: 開始前先確認 daemon socket 存在；模式為全域共享，跨連線保留。\n\n");
+    printf("note: confirm the daemon socket exists before starting; the mode is globally shared and persists across connections.\n\n");
 
-    // --- S1: Ctrl+C 組合鍵，任何模式都該 passthrough（forward）------------
+    // --- S1: Ctrl+C combo key, should passthrough (forward) in any mode -----
     { reset_result();
       send_key(46, XCB_MOD_MASK_CONTROL, false);   // 'C' with Ctrl
       bool got=false; pump_until(&got, 800);
@@ -194,7 +200,7 @@ static void main_scenarios(void) {
              rname(g_result), g_text[0]?"  text='":"", g_text);
     }
 
-    // --- S2: Shift 單獨 tap（press+release）→ press 該 forward、release 走 NUL
+    // --- S2: Shift lone tap (press+release) -> press should forward, release goes via NUL
     { reset_result();
       send_key(50, 0, false);            // Shift_L press
       bool got=false; pump_until(&got, 500);
@@ -205,7 +211,7 @@ static void main_scenarios(void) {
              press_fwd?"forward":"no-forward");
     }
 
-    // --- S3: 純 'h'（daemon 應 commit 或 preedit，依模式）----------------
+    // --- S3: plain 'h' (daemon should commit or preedit, depending on mode) -
     { reset_result();
       send_key(43, 0, false);            // 'h'
       bool got=false; pump_until(&got, 1000);
@@ -214,11 +220,12 @@ static void main_scenarios(void) {
       printf("S3 h (mode A)     -> %-9s%s%s\n", w, g_text[0]?"  text='":"", g_text);
     }
 
-    // --- S4: Ctrl+Space 切模式（應被消費，client 端無 key forward）-----------
-    // 註：daemon 在切模式時會把未決定的 composing buffer flush 成 Commit，
-    //     所以 S3 preedit 後按 Ctrl+Space，client 可能收到 R_COMMIT（殘留 flush），
-    //     這是 daemon 既有行為（server.rs SetChineseMode flush raw_buffer）。
-    //     正確 = 收到 R_NONE（無殘留）或 R_COMMIT（flush）；錯誤 = 收到 R_FORWARD。
+    // --- S4: Ctrl+Space to switch mode (should be consumed, no key forward on the client) ---
+    // Note: when switching modes the daemon flushes the undecided composing buffer as a Commit,
+    //       so after the S3 preedit, pressing Ctrl+Space may make the client receive R_COMMIT
+    //       (leftover flush); this is existing daemon behavior (SetChineseMode in server.rs
+    //       flushes raw_buffer).
+    //       Correct = receiving R_NONE (no leftover) or R_COMMIT (flush); wrong = receiving R_FORWARD.
     { reset_result();
       send_key(65, XCB_MOD_MASK_CONTROL, false); // Space + Ctrl toggle
       bool got=false; pump_until(&got, 500);
@@ -228,7 +235,7 @@ static void main_scenarios(void) {
               g_result==R_COMMIT?"(daemon flushed composing buffer)":"");
     }
 
-    // --- S5: 純 'h' 再按一次（模式已相反 → 與 S3 互補，應看到另一條路）----
+    // --- S5: plain 'h' again (mode is now inverted -> complements S3, should show the other path) ---
     { reset_result();
       send_key(43, 0, false);            // 'h'
       bool got=false; pump_until(&got, 1000);
@@ -236,11 +243,11 @@ static void main_scenarios(void) {
                      g_result==R_FORWARD?"forward":"consumed";
       printf("S5 h (mode B)     -> %-9s%s%s\n", w, g_text[0]?"  text='":"", g_text);
     }
-    printf("\n(若 S3/S5 一個 commit、一個 preedit → 證明 EN-commit 與 ZH-preedit 兩條路都通)\n");
+    printf("\n(if S3/S5 are one commit and one preedit -> proves both EN-commit and ZH-preedit paths work)\n");
 }
 
 int main(void) {
-    setvbuf(stdout, NULL, _IOLBF, 0);  // 行緩衝：stdout/stderr 交替輸出時順序才正確
+    setvbuf(stdout, NULL, _IOLBF, 0);  // line buffering: correct ordering when stdout/stderr interleave
     if (!getenv("DISPLAY")) { fprintf(stderr, "no DISPLAY\n"); return 1; }
 
     int screen = 0;
@@ -251,7 +258,7 @@ int main(void) {
     xcb_screen_t *scr = xcb_aux_get_screen(g_conn, screen);
     if (!scr) return 1;
 
-    // 假窗口當 client/focus window
+    // A dummy window acting as the client/focus window
     g_win = xcb_generate_id(g_conn);
     xcb_create_window(g_conn, XCB_COPY_FROM_PARENT, g_win, scr->root,
                       0, 0, 200, 100, 1, XCB_WINDOW_CLASS_INPUT_OUTPUT,
@@ -276,37 +283,38 @@ int main(void) {
     xcb_xim_set_use_utf8_string(g_im, true);
 
     if (!xcb_xim_open(g_im, NULL, true, NULL)) {
-        fprintf(stderr, "xcb_xim_open failed (server 'hukiime-xim' 在跑嗎？)\n");
+        fprintf(stderr, "xcb_xim_open failed (is the server 'hukiime-xim' running?)\n");
         return 1;
     }
 
-    // open 協定有三步 reply（OPEN_REPLY → ENCODING_NEGOTIATION_REPLY → QUERY_EXTENSION_REPLY），
-    // imdkit 的 open_state 要全部推進到 DONE 後 create_ic 才會放行（否則直接回 false）。
-    // 這些 reply 需經本端 pump + xcb_xim_filter_event 才推進。
-    // 所以這裡的 retry loop：先 pump，再試 create_ic；open 未完成時 create_ic 回 false，
-    // 不 break，pump 一輪後再試。
+    // The open protocol has three reply steps (OPEN_REPLY -> ENCODING_NEGOTIATION_REPLY
+    // -> QUERY_EXTENSION_REPLY); imdkit's open_state must be advanced all the way to
+    // DONE before create_ic is allowed through (otherwise it returns false directly).
+    // These replies are only advanced via the local pump + xcb_xim_filter_event.
+    // So this retry loop: pump first, then try create_ic; when the open is not complete
+    // create_ic returns false, do not break, pump a round and try again.
 
-    // 建 IC（同步等回呼）
+    // Create the IC (synchronously waits for the callback)
     uint32_t style = XCB_IM_PreeditPosition | XCB_IM_StatusNothing;
     xcb_point_t spot = {0, 0};
     xcb_xim_nested_list nested =
         xcb_xim_create_nested_list(g_im, XCB_XIM_XNSpotLocation, &spot, NULL);
     for (int i = 0; i < 50 && !g_ic; i++) {
-        // pump 一輪，讓 open 協定三步 reply + create_ic 的任何回傳推進 open_state / 觸發回呼
+        // pump a round, letting the open protocol's 3 replies + any create_ic replies advance open_state / fire callbacks
         { int pw=0; while (pw < 50) {
               xcb_generic_event_t *ev = xcb_poll_for_event(g_conn);
               if (ev) { (void)xcb_xim_filter_event(g_im, ev); free(ev); }
               usleep(2000); pw += 2;
           }}
-        // 試 create_ic。open_state != DONE 時 imdkit 會回 false；
-        // 傳回 true = 訊息已送，等 reply 在下面的 pump 迴圈裡處理。
+        // try create_ic. when open_state != DONE imdkit returns false;
+        // returning true = the message is sent, the reply is handled in the pump loop below.
         bool sent = xcb_xim_create_ic(g_im, on_ic_created, NULL, XCB_XIM_XNInputStyle, &style,
                               XCB_XIM_XNClientWindow, &g_win,
                               XCB_XIM_XNFocusWindow, &g_win,
                               XCB_XIM_XNPreeditAttributes, &nested, NULL);
         fprintf(stderr, "[client] create_ic try=%d sent=%d\n", i, (int)sent);
-        if (!sent) continue;      // open 還沒走完，pump 一輪再試（不 break）
-        // 已送出 → pump 等 CREATE_IC_REPLY（imdkit 會調 on_ic_created 設 g_ic）
+        if (!sent) continue;      // the open is not complete yet, pump a round and retry (do not break)
+        // sent -> pump and wait for CREATE_IC_REPLY (imdkit will call on_ic_created to set g_ic)
         { int pw=0; while (!g_ic && pw < 500) {
               xcb_generic_event_t *ev = xcb_poll_for_event(g_conn);
               if (ev) { (void)xcb_xim_filter_event(g_im, ev); free(ev); }
@@ -315,21 +323,21 @@ int main(void) {
         if (g_ic) break;
     }
     free(nested.data);
-    if (!g_ic) { fprintf(stderr, "create_ic 失敗（server 沒回應？查 server stderr）\n"); return 1; }
-    printf("IC 建立完成 id=%u\n", g_ic);
+    if (!g_ic) { fprintf(stderr, "create_ic failed (no server response? check the server stderr)\n"); return 1; }
+    printf("IC created, id=%u\n", g_ic);
 
     if (!xcb_xim_set_ic_focus(g_im, g_ic)) {
-        fprintf(stderr, "set_ic_focus 失敗\n"); return 1;
+        fprintf(stderr, "set_ic_focus failed\n"); return 1;
     }
-    // focus 是 request（非 FORWARD_EVENT），client 端 im->current 被占住；
-    // 先 pump 讓 SET_IC_FOCUS_REPLY 回流、client 端 queue 解鎖，forward 才送得出。
+    // focus is a request (not a FORWARD_EVENT); the client-side im->current is held;
+    // pump first so SET_IC_FOCUS_REPLY flows back and the client queue is released, before a forward can be sent.
     { bool ok=false; int w=0;
       while (!ok && w < 3000) {
           xcb_generic_event_t *ev = xcb_poll_for_event(g_conn);
           if (ev) { (void)xcb_xim_filter_event(g_im, ev); free(ev); }
           usleep(2000); w += 2;
       } }
-    printf("IC focus 設定完成\n\n");
+    printf("IC focus set\n\n");
 
     main_scenarios();
 

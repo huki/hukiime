@@ -56,7 +56,8 @@ fn do_add(cin: PathBuf, toml: Option<PathBuf>) -> anyhow::Result<()> {
         None => None,
     };
 
-    // 拒絕重複註冊同一張表：盲目重跑會覆蓋已安裝的 .cin/.toml，並追加重複的 engine 條目
+    // Reject re-registering the same table: a blind re-run would overwrite the installed
+    // .cin/.toml and append a duplicate engine entry
     let existing = load_engines()?.unwrap_or_default();
     if let Some(i) = existing.engine.iter().position(|e| e.cin == cin_dest) {
         anyhow::bail!(
@@ -113,8 +114,9 @@ fn cmd_remove(index: usize) -> anyhow::Result<()> {
     let removed = cfg.engine.remove(index);
     save_engines(&cfg)?;
 
-    // 清理 tables dir 中殘留的表格檔，但僅當沒有其他已註冊 engine 仍引用同一路徑時才刪；
-    // tables dir 之外的檔案（例如使用者的原始 .cin）絕不刪除
+    // Clean up leftover table files in the tables dir, but only when no other registered
+    // engine still references the same path; never delete files outside the tables dir
+    // (e.g. the user's original .cin)
     let tables_dir = sidecar::tables_dir()?;
     let still_used = |p: &Path| cfg.engine.iter().any(|e| e.cin.as_path() == p || e.toml.as_deref() == Some(p));
     for path in [Some(removed.cin.as_path()), removed.toml.as_deref()].into_iter().flatten() {

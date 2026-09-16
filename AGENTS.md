@@ -137,7 +137,7 @@ default_chinese = false
 1. **Extended mode**: `=` key enters extended mode (`selkeys` stay active as selectors)
 2. **Ambiguity**: candidates exist AND longer prefix exists → wait, Space confirms sequence
 3. **Implicit selection**: when candidate window open, pressing a root key auto-selects first candidate, that key starts next character
-4. **selkey/root conflict**: `'` is both selkey(index 1) and root key (號); a selkey that can form a valid longer entry **extends the buffer first** (extension wins, B4/B25 — gcin/xcin/PIME convention), it only selects a candidate when no extension exists
+4. **selkey/root conflict**: `'` is both a selkey (index 1) and a root key (Hao radical); a selkey that can form a valid longer entry **extends the buffer first** (extension wins, B4/B25 — gcin/xcin/PIME convention), it only selects a candidate when no extension exists
 
 ### ImeEngine State Machine
 
@@ -236,11 +236,11 @@ QT_IM_MODULE=hukiime <qt-app>
 
 # Install XIM server (X11 / XWayland / Wine apps)
 cd crates/xim-immodule
-make                                    # 編譯 im-hukiime-xim + test_xim_client
+make                                    # build im-hukiime-xim + test_xim_client
 sudo install -m 755 im-hukiime-xim /usr/local/bin/
-DISPLAY=:1 im-hukiime-xim &             # 起 XIM server（需 daemon 已跑）
-XMODIFIERS=@im=hukiime-xim <x11-app>    # 跑 X11 app
-DISPLAY=:1 ./test_xim_client            # 自動 E2E 測試（不需 xdotool）
+DISPLAY=:1 im-hukiime-xim &             # start the XIM server (requires the daemon running)
+XMODIFIERS=@im=hukiime-xim <x11-app>    # run an X11 app
+DISPLAY=:1 ./test_xim_client            # automated E2E test (no xdotool needed)
 
 # systemd (production)
 systemctl --user start hukiimed hukiime-wayland
@@ -307,19 +307,19 @@ hukiime-ctl remove 1
 - [x] Caps Lock fix (mods_locked in cur_mods for virtual keyboard)
 
 ### Completed ✓ (2026-09-12)
-- [x] XIM server adapter (X11/XWayland/Wine) — `crates/xim-immodule/` 全新並列 C + libxcb-imdkit adapter，零改 daemon/ime-core/既有 adapter
-  - [x] M1 PoC：XIM registration、IC lifecycle、event dispatch、commit "hi"、passthrough — E2E 驗證通過
-  - [x] `im-hukiime-xim.c` v2（590 行）：routing 對齊 GTK3 `filter_keypress`、B36 socket 協議（reply-marker + push/None-sentinel 批次邊界）、Shift tap NUL 哨兵、Ctrl+Space toggle、Ctrl/Alt combo passthrough、`show_candidates` 目前只 log（候選視窗待補）
-  - [x] Imdkit sync 協議完全確認：client 端對每一則 `SYNCHRONOUS` 訊息自動回 `sync_reply`（`clientprotocolhandler.c` 三處 auto-ack），`use_sync_mode=true`/`use_sync_event=false`，`client->sync` 只在 IM→client passthrough forward 時被設——無死鎖風險、pump X 事件即過
-  - [x] `test_xim_client.c`（程式化 E2E 測試 client，不需 xdotool/GUI）：5 個 scenario（S1 Ctrl+C→forward、S2 Shift tap→press forward+release NUL、S3 h→commit/preedit、S4 Ctrl+Space→consumed、S5 h→complementary path）；用 `imdkit` client 庫（`-lxcb-imdkit`）+ `xcb_create_nested_list` 建 IC + set_ic_focus；pump `xcb_poll_for_event`+`xcb_xim_filter_event` 讓 auto-ack 回流
-  - [x] Makefile 加 `test_xim_client` target + `all`（`make` 一次編出兩支 binary）
-  - [x] **E2E 實測通過**（2026-09-12）：S1 forward、S2 press forward+release consumed、S3 preedit 鳥、S4 consumed（daemon flushed composing buffer as Commit）、S5 commit h——两条路（ZH preedit / EN commit）都走通
-    - **client 端三坑**：(1) `xcb_xim_open` 是 async，open 協定三步 reply（OPEN → ENCODING → EXTENSION）要靠本端 pump `xcb_poll_for_event` + `xcb_xim_filter_event` 推進 imdkit 的 `open_state` 到 `XIM_OPEN_DONE`；create_ic retry loop 每次 pump 一輪再試、`sent==false` 不 break (2) `xcb_xim_create_ic` 的 reply callback **不可傳 NULL**（imdkit 收到 CREATE_IC_REPLY 時若 `callback.create_ic==NULL` 就不通知 client，`g_ic` 永遠不設） (3) daemon 在 `SetChineseMode` 時會把 composing buffer flush 成 `Commit`（server.rs:461-463）——S4 按 Ctrl+Space 前 S3 有 preedit 殘留，client 會收到 `R_COMMIT` 而非 `R_NONE`；S4 assertion 改接受 `R_COMMIT` 為合法
-  - [x] **CJK 亂碼修復**（2026-09-12）：XIM commit 走 byte-level 協定、`xcb_im_commit_string`（imdkit）不代轉碼；X11 client（xterm/Wine）預設 COMPOUND_TEXT，裸送 UTF-8 被當單字元解 → 中文全糊。修法：adapter 宣告 `{UTF8_STRING, COMPOUND_TEXT}`，收 `XCB_XIM_ENCODING_NEGOTIATION` 記 client 選的 encoding（`g_chosen_im_enc`），`wire_encode()` 送 commit/preedit 前依協商結果轉（UTF8 直送／CT 用 `xcb_utf8_to_compound_text`／XLC 失敗回退裸 UTF-8）；`main()` 加 `xcb_compound_text_init()`。GTK3/Qt6/Wayland 全程 straight UTF-8 無此 bug（XIM 路徑專屬）。xterm 實測 CJK 正常
-  - [x] **編輯鍵（BS/Space/Del/Tab）routing 調查**（2026-09-12）：回報「打中文字時按 BS/Space/Del/Tab 亂刪」→ 追 server log 證實這些鍵全 `forward()` 回 app（`composing=false`、字碼已 commit），非送進 daemon。這是正確行為：commit 之後即歸 app 端編輯（BS 退字／Space 插空格／Del 刪字／Tab 插 tab），hukiime 不介入。**次日結論**：使用者確認「app 正常編輯即可」（= forward 給 app 正確），見下條 E2E 驗證
-  - [x] **編輯鍵 idle forward E2E 驗證**（2026-09-13）：使用者結論「app 正常編輯即可」（forward 給 app 正確、不需退整字）。`test_xim_client.c` 加 `editing_key_scenarios()`：先按 ESC（daemon `key=='\x1b'` → `engine.reset()` → `Reset`，清 composing）再驗 BS(22)/Space(65)/Del(119)/Tab(23)，每鍵 assert press+release 各 1 筆 forward（共 2）；4 鍵全 2 forwards 通過。關鍵踩坑：BS press 曾在緊接 S5（留下 composing='h'）後測出「只 1 筆」——是**測試序**問題非 adapter bug：composing=true 時 BS 按設計進 daemon 清 composing，加 ESC reset 到 idle 後 4 鍵全正常。另加 `setvbuf(stdout,_IOLBF)` 修 stdout 全緩衝導致 stderr（forward 計數）跑到 stdout（scenario 標題）前面、輸出亂序
-  - [ ] 候選視窗（Wayland popup 風格，X11 app 顯示；`show_candidates` 目前只 log）
-  - 技術計畫：`docs/xim-impl-plan.md`（M1 function 對照表 + 風險 R1–R10）；決策：採 fcitx5 5.1.21 `src/frontend/xim/` 藍圖、**不用** gcin 私有 wire、XIM 端放棄 solo-shift（push 模型物理收不到）、只支援 Ctrl+Space
+- [x] XIM server adapter (X11/XWayland/Wine) — brand-new parallel C + libxcb-imdkit adapter in `crates/xim-immodule/`, zero changes to daemon/ime-core/existing adapters
+  - [x] M1 PoC: XIM registration, IC lifecycle, event dispatch, commit "hi", passthrough — E2E verified
+  - [x] `im-hukiime-xim.c` v2 (590 lines): routing aligned with GTK3 `filter_keypress`, B36 socket protocol (reply-marker + push/None-sentinel batch boundaries), Shift-tap NUL sentinel, Ctrl+Space toggle, Ctrl/Alt combo passthrough, `show_candidates` currently log-only (candidate window pending)
+  - [x] Imdkit sync protocol fully confirmed: the client side auto-acks every `SYNCHRONOUS` message with `sync_reply` (three auto-ack sites in `clientprotocolhandler.c`), `use_sync_mode=true`/`use_sync_event=false`, `client->sync` is only set during IM→client passthrough forward — no deadlock risk, pumping X events is enough
+  - [x] `test_xim_client.c` (programmatic E2E test client, no xdotool/GUI needed): 5 scenarios (S1 Ctrl+C→forward, S2 Shift tap→press forward+release NUL, S3 h→commit/preedit, S4 Ctrl+Space→consumed, S5 h→complementary path); uses the `imdkit` client library (`-lxcb-imdkit`) + `xcb_create_nested_list` to build the IC + set_ic_focus; pumps `xcb_poll_for_event`+`xcb_xim_filter_event` so the auto-ack flows back
+  - [x] Makefile gains a `test_xim_client` target + `all` (`make` builds both binaries at once)
+  - [x] **E2E passed in practice** (2026-09-12): S1 forward, S2 press forward+release consumed, S3 preedit, S4 consumed (daemon flushed the composing buffer as a Commit), S5 commit h — both paths (ZH preedit / EN commit) work
+    - **Three client-side gotchas**: (1) `xcb_xim_open` is async; the three reply steps of the open protocol (OPEN → ENCODING → EXTENSION) must be advanced via the local pump `xcb_poll_for_event` + `xcb_xim_filter_event` to push imdkit's `open_state` to `XIM_OPEN_DONE`; the create_ic retry loop pumps one round and retries, `sent==false` does NOT break. (2) The reply callback of `xcb_xim_create_ic` must NOT be NULL (when imdkit receives CREATE_IC_REPLY with `callback.create_ic==NULL` it does not notify the client, `g_ic` is never set). (3) The daemon flushes the composing buffer into a `Commit` on `SetChineseMode` (server.rs:461-463) — before S4's Ctrl+Space, S3 leaves a preedit residual, so the client receives `R_COMMIT` instead of `R_NONE`; the S4 assertion now accepts `R_COMMIT` as valid.
+  - [x] **CJK mojibake fix** (2026-09-12): XIM commit is a byte-level protocol; `xcb_im_commit_string` (imdkit) does not transcode. X11 clients (xterm/Wine) default to COMPOUND_TEXT, so raw UTF-8 is decoded as single-byte chars → all CJK garbled. Fix: the adapter advertises `{UTF8_STRING, COMPOUND_TEXT}`, records the client's chosen encoding from `XCB_XIM_ENCODING_NEGOTIATION` (`g_chosen_im_enc`), and `wire_encode()` converts before sending commit/preedit per the negotiated result (UTF8 sent as-is / CT via `xcb_utf8_to_compound_text` / XLC failure falls back to raw UTF-8); `main()` calls `xcb_compound_text_init()`. GTK3/Qt6/Wayland use straight UTF-8 throughout and have no such bug (XIM path only). Verified with xterm: CJK OK.
+  - [x] **Editing keys (BS/Space/Del/Tab) routing investigation** (2026-09-12): report "typing Chinese, then BS/Space/Del/Tab deletes randomly" → server log confirms all these keys are `forward()`ed back to the app (`composing=false`, the char is already committed), not sent to the daemon. This is correct behavior: after commit, editing is the app's job (BS backspace / Space insert space / Del delete char / Tab insert tab), hukiime does not intervene. **Next-day conclusion**: the user confirmed "the app editing normally is enough" (= forwarding to the app is correct), see the E2E verification below.
+  - [x] **Editing-key idle-forward E2E verification** (2026-09-13): user's conclusion "app editing normally is enough" (forward to the app is correct, no whole-char backspace needed). `test_xim_client.c` gains `editing_key_scenarios()`: press ESC first (daemon `key=='\x1b'` → `engine.reset()` → `Reset`, clears composing), then verify BS(22)/Space(65)/Del(119)/Tab(23), asserting press+release = 1 forward each (2 total) per key; all 4 keys pass with 2 forwards. Key gotcha: BS press once measured "only 1" when tested right after S5 (which leaves composing='h') — this is a **test-ordering** issue, not an adapter bug: with composing=true, BS by design goes to the daemon to clear composing; adding the ESC reset to idle makes all 4 keys normal. Also added `setvbuf(stdout,_IOLBF)` to fix fully-buffered stdout causing stderr (the forward count) to appear before stdout (scenario titles), garbling the output order.
+  - [ ] Candidate window (Wayland popup style, shown for X11 apps; `show_candidates` currently log-only)
+  - Technical plan: `docs/xim-impl-plan.md` (M1 function mapping + risks R1–R10); decisions: follow the fcitx5 5.1.21 `src/frontend/xim/` blueprint, **do not use** gcin's private wire, XIM side drops solo-shift (the push model physically cannot receive the release), only support Ctrl+Space
 
 ### Completed ✓ (2026-05-11)
 - [x] Android IME (InputMethodService, no daemon/socket)
@@ -457,10 +457,10 @@ hukiime-ctl remove 1
    - Tests: 2 unit tests in `hukiime-android` (cin overrides applied + engine commits; malformed chardef rejected); ime-core/workspace green; Kotlin compileDebugKotlin + buildRustLibs (3 ABI) green
 
 ### Completed ✓ (2026-09-01, 2)
-- [x] **B31**: Android 觸控鍵盤「1/2 符號頁」原本會自動把 `chinese_mode` 切成英文（`symAutoSwitchedToEn`），導致符號頁上的 `=`（Dayi 擴充鍵）被當成英文直接 commit，無法進入 engine 的 extend 邏輯
-  - Fix (Kotlin): `DayiKeyboardView.kt` 移除 `symAutoSwitchedToEn` 欄位 + KEY_SYM 的 mode-toggle 邏輯；改為純 `symPage = !symPage` 切換
-  - 效果：中文模式按 1/2 → 進符號頁且 `chinese_mode` 不變；符號頁按 `=` → 進 engine extend（候選 區 ′ ”…）；符號頁按 `!` `@` 等 shifted 符號 → 直接 commit（`shiftedSymbols` 路徑不變）
-  - 實體鍵盤不受影響（原本就正常）
+- [x] **B31**: Android touch keyboard "1/2 symbol page" previously auto-switched `chinese_mode` to English (`symAutoSwitchedToEn`), so the `=` on the symbol page (Dayi extend key) got treated as English and committed directly, never entering the engine's extend logic
+  - Fix (Kotlin): `DayiKeyboardView.kt` removed the `symAutoSwitchedToEn` field + the mode-toggle logic on KEY_SYM; changed to a pure `symPage = !symPage` toggle
+  - Effect: in Chinese mode, pressing 1/2 → enters the symbol page with `chinese_mode` unchanged; on the symbol page pressing `=` → enters engine extend (candidates 區 ′ "…); pressed `!` `@` etc. shifted symbols on the symbol page → commit directly (`shiftedSymbols` path unchanged)
+  - Physical keyboard unaffected (was already correct)
 
 ### Completed ✓ (2026-09-01)
 - [x] **B28**: `hukiimed` hot reload — editing `engines.toml` or any referenced `.cin`/`.toml` now live-reloads **without restarting the daemon**, replacing the old "restart required" Known Issue #3
@@ -489,71 +489,71 @@ hukiime-ctl remove 1
   - **Files**: `crates/hukiime-socket/src/server.rs` (new_empty, run_server, process_message guard); `crates/hukiime-cli/src/bin/hukiimed.rs` (main + early_bind); `crates/hukiime-tray/src/main.rs` (pre-registration query + disconnected_state); docs: this entry + `docs/STATUS.md` B37 row.
 
 ### Completed ✓ (2026-09-02, 2)
-- [x] **B35**: 中文模式被「tray 切」回來後打不出中文 — 三個根因疊加：
-  - **(a) 模式本是 per-client（B20 的舊設計）**：tray 是獨立連線，它 `SetChineseMode` 只翻自己那份 `ClientState.switching.chinese_mode`，**對正在打字的 adapter 連線根本沒作用**。「tray 切回中文」從頭就不是跨 client 的。
-  - **(b) 雙送（daemon）**：模式共享化後，`set_chinese_mode()` 在 watch 上 publish 一次、`process_message` 的 responses 又帶一份 `ModeChanged`，同一 flip 送兩次 `[ModeChanged, None]`。客戶端 `send()` 一律「讀到第一個 None 就 break」→ 第一份當回應、第二份滯留在 socket buffer → 下一封 `send()` 讀到上一封的殘留 → **永久 off-by-one 協議錯位**（之後每封請求都錯位一格）。
-  - **(c) 跨 client push 沒人讀（adapter）**：daemon 往 adapter 那條長連線主動推 `[ModeChanged, None]`；但主迴圈的 `libc::poll` 只 watch Wayland `connection_fd`、**不看 daemon socket fd** → push 堆在 unread 區 → `state.chinese_mode` 永不更新、鍵全走 vk（英文）。
-  - **設計變更**：zh/en 模式改為**全域共享**（單 IME 狀態，fcitx/ibus 慣例；與 tray 的「一個 IME 一個模式」語意一致）——`ServerState.chinese_mode: AtomicBool` + `mode_tx: watch::Sender<bool>`（`set_chinese_mode()` 僅在實際翻轉時 publish，B10 no-op 不發）+ `subscribe_mode()`。這**反轉**了 B20 的 per-client mode（B20 調查段的「out of scope：per-client chinese_mode global sync」已於此實現）；buffer/候選/分頁/引擎 index 仍 per-client。
-  - Fix (daemon, `hukiime-socket/src/server.rs`): `SwitchingManager` 結構體移除 → `switching.rs` 改純函數 `detect_switch(msg, config, current) -> Option<bool>`（`ClientState` 不再持 `switching` 欄位）；`handle_client` 改 `tokio::select! { biased; _ = mode_rx.changed() => push [ModeChanged]; line = timeout(RELOAD_POLL, next_line) => ... }`，讓「其他 client 的 flip」能主動推給本連線；line-read 分支在 `process_message` 前後記 `prev_mode`/`carried_mode`（在 `send_batch` 移位前算），`send_batch` 後若「共享模式被翻轉 **且** 本封已帶 `ModeChanged`」→ `mode_rx.borrow_and_update()` 吃掉那次觸發（**否則** select! 那支會再送第二份 → 根因 (b)）。`Deactivate-FW` 靠的就是這條 push（responses 只有 `Reset`），故**不能**見翻轉就盲吃。
-  - Fix (adapter, `hukiime-wayland/src/lib.rs`): `SocketClient::reader_fd()`（fd for poll）/ `read_until_sentinel()`（讀剛好一個 `None`-terminated batch，從 `send` 抽出）/ `drain_pushes()`（`poll(fd,0)` 門控＋讀完整 batch，空 batch → break 防 POLLHUP 空轉）；`ImeState::apply_response()` 抽出回應 match（`ModeChanged` 去重 `chinese != self.chinese_mode`）；主迴圈改同時 poll `[Wayland fd, daemon socket fd]`（無 socket 時 fd=-1，POSIX poll 忽略之），sock POLLIN → `drain_pushes`＋`apply_response`（**第二次 dispatch 前**，狀態先更新再處理 pending Wayland 事件）。
-  - 協議不變式：每 batch 以 `{"type":"none"}\n` 結尾、`read_until_sentinel` 讀剛好一份 → (b)(c) 都守同一不變式。
-  - 測試：`switching.rs` 4 個改寫為 `detect_switch` 純函數；`b20_mode_is_per_client` **翻轉**為 `b20_mode_is_shared`（b 切中文 → a 也變，反之亦然——單 IME 語意）；`reload_preserves_mode_and_commits_leftover_buffer` 改用 shared。ime-core 26 / switching 4 / sidecar 2 / tray 1 / cli 全綠
-  - 驗證：workspace `cargo build` + `cargo test` 全綠；release 構建＋安裝＋重啟 service 後實測 OK（tray 翻模式 → 打字端即時切、無 desync）
-  - 副作用：GTK3 / Qt6 adapter 也用「讀到第一個 None 就斷批」的 `send()`，所以 (b) 的雙送對它們**潛在地**也是風險（同一長連線、同一 flip 雙送 batch → 下一次 `send()` 讀到的第一行其實是上次的 push，不是本封回應）；GTK3 因 focus_out 即斷 socket（殘留批被丟）、Qt6 的長連線在實際使用中翻模式通常由自身觸發，風險較低但非免疫。本 fix 在 daemon 端修 (b) 一併消除三份 adapter 的隱患；(c) 的「收不到跨 client push」症狀只在 Wayland adapter 可感（GTK3/Qt6 靠自身 request-response 拿 ModeChanged）
+- [x] **B35**: After the tray flipped the mode back to Chinese, input stopped working — three root causes stacked:
+  - **(a) mode was per-client originally (B20's old design)**: the tray is an independent connection; its `SetChineseMode` only flips its own `ClientState.switching.chinese_mode`, **having no effect on the adapter connection that is actually typing**. "tray switches back to Chinese" was never cross-client to begin with.
+  - **(b) double-send (daemon)**: after making mode shared, `set_chinese_mode()` publishes on the watch once, and `process_message`'s responses carry another `ModeChanged`, so the same flip is sent twice as `[ModeChanged, None]`. The client `send()` always "reads until the first None then breaks" → the first copy is treated as the reply, the second stays lingering in the socket buffer → the next `send()` reads the previous one's residue → **permanent off-by-one protocol desync** (every subsequent request is off by one slot).
+  - **(c) cross-client pushes go unread (adapter)**: the daemon actively pushes `[ModeChanged, None]` onto the adapter's long-lived connection; but the main loop's `libc::poll` only watches the Wayland `connection_fd`, **not the daemon socket fd** → pushes pile up in the unread region → `state.chinese_mode` never updates, all keys go vk (English).
+  - **Design change**: zh/en mode becomes **globally shared** (single IME state, fcitx/ibus convention; consistent with the tray's "one IME, one mode" semantics) — `ServerState.chinese_mode: AtomicBool` + `mode_tx: watch::Sender<bool>` (`set_chinese_mode()` publishes only on an actual flip, B10 no-op does not send) + `subscribe_mode()`. This **reverses** B20's per-client mode (B20's investigation section "out of scope: per-client chinese_mode global sync" is implemented here); buffer/candidates/pagination/engine index remain per-client.
+  - Fix (daemon, `hukiime-socket/src/server.rs`): `SwitchingManager` struct removed → `switching.rs` changed to the pure function `detect_switch(msg, config, current) -> Option<bool>` (`ClientState` no longer holds a `switching` field); `handle_client` changed to `tokio::select! { biased; _ = mode_rx.changed() => push [ModeChanged]; line = timeout(RELOAD_POLL, next_line) => ... }` so "another client's flip" can be proactively pushed to this connection; the line-read branch records `prev_mode`/`carried_mode` before/after `process_message` (computed before `send_batch` shifts), and after `send_batch`, if "shared mode was flipped **and** this batch already carried a `ModeChanged`" → `mode_rx.borrow_and_update()` eats that trigger (**otherwise** the select! arm would send a second copy → root cause (b)). `Deactivate-FW` relies on exactly this push (its responses carry only `Reset`), so it **must not** blindly eat on every flip.
+  - Fix (adapter, `hukiime-wayland/src/lib.rs`): `SocketClient::reader_fd()` (fd for poll) / `read_until_sentinel()` (reads exactly one `None`-terminated batch, extracted from `send`) / `drain_pushes()` (`poll(fd,0)` gate + reads a complete batch, empty batch → break to avoid POLLHUP spin); `ImeState::apply_response()` extracts the response match (`ModeChanged` dedup `chinese != self.chinese_mode`); the main loop now polls `[Wayland fd, daemon socket fd]` simultaneously (when there is no socket, fd=-1, POSIX poll ignores it), sock POLLIN → `drain_pushes` + `apply_response` (**before the second dispatch**, state updated before pending Wayland events are processed).
+  - Protocol invariant: every batch ends with `{"type":"none"}\n`, `read_until_sentinel` reads exactly one batch → (b)(c) both uphold this same invariant.
+  - Tests: `switching.rs`'s 4 tests rewritten as pure `detect_switch` functions; `b20_mode_is_per_client` **flipped** to `b20_mode_is_shared` (b switches to Chinese → a also changes, and vice versa — single IME semantics); `reload_preserves_mode_and_commits_leftover_buffer` re-uses shared. ime-core 26 / switching 4 / sidecar 2 / tray 1 / cli all green
+  - Verified: workspace `cargo build` + `cargo test` all green; after release build + install + service restart, live testing OK (tray flips mode → the typing side switches instantly, no desync)
+  - Side effect: the GTK3 / Qt6 adapters also use a `send()` that "reads until the first None to end the batch", so (b)'s double-send is **potentially** a risk for them too (same long-lived connection, same flip double-sending a batch → the first line the next `send()` reads is actually the previous push, not this reply); GTK3 closes the socket on focus_out (residual batch discarded), Qt6's long-lived connection in practice usually has the flip self-triggered, so the risk is lower but not immune. This fix repairs (b) on the daemon side, eliminating the latent issue in all three adapters at once; the (c) symptom "cross-client push goes unread" is only observable on the Wayland adapter (GTK3/Qt6 get ModeChanged via their own request-response)
 
 ### Completed ✓ (2026-09-02, 3)
-- [x] **B36**: 每按一鍵回應都「遲一鍵」（push queue 在 reply 前面被誤當作 reply，永久 off-by-one 協議錯位）— 這是 B35 副作用段提到的根因 (b) 的**正式解法**。B35 在 daemon 端把雙送壓掉、緩解了症狀，但「push batch 跟 reply batch 長得一模一樣（都是 `[..., none]`）」這個結構性問題還在 —— 任何主動 push（tray 翻 shared mode、hot reload、Deactivate-FW）只要恰好排在某 client 的 reply 前面被它讀到，就會被當成該 client 的回應、真正的 reply 變成下一封的殘留 → 每封都錯位一格。
-  - **設計變更**：協議層引入 **reply marker**（協議級、結構化區分 push / reply，取代「靠第一行內容猜」的脆弱慣例）——`ServerMessage` 新增 `Reply` unit variant（序列化為 `{"type":"reply"}`）。每份 server→client 傳輸都是 **batch**（結尾 `{"type":"none"}` sentinel）：
-    - **Reply batch**（某 request 的回應）：首行 `{"type":"reply"}` → payload → `none`
-    - **Push batch**（server 主動）：無 `reply` 首行，首行 payload → `none`
-    - Client 一律「讀整 batch」，遇到 push（無 marker）先 apply、**繼續等**，直到讀到 reply（首行 marker）才停。push 永遠不可能被誤認為 reply。
-  - Fix (daemon `hukiime-socket/src/server.rs`): `send_batch(writer, msgs, is_reply)` —— `is_reply=true` 時先寫 `{"type":"reply"}`、payload 濾掉 `None`/`Reply`、結尾 `{"type":"none"}`。4 個 call site 分類：reload push→`false`、mode push→`false`、parse-error→`true`、正常 reply→`true`。
-  - Fix (adapter Wayland `hukiime-wayland/src/lib.rs`): `read_line`/`read_first_line`/`read_body`/`read_batch`/`read_reply`（`send()` 改調 `read_reply()`，loop 直到 `Reply`-led batch）；`drain_pushes()` 改走 `read_batch`（push 第一行必為 payload）；`apply_response` match 加 `Reply` 分支。
-  - Fix (GTK3 `gtk-immodule/im-hukiime.c`): 新增 `read_and_apply_reply()` —— batch-aware，首行判 `reply`，push apply、reply 才 stop；`send_message` 讀取段改成呼叫它。
-  - Fix (Qt6 `qt-immodule/hukiime_input_context.cpp`): `readOneBatch(bool *is_reply)` —— `is_reply` 依**首行**（非首個 recv chunk；避免 marker 被拆兩段 recv 時誤分類）判斷；`sendMessage` loop `readOneBatch` 直到 reply 或 EOF（guard 8）；移除 dead `socketHasData()`（舊 drain-until-empty 不夠：`socketHasData()` 在 reply 尚未入 buffer 時回 false → 下一鍵讀到上一鍵殘留，仍是同一 off-by-1；改 marker「block 直到 reply」才根治）。
-  - `hukiime-tray` / `hukiime-test` 驗證相容、無需改（`Reply` 能正常 deserial、不觸 `None` break）。
-  - 測試：`hukiime-socket` 2 個 wire-format test（`reply_batch_wires_as_reply_marker_first` + `push_batch_wires_without_reply_marker`，用 `tokio::io::duplex` 連對 socket 對，byte-level 斷言 marker/payload/sentinel 順序）。
-  - 驗證：workspace `cargo build` + `cargo test` 全綠（hukiime-socket 10 tests）；`gcc -Wall -Wextra`（GTK3）+ `cmake --build`（Qt6）無警告；clippy 無新警告。需 `make && sudo install`（GTK3）+ Qt6 .so 重新安裝 + 重啟 service 後實測。
-  - 文件：AGENTS.md「Batch wire format」+ `ServerMessage::Reply`；`docs/STATUS.md` B36 行。
+- [x] **B36**: Every key press's reply was "one key late" (the push queue ahead of the reply was mistaken for the reply, causing a permanent off-by-one protocol shift) — this is the **formal solution** to root cause (b) mentioned in B35's side-effect section. B35 suppressed the double-send on the daemon side and mitigated the symptom, but the structural problem "push batch and reply batch look identical (both `[..., none]`)" remained — any active push (tray flipping shared mode, hot reload, Deactivate-FW) that happened to be read right before a client's reply would be taken as that client's response, and the real reply became the next request's residue → every request shifted by one slot.
+  - **Design change**: the protocol layer introduces a **reply marker** (protocol-level, structured distinction of push / reply, replacing the fragile convention of "guessing from the first line's content") — `ServerMessage` gains a `Reply` unit variant (serialized as `{"type":"reply"}`). Every server→client transmission is a **batch** (ending in a `{"type":"none"}` sentinel):
+    - **Reply batch** (response to a request): first line `{"type":"reply"}` → payload → `none`
+    - **Push batch** (server-initiated): no `reply` first line, first line is payload → `none`
+    - Clients always "read a whole batch"; on a push (no marker) they apply it and **keep waiting**, stopping only when a reply is read (first line has the marker). A push can never be mistaken as a reply.
+  - Fix (daemon `hukiime-socket/src/server.rs`): `send_batch(writer, msgs, is_reply)` — when `is_reply=true` it writes `{"type":"reply"}` first, filters `None`/`Reply` out of the payload, and ends with `{"type":"none"}`. The 4 call sites are classified: reload push→`false`, mode push→`false`, parse-error→`true`, normal reply→`true`.
+  - Fix (adapter Wayland `hukiime-wayland/src/lib.rs`): `read_line`/`read_first_line`/`read_body`/`read_batch`/`read_reply` (`send()` now calls `read_reply()`, looping until a `Reply`-led batch); `drain_pushes()` switches to `read_batch` (a push's first line is always payload); `apply_response` match gains a `Reply` arm.
+  - Fix (GTK3 `gtk-immodule/im-hukiime.c`): new `read_and_apply_reply()` — batch-aware, checks the first line for `reply`, applies pushes and stops only on a reply; `send_message`'s read section now calls it.
+  - Fix (Qt6 `qt-immodule/hukiime_input_context.cpp`): `readOneBatch(bool *is_reply)` — `is_reply` is classified from the **first complete line** (not the first recv chunk; avoids misclassification when the marker is split across two recvs); `sendMessage` loops `readOneBatch` until reply or EOF (guard 8); removed dead `socketHasData()` (the old drain-until-empty was insufficient: `socketHasData()` returns false when the reply has not yet entered the buffer → the next key reads the previous key's residue, still the same off-by-1; switching to a marker "blocking until reply" fixes it at the root).
+  - `hukiime-tray` / `hukiime-test` verified compatible, no changes needed (`Reply` deserializes fine, doesn't trip the `None` break).
+  - Tests: 2 wire-format tests in `hukiime-socket` (`reply_batch_wires_as_reply_marker_first` + `push_batch_wires_without_reply_marker`, using `tokio::io::duplex` socket pairs, byte-level assertions on marker/payload/sentinel order).
+  - Verified: workspace `cargo build` + `cargo test` all green (hukiime-socket 10 tests); `gcc -Wall -Wextra` (GTK3) + `cmake --build` (Qt6) with no warnings; no new clippy warnings. Requires `make && sudo install` (GTK3) + Qt6 .so reinstall + service restart, then live testing.
+  - Docs: AGENTS.md "Batch wire format" + `ServerMessage::Reply`; `docs/STATUS.md` B36 row.
 
 ### Completed ✓ (2026-09-02)
-- [x] **B34**: GTK3 候選視窗 — 單行 `GtkLabel`（10 候選擠一行）→ **直向候選列表**，與 Qt6 (B33) / Wayland 對齊
-  - `im-hukiime.c`：全局改 `g_candidate_list`（`GtkBox` vertical）；`candidate_window_add_row()` 每候選一列「selkey 標籤 + 候選字」（`space_is_index0` 時首槽 ␣）；`candidate_window_show(cands[], n, selkeys, space_is_index0, cursor…)` 每次 clear+重建
-  - `handle_response` 的 `show_candidates` 改為收集 raw 候選 `gchar **[10]`（標籤邏輯移到 view 端），不再拼成單行字串
-  - `set_cursor_location` 抽出共用 `candidate_window_position()`——定位算式原本重覆在 show + set_cursor_location 兩處（各一組 monitor_geo + clamp + move），現統一
-  - 游標定位、monitor clamp、越界翻上維持原樣（GTK3 原本就跟隨游標，本次只改版面為直列表）
-  - 驗證：`gcc -Wall -Wextra` 編譯無警告；`cargo build` + `cargo test`（9+1+2+7+26+2）全綠；需 `make && sudo install` + immodules cache 更新後實測
+- [x] **B34**: GTK3 candidate window — single-row `GtkLabel` (10 candidates crammed into one line) → **vertical candidate list**, aligned with Qt6 (B33) / Wayland
+  - `im-hukiime.c`: global changed to `g_candidate_list` (`GtkBox` vertical); `candidate_window_add_row()` gives each candidate a row of "selkey label + candidate text" (slot 0 = ␣ when `space_is_index0`); `candidate_window_show(cands[], n, selkeys, space_is_index0, cursor…)` clears and rebuilds on every call
+  - `handle_response`'s `show_candidates` now collects raw candidates `gchar **[10]` (label logic moved to the view side) instead of concatenating a single-row string
+  - `set_cursor_location` extracts a shared `candidate_window_position()` — the positioning math was previously duplicated in show + set_cursor_location (each with its own monitor_geo + clamp + move); now unified
+  - Cursor tracking, monitor clamp, and flip-above-on-overflow unchanged (GTK3 already followed the cursor; only the layout changed to a vertical list this time)
+  - Verified: `gcc -Wall -Wextra` compiles clean; `cargo build` + `cargo test` (9+1+2+7+26+2) all green; requires `make && sudo install` + immodules cache update before live testing
 
 ### Completed ✓ (2026-09-01, 5)
-- [x] **B33**: Qt6 候選視窗 — 單行 QLabel 固定螢幕下方中央 → **直向候選列表 + 跟隨游標定位**
-  - `showCandidates(const QStringList &candidates)` — 每候選一列 `QFrame`（selkey 標籤 + 候選字）；slot 顯示仍遵守 `space_is_index0`（slot 0 = ␣）；深底淺字、圓角、`Qt::Popup`
-  - 跟隨游標：`cursorAnchorGlobal()` 呼叫 `QWidget::inputMethodQuery(Qt::ImCursorRectangle)`（public virtual，`QLineEdit`/`QTextEdit` 等均覆寫回傳真實游標矩形、widget 座標系）後 `mapToGlobal`；無 widget 時 fallback 主螢幕中央下方；視窗優先在游標下方、越界翻上、clamp 到 `availableGeometry`
-  - 踩坑：初版用 `mapToGlobal(0, height)` 錨在 widget 左下角 → 候選永遠落在**行首**而不跟游標（Wayland 路徑正常，因 compositor 用 `set_cursor_rectangle` 定位）；改 `inputMethodQuery` 後修正
-  - `handleResponse` 的 show_candidates 解析改為收集 raw 候選 `QStringList`（標籤邏輯移到 view 端）；視窗每次更新重建 layout
-  - 驗證：`cmake --build build` 綠；`QT_IM_MODULE=hukiime QT_PLUGIN_PATH=<dir>/platforminputcontexts 結構` + 最小 Qt6 線編輯 app 實測直向列表 + 游標定位正確（qterminal 同路徑）
-  - Pitfall（實測踩過）：`QT_PLUGIN_PATH` 要指到「包含 `platforminputcontexts/` 子目錄」的上層目錄（Qt plugin 搜尋路徑是 `QT_PLUGIN_PATH + /platforminputcontexts/`），直接指平鋪目錄會**靜默**落回系統目錄的舊 .so
+- [x] **B33**: Qt6 candidate window — single-row QLabel fixed at screen bottom-center → **vertical candidate list + cursor-following position**
+  - `showCandidates(const QStringList &candidates)` — one `QFrame` row per candidate (selkey label + candidate text); slot display still obeys `space_is_index0` (slot 0 = ␣); dark background light text, rounded corners, `Qt::Popup`
+  - Cursor-following: `cursorAnchorGlobal()` calls `QWidget::inputMethodQuery(Qt::ImCursorRectangle)` (public virtual; `QLineEdit`/`QTextEdit` etc. all override it to return the real cursor rect in widget coordinates) then `mapToGlobal`; with no widget, falls back to below the main screen center; the window prefers below the cursor, flips above on overflow, and clamps to `availableGeometry`
+  - Gotcha: the first version anchored at the widget's bottom-left via `mapToGlobal(0, height)` → candidates always landed at the **line start** instead of following the cursor (the Wayland path was fine, because the compositor positions via `set_cursor_rectangle`); fixed after switching to `inputMethodQuery`
+  - `handleResponse`'s show_candidates parsing now collects raw candidates `QStringList` (label logic moved to the view side); the window rebuilds its layout on every update
+  - Verified: `cmake --build build` green; `QT_IM_MODULE=hukiime QT_PLUGIN_PATH=<dir>/platforminputcontexts` structure + a minimal Qt6 line-edit app shows the vertical list + cursor positioning correctly (qterminal on the same path)
+  - Pitfall (hit in practice): `QT_PLUGIN_PATH` must point to the **parent** directory containing the `platforminputcontexts/` subdir (Qt's search path is `QT_PLUGIN_PATH + /platforminputcontexts/`); pointing directly at a flat dir **silently** falls back to the stale .so in the system directory
 
 ### Completed ✓ (2026-09-01, 3)
-- [x] **B32**: Qt6 實體鍵盤 Shift 偵測 — 修正兩件事：(1) Known Issue #5「聚焦後第一次 Shift 不切 mode」；(2) combo 誤觸發（按住 Shift 連按字母再放開，release 被誤判成「單獨 Shift」而多切一次 mode）
-  - Root cause (1): 原邏輯依賴 Shift **release** 事件抵達才送 NUL sentinel；Qt 聚焦後第一下 Shift 的 release 事件常不到達（或 `m_shift_pending` 未在 press 時正確設定），故 toggle 失效，需先按任意鍵初始化 IM 才恢復
-  - Root cause (2): combo（Shift+A×N）途中只清 `m_shift_armed` 但 `m_tap_pending` 未重置，Shift release 時條件仍成立 → 誤送 sentinel
-  - Fix (crate `qt-immodule`，純 C++，不動 daemon/engine): `HukiimeInputContext` 引入 `QTimer *m_shift_timer`（350ms single-shot）+ 兩 flag：`m_tap_pending`（Shift 已 press、等待 release）與 `m_sent_after_arm`（arm 後有任何非 Shift 鍵 press 過）
-    - **Press**：`m_tap_pending=true`、`m_sent_after_arm=false`、`timer.start(350)`
-    - **任一非 Shift 鍵 press**（且尚在 `m_tap_pending`）：`m_sent_after_arm=true`、`timer.stop()` → 判為 combo，之後 release 不送
-    - **Release**：一律清 `m_tap_pending`；僅當 `!m_sent_after_arm`（真·單獨 tap）才 `send_shift_sentinel()`
-    - **Timer 到期**（release 沒到、且從未按過其他鍵）：fallback 送出 — 解決「第一下 Shift release 被丟」的 Known Issue #5
-    - 冪等保證：release 路徑與 timer 路徑共用 `m_tap_pending` 守門，不會雙送
-  - 行為：單獨 tap Shift = 切 mode；Shift+A×N = 打出 A×N 且**不**切 mode；Ctrl/Alt+Shift = combo 不 toggle
-  - Verified: `cmake --build build` 編譯綠；`grep -c` 確認新診斷字樣進入 .so；實測（qterminal，`QT_PLUGIN_PATH` 指向自建 .so）：`shift press (arm)` → `shift sentinel sent (mode toggle)`（單獨 tap 正常切），combo 路徑 `shift combo detected, cancel sentinel` + `shift combo release, no toggle`（不再誤切）；Rust workspace build + `cargo test` 47 tests 全綠
-  - Note: 診斷用 `qDebug`（`[hukiime] shift …`）暫留於生產路徑，正式上線前可移除
+- [x] **B32**: Qt6 physical-keyboard Shift detection — fixed two things: (1) Known Issue #5 "first Shift after focus doesn't toggle mode"; (2) combo false-trigger (holding Shift, mashing letters, then releasing — the release was misjudged as a "lone Shift" and toggled mode once more)
+  - Root cause (1): the old logic relied on the Shift **release** event arriving to send the NUL sentinel; in Qt the first Shift release after focus often never arrives (or `m_shift_pending` was not set correctly on press), so the toggle failed and any other key had to be pressed first to init the IM
+  - Root cause (2): mid-combo (Shift+A×N) only `m_shift_armed` was cleared but `m_tap_pending` was not reset, so on Shift release the condition still held → a false sentinel was sent
+  - Fix (crate `qt-immodule`, pure C++, no daemon/engine changes): `HukiimeInputContext` introduces a `QTimer *m_shift_timer` (350 ms single-shot) + two flags: `m_tap_pending` (Shift pressed, awaiting release) and `m_sent_after_arm` (any non-Shift key was pressed after arming)
+    - **Press**: `m_tap_pending=true`, `m_sent_after_arm=false`, `timer.start(350)`
+    - **Any non-Shift key press** (while `m_tap_pending`): `m_sent_after_arm=true`, `timer.stop()` → classified as a combo, no sentinel on the later release
+    - **Release**: always clears `m_tap_pending`; sends `send_shift_sentinel()` only when `!m_sent_after_arm` (a genuine lone tap)
+    - **Timer expiry** (release never arrived and no other key was ever pressed): fallback send — resolves Known Issue #5 (first Shift release dropped)
+    - Idempotency: the release path and the timer path share the `m_tap_pending` gate, so no double-send
+  - Behavior: lone Shift tap = toggle mode; Shift+A×N = types A×N and does **not** toggle; Ctrl/Alt+Shift = combo, no toggle
+  - Verified: `cmake --build build` compiles green; `grep -c` confirms the new diagnostic strings are in the .so; live test (qterminal with `QT_PLUGIN_PATH` pointing at the self-built .so): `shift press (arm)` → `shift sentinel sent (mode toggle)` (lone tap toggles correctly), the combo path logs `shift combo detected, cancel sentinel` + `shift combo release, no toggle` (no false toggle anymore); Rust workspace build + `cargo test` 47 tests green
+  - Note: the diagnostic `qDebug` (`[hukiime] shift …`) is kept in the production path for now; can be removed before release
 
-### Pending Fixes (B 編號與 docs/STATUS.md 一致)
+### Pending Fixes (B numbers consistent with docs/STATUS.md)
 
 **High priority:**
 - [x] **B1**: `server.rs` references `crate::PORT` but it was **not defined anywhere** — Windows build of `hukiime-socket` fails. Fixed: `pub const PORT: u16 = 51423;` in `hukiime-socket/src/lib.rs`
 - [x] **B2**: `Deactivate`/`Activate`/mode-switch paths in `server.rs` never clear `all_candidates`/`candidate_page` (only `NextEngine` did) → paginating to page 2, losing + regaining focus, pressing selkey commits **stale candidates**. Fixed: `ServerState::reset_composition()` called on all three paths
 - [x] **B3**: page>0 selkey out-of-range fell through to engine, whose `candidates` is the full list → commits wrong (page 0) candidate. Fixed: daemon returns `None` and swallows
-- [x] **B4**: Composing state swallowed selkey unconditionally (`handle_composing`) — broke Dayi's `'` (selkey AND root 號) when prefix has no candidates yet but a longer prefix exists. Fixed: `is_valid_prefix` extension check before swallowing (reactivated `TrieNode::is_valid_prefix`); 16 ime-core tests pass
+- [x] **B4**: Composing state swallowed selkey unconditionally (`handle_composing`) — broke Dayi's `'` (selkey AND root, Hao radical) when prefix has no candidates yet but a longer prefix exists. Fixed: `is_valid_prefix` extension check before swallowing (reactivated `TrieNode::is_valid_prefix`); 16 ime-core tests pass
 - [x] **B5**: **Qt6 inconsistency**: Ctrl+Space now sends `SetChineseMode` (was Shift-tap NUL sentinel); `handleResponse` has `mode_changed` branch; candidate display respects `space_is_index0`
 - [x] **B6**: **Wayland adapter socket reconnect**: `SocketClient::reconnect()` on write failure (retry once, GTK3/Qt6 parity); pending loop lazily reconnects when socket is None; next `Activate` resyncs Config
 
@@ -638,13 +638,13 @@ Key code locations:
 ### Medium Term
 - [ ] xkbcommon integration (currently hardcoded US keyboard layout)
 - [x] GTK3 candidate window: vertical list matching Qt6 (B33) / Wayland (B34, 2026-09-02)
-- [~] XIM server support (for Wine/XWayland apps) — `crates/xim-immodule/` adapter **M1 E2E 實測通過**（test_xim_client 5 scenario 全綠：zh preedit / en commit 兩路都通）；**CJK 亂碼已修**（encoding 協商 CT/UTF8，`wire_encode()`）+ xterm 實測中文正常；**編輯鍵 idle forward 已驗證**（2026-09-13）：commit 後 BS/Space/Del/Tab forward 回 app 為正確行為（見 XIM-specific notes #10/#11），使用者確認「app 正常編輯即可」，`editing_key_scenarios()` E2E 4 鍵全 2 forwards 通過；候選視窗待補（技術計畫見 `docs/xim-impl-plan.md`）；Wine 端待實測
+- [~] XIM server support (for Wine/XWayland apps) — `crates/xim-immodule/` adapter **M1 E2E verified** (test_xim_client 5 scenarios all green: both zh preedit / en commit paths work); **CJK mojibake fixed** (encoding negotiation CT/UTF8, `wire_encode()`) + xterm CJK verified; **editing-key idle forward verified** (2026-09-13): after commit, forwarding BS/Space/Del/Tab back to the app is correct behavior (see XIM-specific notes #10/#11), user confirmed "the app editing normally is enough", `editing_key_scenarios()` E2E 4 keys all pass with 2 forwards; candidate window pending (technical plan in `docs/xim-impl-plan.md`); Wine side pending live test
 - [x] Android: handle .cin/.toml reload without restarting IME (2026-08-31)
 - [x] hukiimed: hot reload on .cin/.toml/engines.toml change without restarting daemon (B28, 2026-09-01)
-- [ ] 繁轉簡輸出模式 (Traditional→Simplified conversion on commit; char lookup table from OpenCC dict; toggle in UI; shared in ime-core)
+- [ ] Traditional→Simplified output mode (conversion on commit; char lookup table from OpenCC dict; toggle in UI; shared in ime-core)
 
 ### Long Term
-- [ ] Chewing (注音) integration (`ChewingEngine: ImeEngine`)
+- [ ] Chewing (Bopomofo) integration (`ChewingEngine: ImeEngine`)
 - [ ] Windows TSF adapter (skeleton done in `windows-dev`; need preedit + candidate window + testing on VM)
 - [ ] macOS IMKit adapter
 - [ ] iOS keyboard extension
@@ -660,7 +660,7 @@ Key code locations:
    `stop && sleep 2 && start` instead of `restart`.
    `ExecStopPost=/bin/sleep 0.5` in service file helps but doesn't fully prevent it.
 3. ~~**Multi-engine reload**: adding/removing engines via `hukiime-ctl` requires restarting hukiimed.~~ — **RESOLVED (B28, 2026-09-01)**: `hukiimed` polls the config files and calls `ServerState::install()` on change, so `.cin`/`.toml`/`engines.toml` edits now hot-reload live (see Completed 2026-09-01).
-4. **Wine/XWayland**: XIM adapter `im-hukiime-xim` 已編譯完成（`crates/xim-immodule/`），E2E 實測通過——`test_xim_client` 5 scenario 全綠（zh preedit / en commit 兩路都通）；候選視窗尚未實現；Wine 端待實測
+4. **Wine/XWayland**: XIM adapter `im-hukiime-xim` compiled and done (`crates/xim-immodule/`), E2E verified — `test_xim_client` 5 scenarios all green (both zh preedit / en commit paths work); candidate window not yet implemented; Wine side pending live test
 5. ~~**Qt6 first Shift**: first Shift after focusing may not trigger mode switch.~~ — **RESOLVED (B32, 2026-09-01)**: Qt6 module now uses a 350 ms `QTimer` tap-detection fallback so a lone Shift toggles mode even if the *release* event is dropped by Qt after focus; a Shift+letter combo (letter pressed before release) correctly does **not** toggle (see Completed 2026-09-01, 3).
 
 ---
@@ -730,17 +730,17 @@ Key code locations:
 
 ### XIM-specific notes
 
-1. Build: `cd crates/xim-immodule && make`（`-l xcb-imdkit -l xcb-util -l xcb`）；`make all` 一次出 server + test client
-2. X keycode = evdev + 8（US: h=43, a=38, ==21, Space=65, Shift_L=50, Ctrl_L=37, C=46）
-3. Modifier masks: `XCB_MOD_MASK_SHIFT=1`、`XCB_MOD_MASK_CONTROL=4`、`XCB_MOD_MASK_1=8`
-4. Imdkit sync 協議：client 端對每一則 `SYNCHRONOUS` 訊息自動回 `sync_reply`（`clientprotocolhandler.c` 三處 auto-ack）——IM 端 `use_sync_mode=true` / `use_sync_event=false`、無死鎖、pump X 事件即過
-5. `client->sync` 只在 IM→client passthrough forward 時被設（`imdkit.c:846`），`_xcb_im_handle_sync_reply` 解鎖
-6. XIM 端**放棄** solo-shift（push 模型物理收不到 release 事件）、只支援 Ctrl+Space 切模式
-7. `show_candidates` 目前只 log 不彈窗（候選視窗待補；盲打階段）
-8. 啟動：先起 daemon、再 `DISPLAY=:1 ./im-hukiime-xim &`、最後 `XMODIFIERS=@im=hukiime-xim <x11-app>`
-9. `test_xim_client` 是程式化 E2E 測試（合成 `xcb_key_press_event_t` 經 `xcb_xim_forward_event` 送入 server；不需 xdotool/GUI）
-10. **XIM encoding 協商**（CJK 必備）：commit/preedit 前必經 `wire_encode()` 依 `g_chosen_im_enc` 轉碼（UTF8 直送、CT 用 `xcb_utf8_to_compound_text`）。不可傳 NULL 給 `xcb_utf8_to_compound_text` 的 locale 參數；XLC 失敗回退裸 UTF-8 保底 ASCII。`main()` 先 `xcb_compound_text_init()`
-11. **本機 X server 即時 keymap 已用 `xmodmap -pke` 實測**（US，2026-09-12）：q=24…p=33、a=38…l=46、`'`=48、z=52…m=58、`=21`、space=65、BS=22、Tab=23、Return=36、Del=119、←=113。routing gate `im-hukiime-xim.c:438` 對 BS/Space/Del/Return/ESC：`!(chinese_mode && composing)` 即 forward 回 app——**commit 之後（composing=false）這些鍵本就該歸 app 編輯**，非 bug
+1. Build: `cd crates/xim-immodule && make` (`-l xcb-imdkit -l xcb-util -l xcb`); `make all` builds both the server + test client
+2. X keycode = evdev + 8 (US: h=43, a=38, ==21, Space=65, Shift_L=50, Ctrl_L=37, C=46)
+3. Modifier masks: `XCB_MOD_MASK_SHIFT=1`, `XCB_MOD_MASK_CONTROL=4`, `XCB_MOD_MASK_1=8`
+4. Imdkit sync protocol: the client side auto-acks every `SYNCHRONOUS` message with `sync_reply` (three auto-ack sites in `clientprotocolhandler.c`) — IM side `use_sync_mode=true` / `use_sync_event=false`, no deadlock, pumping X events is enough
+5. `client->sync` is only set during IM→client passthrough forward (`imdkit.c:846`); `_xcb_im_handle_sync_reply` unlocks it
+6. XIM side **drops** solo-shift (the push model physically cannot receive the release event); only Ctrl+Space mode switching is supported
+7. `show_candidates` is currently log-only, no popup (candidate window pending; blind-typing phase)
+8. Startup: start the daemon first, then `DISPLAY=:1 ./im-hukiime-xim &`, finally `XMODIFIERS=@im=hukiime-xim <x11-app>`
+9. `test_xim_client` is a programmatic E2E test (synthesizes `xcb_key_press_event_t` and feeds it to the server via `xcb_xim_forward_event`; no xdotool/GUI needed)
+10. **XIM encoding negotiation** (required for CJK): commit/preedit must go through `wire_encode()`, transcoding per `g_chosen_im_enc` (UTF8 sent as-is, CT via `xcb_utf8_to_compound_text`). Do NOT pass NULL for the locale argument of `xcb_utf8_to_compound_text`; on XLC failure fall back to raw UTF-8 to keep ASCII safe. `main()` calls `xcb_compound_text_init()` first
+11. **Local X server live keymap verified with `xmodmap -pke`** (US, 2026-09-12): q=24…p=33, a=38…l=46, `'`=48, z=52…m=58, `=21`, space=65, BS=22, Tab=23, Return=36, Del=119, ←=113. Routing gate `im-hukiime-xim.c:438` for BS/Space/Del/Return/ESC: `!(chinese_mode && composing)` → forward back to the app — **after commit (composing=false) these keys already belong to the app's editing**, not a bug
 
 ---
 

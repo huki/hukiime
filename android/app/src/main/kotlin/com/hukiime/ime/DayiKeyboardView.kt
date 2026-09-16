@@ -121,7 +121,7 @@ class DayiKeyboardView(
             KeyDef("<", '<'), KeyDef(">", '>'), KeyDef("{", '{'), KeyDef("}", '}'),
             KeyDef("|", '|'), KeyDef("?", '?'),
         ),
-        // 2/2 和 ⌫+↵ 合計寬度相同，空白佔中間
+        // "2/2" and ⌫+↵ sum to the same total width; the space bar occupies the middle
         listOf(
             KeyDef("2/2", KEY_SYM, 2f),
             KeyDef("", ' ', 6f),

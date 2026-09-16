@@ -8,9 +8,11 @@ use jni::sys::{jchar, jlong, jstring};
 use jni::JNIEnv;
 use sidecar::parse as parse_sidecar;
 
-// 已釋放引擎指標的紀錄，使釋放冪等：同一指標重複釋放時只處理一次，
-// 避免 Kotlin 手動 close() 與 Cleaner 兜底同時觸發造成 double-free。
-// IME 生命週期中引擎建立/釋放次數極少，此集合無需清理。
+// Record of freed engine pointers, making release idempotent: a repeated free of the
+// same pointer is only handled once, avoiding a double-free when Kotlin's manual close()
+// and the Cleaner fallback both fire.
+// Engines are created/freed very rarely in the IME lifetime, so this set never needs
+// to be cleaned.
 static FREED: std::sync::LazyLock<Mutex<HashSet<usize>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashSet::new()));
 
@@ -19,8 +21,9 @@ struct AndroidEngine {
     default_chinese: bool,
 }
 
-// 解析 .cin/.toml 並套用 cin 覆蓋（selkey/space_style）。
-// create 與 rebuild（熱重載）共用；重載時解析失敗回傳 Err，呼叫方保留舊引擎。
+// Parse .cin/.toml and apply the cin overrides (selkey/space_style).
+// Shared by create and rebuild (hot reload); on reload, a parse failure returns Err and
+// the caller keeps the old engine.
 fn parse_engine(cin: &str, toml: &str) -> Result<(Box<dyn ImeEngine>, bool), String> {
     let table = parse_cin(cin).map_err(|e| format!("failed to parse .cin: {e}"))?;
     let mut config = parse_sidecar(toml)
@@ -53,7 +56,8 @@ a 阿
 %chardef end
 "#;
 
-    // 一條無空間分隔的 chardef 行 → parser 回 InvalidChardef(parse_engine 視為 Err)
+    // A chardef line without a space separator -> parser returns InvalidChardef
+    // (parse_engine treats it as Err)
     const BAD_CIN: &str = r#"
 %ename bad
 %chardef begin
@@ -77,16 +81,17 @@ default_chinese = false
     fn parse_engine_applies_cin_overrides_and_builds_engine() {
         let (mut engine, default_chinese) = parse_engine(CIN, TOML).expect("parse ok");
         assert!(!default_chinese);
-        // cin %selkey（9 鍵）覆蓋 toml 的 ["x"]；space_style 1 覆蓋 toml 的 false
+        // cin %selkey (9 keys) overrides the toml's ["x"]; space_style 1 overrides its false
         assert_eq!(engine.selkeys(), &['\'', '[', ']', '-', '\\', '"', '{', '}', '_']);
         assert!(engine.space_is_index0());
-        // 引擎可正常出字
+        // engine commits correctly
         assert_eq!(engine.process_key('a'), ImeOutput::Commit("阿".to_string()));
     }
 
     #[test]
     fn parse_engine_rejects_bad_cin() {
-        // 空 .cin 是合法空表（parser 回 Ok）；真正 malformed chardef 才回 Err
+        // An empty .cin is a valid empty table (parser returns Ok); a genuinely
+        // malformed chardef is what returns Err
         assert!(parse_engine("", TOML).is_ok());
         assert!(parse_engine(BAD_CIN, TOML).is_err());
     }
@@ -216,7 +221,7 @@ pub extern "C" fn Java_com_hukiime_ime_RustEngine_destroyNative(
     let key = ptr as usize;
     let mut freed = FREED.lock().unwrap();
     if !freed.insert(key) {
-        return; // 已釋放過，直接忽略
+        return; // already freed, ignore
     }
     drop(freed);
     unsafe { drop(Box::from_raw(key as *mut AndroidEngine)) };
@@ -237,8 +242,9 @@ pub extern "C" fn Java_com_hukiime_ime_RustEngine_canExtend(
     w.engine.can_extend(ch) as u8
 }
 
-// 熱重載（hot reload）：以新的 .cin/.toml 原地重建 engine，免重啟 IME。
-// 新表解析失敗時回傳 0 且不觸碰舊引擎（舊 buffer/狀態保留），Kotlin 端據以判斷。
+// Hot reload: rebuild the engine in place with new .cin/.toml, no IME restart.
+// On parse failure of the new table return 0 and leave the old engine (buffer/state
+// preserved) untouched; the Kotlin side uses this to decide.
 #[no_mangle]
 pub extern "C" fn Java_com_hukiime_ime_RustEngine_rebuild(
     mut env: JNIEnv,

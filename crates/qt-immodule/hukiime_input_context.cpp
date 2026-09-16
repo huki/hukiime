@@ -157,8 +157,8 @@ QString HukiimeInputContext::sendMessage(const QString &json)
 
 QPoint HukiimeInputContext::cursorAnchorGlobal()
 {
-    // 向聚焦目標發出 Qt 標準的 IM 查詢（InputMethodQueryEvent），
-    // QLineEdit 等會回覆真實的文字游標矩形（widget 座標系）。
+    // Issue the standard Qt IM query (InputMethodQueryEvent) to the focused target;
+    // QLineEdit etc. reply with the real text-cursor rectangle (widget coordinate system).
     if (m_focusObject) {
         QWidget *w = qobject_cast<QWidget *>(m_focusObject);
         if (w && w->isVisible()) {

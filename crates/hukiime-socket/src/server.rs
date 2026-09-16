@@ -552,7 +552,8 @@ fn process_message(msg: ClientMessage, state: &mut ClientState) -> Vec<ServerMes
             // commits the shifted literal and clears the in-progress buffer
             // (Shift+[ → "{", Shift+A → "A") — standard gcin/xcin/PIME
             // convention. (Shift+whitespace is NOT handled here: it stays on
-            // the control-key path below.) Unified 4-端 rule: adapters route
+            // the control-key path below.) Unified rule across all 4 adapters:
+            // adapters route
             // shifted keys to the daemon instead of bypassing it via a
             // virtual keyboard — see AGENTS.md「Key routing rules」.
             if modifiers.shift && !key.is_ascii_control() && !key.is_whitespace() {

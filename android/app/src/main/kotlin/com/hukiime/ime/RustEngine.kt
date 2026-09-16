@@ -7,9 +7,10 @@ import java.lang.ref.Cleaner.Cleanable
 class RustEngine(cinContent: String, tomlContent: String) : AutoCloseable {
 
     private val ptr: Long = create(cinContent, tomlContent)
-    // Cleaner 兜底：物件被 GC 回收而未手動 close 時，仍釋放 Rust 堆記憶體。
-    // Holder 模式（Java 官方建議）：clean 執行緒只經 Holder 的 ptr 讀指標值，
-    // 不直接引用 this，避免強引用延遲回收；釋放冪等由 Rust 端 FREED 保證。
+    // Cleaner fallback: if the object is GC'ed without a manual close(), still release the Rust heap memory.
+    // Holder pattern (Java's recommended approach): the clean thread reads the pointer value only through the
+    // Holder's ptr, not by referencing this directly, avoiding a strong reference that delays collection;
+    // release idempotency is guaranteed by the Rust-side FREED set.
     private val cleanerHolder = CleanerHolder(ptr)
     private val cleanable: Cleanable = Cleaner.create().register(this) { cleanerHolder.clean() }
     private var destroyed = false
@@ -48,7 +49,8 @@ class RustEngine(cinContent: String, tomlContent: String) : AutoCloseable {
     /** Whether `key` extends the current buffer into a valid entry (B26/B27). */
     fun canExtend(key: Char): Boolean = canExtend(ptr, key) != 0.toByte()
 
-    /** 熱重載：以新的 .cin/.toml 在原指標位置重建引擎；失敗保留舊引擎並回傳 false。 */
+    /** Hot reload: rebuild the engine in place (at the same pointer) with new .cin/.toml; on failure keep the
+     *  old engine and return false. */
     fun rebuild(cin: String, toml: String): Boolean = rebuild(ptr, cin, toml) != 0.toByte()
 
     private fun parseOutput(json: String): EngineOutput {
@@ -86,22 +88,23 @@ class RustEngine(cinContent: String, tomlContent: String) : AutoCloseable {
     private external fun rebuild(ptr: Long, cin: String, toml: String): Byte
 
     companion object {
-        // static external：Cleaner 執行緒與 close() 都經此釋放，
-        // 避免 Cleaner action 持有任何 RustEngine 實例的強引用。
+        // static external: both the Cleaner thread and close() release through this, avoiding the Cleaner
+        // action holding a strong reference to any RustEngine instance.
         private external fun destroyNative(ptr: Long)
 
         init {
             try {
                 System.loadLibrary("hukiime_android")
             } catch (_: Throwable) {
-                // .so 缺失/ABI 不匹配（如 x86_64 模擬器未預編譯）：
-                // 延遲失敗到首次 JNI 呼叫（UnsatisfiedLinkError），
-                // IME 端 try/catch 住後維持英文直輸模式，避免 onCreate 即崩潰。
+                // Missing .so / ABI mismatch (e.g. x86_64 emulator without a prebuilt lib):
+                // defer the failure to the first JNI call (UnsatisfiedLinkError); the IME side catches it and
+                // stays in English pass-through mode, avoiding a crash in onCreate.
             }
         }
     }
 
-    /** Cleaner action 只持有 Holder（不引用 RustEngine），避免強引用延遲引擎回收。 */
+    /** The Cleaner action only holds the Holder (not a RustEngine), avoiding a strong reference that delays
+     *  engine collection. */
     private class CleanerHolder(val ptr: Long) {
         fun clean() {
             RustEngine.destroyNative(ptr)

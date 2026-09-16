@@ -63,11 +63,11 @@ impl StatusNotifierItemImpl {
     fn tool_tip(&self) -> (String, Vec<(i32, i32, Vec<u8>)>, String, String) {
         let s = self.state.lock().unwrap();
         let desc = if !s.connected {
-            "hukiime: 未連線".to_string()
+            "hukiime: not connected".to_string()
         } else if s.chinese {
-            format!("hukiime: 中文模式 ({})", s.ime_name)
+            format!("hukiime: Chinese mode ({})", s.ime_name)
         } else {
-            format!("hukiime: 英文模式 ({})", s.ime_name)
+            format!("hukiime: English mode ({})", s.ime_name)
         };
         (String::new(), vec![], "hukiime".to_string(), desc)
     }

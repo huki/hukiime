@@ -20,7 +20,8 @@ class HukiimeIME : InputMethodService() {
     private var imeName: String = ""
     private var preeditText: String = ""
     private var shiftAlone = false
-    // 熱重載追蹤：記錄已載入的表檔與來源 mtime，焦點時經 mtime 快篩才讀檔
+    // Hot reload tracking: record the loaded table files and their source mtime;
+    // on focus, use the mtime fast-check to decide whether to re-read the file
     private var loadedCin = ""
     private var loadedToml = ""
     private var loadedCinMtime = 0L
@@ -70,7 +71,7 @@ class HukiimeIME : InputMethodService() {
         keyboardView?.setImeName(imeName)
     }
 
-    /** 建立 native 引擎；.so 未載入、解析失敗等任何錯誤都回傳 null（不崩潰）。 */
+    /** Create the native engine; any error (.so not loaded, parse failure, ...) returns null (no crash). */
     private fun rustEngineOrNull(cin: String, toml: String): RustEngine? =
         try {
             RustEngine(cin, toml)
@@ -148,8 +149,9 @@ class HukiimeIME : InputMethodService() {
         keyboardView?.setEngineReady(engine != null)
     }
 
-    /** 熱重載（每次取得焦點時）：.cin/.toml 被外部更新後免重啟 IME 即可生效。
-     *  mtime 快篩（未動過就跳過、免讀檔）；重建失敗（解析錯誤）時保留舊引擎與舊表。 */
+    /** Hot reload (on every focus gain): .cin/.toml updated externally takes effect without an IME restart.
+     *  mtime fast check (skip if unchanged, no file read); on rebuild failure (parse error) keep the old
+     *  engine and old table. */
     private fun tryDetectReload() {
         val cinFile = File(filesDir, "input.cin")
         if (!cinFile.exists()) return
