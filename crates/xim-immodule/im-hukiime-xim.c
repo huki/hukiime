@@ -385,7 +385,9 @@ static void ctx_send(XimCtx *ctx, const char *json) {
     if (!ctx->connected && socket_connect(ctx) != 0) { dbg("daemon connect failed"); return; }
     char msg[512];
     int len = snprintf(msg, sizeof(msg), "%s\n", json);
-    if (write(ctx->sockfd, msg, len) < 0) { socket_disconnect(ctx); return; }
+    /* MSG_NOSIGNAL: dead socket must return EPIPE, not raise SIGPIPE
+     * and kill the XIM server (daemon restart safety). */
+    if (send(ctx->sockfd, msg, len, MSG_NOSIGNAL) < 0) { socket_disconnect(ctx); return; }
     struct timeval tv = {5, 0};
     setsockopt(ctx->sockfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     read_and_apply_reply(ctx);

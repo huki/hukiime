@@ -125,7 +125,9 @@ QString HukiimeInputContext::sendMessage(const QString &json)
     if (!m_connected && !connectSocket()) return {};
 
     QByteArray msg = json.toUtf8() + "\n";
-    if (::write(m_sockfd, msg.constData(), msg.size()) < 0) {
+    // MSG_NOSIGNAL: a dead daemon socket must return EPIPE, not raise
+    // SIGPIPE and kill the host Qt application (B40 parity, daemon restart).
+    if (::send(m_sockfd, msg.constData(), msg.size(), MSG_NOSIGNAL) < 0) {
         m_connected = false;
         return {};
     }
@@ -287,7 +289,7 @@ void HukiimeInputContext::handleResponse(const QString &json)
                 m_preedit.clear();
             }
             m_composing = false;
-        } else if (line.contains("\"type\":\"config\"")) {
+            hideCandidates();
         } else if (line.contains("\"type\":\"mode_changed\"")) {
             m_chinese_mode = line.contains("\"chinese\":true");
             hideCandidates();
@@ -330,10 +332,6 @@ void HukiimeInputContext::handleResponse(const QString &json)
             }
             if (!cands.isEmpty()) showCandidates(cands);
             else hideCandidates();
-        } else if (line.contains("\"type\":\"reset\"")) {
-            hideCandidates();
-        } else if (line.contains("\"type\":\"commit\"")) {
-            hideCandidates();
         } else if (line.contains("\"type\":\"delete_surrounding\"")) {
             int p = line.indexOf("\"offset\":");
             int offset = (p >= 0) ? line.mid(p + 9, 4).toInt() : -1;

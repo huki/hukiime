@@ -190,10 +190,14 @@ impl ClientState {
         if bank.is_empty() {
             return (false, None);
         }
-        let commit_text = if !self.slots[self.current].engine.buffer().is_empty() {
-            Some(self.slots[self.current].engine.buffer().iter().collect())
-        } else {
-            None
+        // A client that connected during the bind-then-load window (B37) has
+        // an empty live slot set; there is no buffer to carry over, and
+        // indexing `slots[current]` here would panic before the rebuild below.
+        let commit_text = match self.slots.get(self.current) {
+            Some(slot) if !slot.engine.buffer().is_empty() => {
+                Some(slot.engine.buffer().iter().collect())
+            }
+            _ => None,
         };
         let cur = self.current;
         self.last_version = self.shared.version.load(Ordering::Relaxed);
@@ -851,6 +855,33 @@ a' 丁
         assert!(shared.chinese_mode(), "shared zh/en mode preserved across reload");
         // Reload is idempotent once in sync.
         assert_eq!(client.reload(), (false, None));
+    }
+
+    /// B37/N4: a client that connected during the bind-then-load window has
+    /// EMPTY live slots. When `install()` later lands the bank, `reload()`
+    /// must not panic on `slots[current]` — it has no buffer to carry over,
+    /// rebuilds from the new bank, and the client starts serving normally.
+    #[test]
+    fn reload_from_empty_client_slots_does_not_panic() {
+        let shared = Arc::new(ServerState::new_empty());
+        let mut client = ClientState::new(Arc::clone(&shared));
+        assert!(client.slots.is_empty(), "client built before install has no slots");
+
+        // No bank yet: reload is a no-op even with a version bump absent.
+        assert_eq!(client.reload(), (false, None));
+
+        // The bank lands after the client connected (B37 early-bind window).
+        shared.install(vec![template_slot()]);
+
+        let (reloaded, commit) = client.reload();
+        assert!(reloaded, "version bump must trigger the rebuild");
+        assert_eq!(commit, None, "empty client slots have no buffer to commit");
+        assert_eq!(client.slots.len(), 1, "client rebuilt from the new bank");
+
+        // The rebuilt client serves normally.
+        shared.set_chinese_mode(true);
+        let out = process_message(ClientMessage::KeyEvent { key: 'a', modifiers: Default::default() }, &mut client);
+        assert!(out.iter().any(|m| matches!(m, ServerMessage::Preedit { .. })), "rebuilt client composes: {out:?}");
     }
 
     // ───────────────────────── wire-format tests ─────────────────────────

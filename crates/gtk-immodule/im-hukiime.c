@@ -371,7 +371,9 @@ static gchar *send_message(HukiimeIMContext *ctx, const gchar *json)
             return NULL;
     }
     gchar *msg = g_strdup_printf("%s\n", json);
-    ssize_t written = write(ctx->sockfd, msg, strlen(msg));
+    /* MSG_NOSIGNAL: a dead daemon socket must return EPIPE, not raise
+     * SIGPIPE and kill the host application (daemon restart safety). */
+    ssize_t written = send(ctx->sockfd, msg, strlen(msg), MSG_NOSIGNAL);
     g_free(msg);
     if (written < 0)
     {
@@ -379,7 +381,7 @@ static gchar *send_message(HukiimeIMContext *ctx, const gchar *json)
         if (!connect_to_daemon(ctx))
             return NULL;
         msg = g_strdup_printf("%s\n", json);
-        written = write(ctx->sockfd, msg, strlen(msg));
+        written = send(ctx->sockfd, msg, strlen(msg), MSG_NOSIGNAL);
         g_free(msg);
         if (written < 0)
             return NULL;
@@ -412,6 +414,7 @@ static void handle_response(HukiimeIMContext *ctx, const gchar *json)
         }
         g_free(ctx->preedit);
         ctx->preedit = g_strdup("");
+        ctx->composing = FALSE;
         g_signal_emit_by_name(ctx, "preedit-changed");
         candidate_window_hide();
     }
@@ -438,6 +441,7 @@ static void handle_response(HukiimeIMContext *ctx, const gchar *json)
     {
         g_free(ctx->preedit);
         ctx->preedit = g_strdup("");
+        ctx->composing = FALSE;
         g_signal_emit_by_name(ctx, "preedit-changed");
         candidate_window_hide();
     }
