@@ -263,7 +263,8 @@ hukiime-ctl remove 1
 ~/.config/systemd/user/hukiimed.service
 ~/.config/systemd/user/hukiime-wayland.service
 ~/.config/systemd/user/hukiime-tray.service
-# hukiime-wayland.service has ExecStopPost=/bin/sleep 0.5 to let key events drain
+# hukiime-wayland shuts down gracefully on SIGTERM (holds the grab until all
+# held keys are released, ≤3 s), so `systemctl --user restart` is safe
 ```
 
 ---
@@ -667,11 +668,7 @@ Key code locations:
 ## Known Issues
 
 1. **Keyboard layout**: hardcoded US keyboard evdev mapping
-2. **Restart key flood**: restarting `hukiime-wayland` while keys are physically held
-   causes Wayland compositor to replay buffered key events to the terminal.
-   Workaround: ensure no keys are held before restarting, or use
-   `stop && sleep 2 && start` instead of `restart`.
-   `ExecStopPost=/bin/sleep 0.5` in service file helps but doesn't fully prevent it.
+2. ~~**Restart key flood**: restarting `hukiime-wayland` while keys are physically held causes Wayland compositor to replay buffered key events to the terminal.~~ — **RESOLVED (2026-10-06)**: the adapter now handles SIGTERM/SIGINT gracefully — an async-signal-safe handler writes to a self-pipe that wakes the main loop, which keeps the keyboard grab active and waits (≤3 s) for every physically held key (`keys_down`) to be released before releasing the grab and exiting; with no keys held it exits immediately. `ExecStopPost=/bin/sleep 0.5` removed from the service file. SIGKILL/crash still replays (unavoidable). See docs/STATUS.md 2026-10-06.
 3. ~~**Multi-engine reload**: adding/removing engines via `hukiime-ctl` requires restarting hukiimed.~~ — **RESOLVED (B28, 2026-09-01)**: `hukiimed` polls the config files and calls `ServerState::install()` on change, so `.cin`/`.toml`/`engines.toml` edits now hot-reload live (see Completed 2026-09-01).
  4. **Wine/XWayland**: XIM adapter `im-hukiime-xim` compiled and done (`crates/xim-immodule/`), E2E verified — `test_xim_client` scenarios all green (both zh preedit / en commit paths work); **candidate window + PgUp/PgDn paging implemented and E2E verified** (2026-09-16, see Completed 2026-09-12); im-config/systemd installed (2026-09-20); **Wine live test passed** (2026-09-20)
 5. ~~**Qt6 first Shift**: first Shift after focusing may not trigger mode switch.~~ — **RESOLVED (B32, 2026-09-01)**: Qt6 module now uses a 350 ms `QTimer` tap-detection fallback so a lone Shift toggles mode even if the *release* event is dropped by Qt after focus; a Shift+letter combo (letter pressed before release) correctly does **not** toggle (see Completed 2026-09-01, 3).

@@ -1069,6 +1069,28 @@ fn linux_keycode_to_char(keycode: u32, shift: bool) -> Option<char> {
     Some(ch)
 }
 
+/// Write end of the self-pipe used to wake the main loop from a signal
+/// handler (set once in `run()`). Async-signal-safe design: the handler only
+/// writes one byte; all shutdown logic runs in the main loop.
+static SHUTDOWN_PIPE_WR: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+/// SIGTERM/SIGINT handler (KI#2 restart key flood). While this process holds
+/// the keyboard grab, physical key events are routed here instead of the
+/// focused window; if the process dies while keys are still held, the
+/// compositor replays them into the window on grab release (key flood). The
+/// handler therefore only flags the main loop, which keeps the grab active
+/// and waits (bounded) for every held key to be released before exiting.
+/// `write()` is the only async-signal-safe call used here.
+extern "C" fn on_shutdown_signal(_sig: libc::c_int) {
+    let fd = SHUTDOWN_PIPE_WR.load(std::sync::atomic::Ordering::Relaxed);
+    if fd >= 0 {
+        let byte: u8 = 1;
+        unsafe {
+            libc::write(fd, &byte as *const u8 as *const libc::c_void, 1);
+        }
+    }
+}
+
 pub fn run() -> anyhow::Result<()> {
     let conn = Connection::connect_to_env()?;
     let mut event_queue = conn.new_event_queue();
@@ -1110,6 +1132,26 @@ pub fn run() -> anyhow::Result<()> {
     state.pending_forward.clear();
     state.forwarded_keys.clear();
     state.keys_down.clear();
+
+    // KI#2: self-pipe + SIGTERM/SIGINT handlers for graceful shutdown. On
+    // signal the loop keeps the keyboard grab active and waits (up to 3 s)
+    // for all physically held keys to be released, so `systemctl restart`
+    // can no longer replay held-key events into the focused window. If
+    // pipe2 fails we keep the default disposition (instant death, old
+    // behavior) rather than a half-wired handler.
+    let mut shutdown_pipe: i32 = -1;
+    let mut pipe_fds = [0i32; 2];
+    if unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } == 0 {
+        shutdown_pipe = pipe_fds[0];
+        unsafe {
+            SHUTDOWN_PIPE_WR.store(pipe_fds[1], std::sync::atomic::Ordering::Relaxed);
+            libc::signal(libc::SIGTERM, on_shutdown_signal as *const () as usize);
+            libc::signal(libc::SIGINT, on_shutdown_signal as *const () as usize);
+        }
+    }
+    let mut shutdown_requested = false;
+    let mut shutdown_deadline: Option<Instant> = None;
+
     loop {
         // When mode popup is active, dispatch with a timeout so we can dismiss
         // it after 1 second even with no incoming Wayland events.
@@ -1119,7 +1161,7 @@ pub fn run() -> anyhow::Result<()> {
         // prepared) and (b) the daemon socket, so a server-initiated push
         // (e.g. a ModeChanged the daemon sent because the tray flipped the
         // shared mode) wakes this loop even when no Wayland event is queued.
-        let timeout_ms: i32 = if state.pending_popup.is_some() {
+        let mut timeout_ms: i32 = if state.pending_popup.is_some() {
             500
         } else {
             match state.mode_popup_dismiss_at {
@@ -1134,10 +1176,16 @@ pub fn run() -> anyhow::Result<()> {
                 None => -1,
             }
         };
+        // While shutting down, keep the poll bounded so the grace deadline
+        // below is honored even when no Wayland events arrive.
+        if shutdown_requested && (timeout_ms < 0 || timeout_ms > 200) {
+            timeout_ms = 200;
+        }
         // Descriptor [0] is the Wayland connection fd (-1 when no read guard),
-        // [1] is the daemon socket. Per POSIX, a pollfd with fd == -1 is
-        // ignored and reports revents = 0, so poll'ing both unconditionally is
-        // safe. The read guard must stay alive for as long as we hold its fd.
+        // [1] is the daemon socket, [2] is the shutdown self-pipe. Per POSIX,
+        // a pollfd with fd == -1 is ignored and reports revents = 0, so
+        // poll'ing all three unconditionally is safe. The read guard must stay
+        // alive for as long as we hold its fd.
         let sock_fd: i32 = match &state.socket {
             Some(s) => s.reader_fd(),
             None => -1,
@@ -1147,10 +1195,31 @@ pub fn run() -> anyhow::Result<()> {
         let mut pfds = [
             libc::pollfd { fd: wl_fd, events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: sock_fd, events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: shutdown_pipe, events: libc::POLLIN, revents: 0 },
         ];
-        unsafe { libc::poll(pfds.as_mut_ptr(), 2, timeout_ms); }
+        unsafe { libc::poll(pfds.as_mut_ptr(), 3, timeout_ms); }
         let wl_revents = pfds[0].revents;
         let sock_revents = pfds[1].revents;
+        let shutdown_revents = pfds[2].revents;
+        // A signal byte woke us: arm the shutdown grace period.
+        if shutdown_revents & libc::POLLIN != 0 {
+            // Drain the self-pipe (non-blocking); any further bytes are
+            // redundant.
+            let mut buf = [0u8; 256];
+            loop {
+                let n = unsafe {
+                    libc::read(shutdown_pipe, buf.as_mut_ptr() as *mut libc::c_void, buf.len())
+                };
+                if n <= 0 {
+                    break;
+                }
+            }
+            if !shutdown_requested {
+                eprintln!("hukiime wayland: shutdown requested; waiting for held keys to be released");
+                shutdown_requested = true;
+                shutdown_deadline = Some(Instant::now() + std::time::Duration::from_millis(3000));
+            }
+        }
         // Dispatch Wayland events if any arrived.
         if let Some(g) = guard {
             if wl_revents & libc::POLLIN != 0 {
@@ -1221,12 +1290,44 @@ pub fn run() -> anyhow::Result<()> {
         if !pending_forward.is_empty() {
             if let Some(vk) = &state.vk {
                 let cur_mods = (if state.ctrl_pressed { 0x4u32 } else { 0 })
-                    | (if state.alt_pressed  { 0x8u32 } else { 0 })
+                    | (if state.alt_pressed { 0x8u32 } else { 0 })
                     | (if state.shift_pressed { 0x1u32 } else { 0 });
                 vk.modifiers(cur_mods, state.mods_latched, state.mods_locked, state.mods_group);
             }
         }
 
         event_queue.flush()?;
+
+        // KI#2: exit only once no physically held key remains (or the grace
+        // deadline is hit), so releasing the grab at exit cannot make the
+        // compositor replay held-key presses/repeats into the focused window.
+        // Everything read this iteration is already processed, so breaking
+        // here loses no key event.
+        if shutdown_requested {
+            if state.keys_down.is_empty() {
+                eprintln!("hukiime wayland: clean shutdown (no keys held)");
+                break;
+            }
+            if let Some(deadline) = shutdown_deadline {
+                if Instant::now() >= deadline {
+                    eprintln!(
+                        "hukiime wayland: shutdown deadline reached with {} key(s) still held; releasing grab",
+                        state.keys_down.len()
+                    );
+                    break;
+                }
+            }
+        }
     }
+
+    // Release the keyboard grab explicitly (`release` is also the destructor
+    // for the grab object) and round-trip, so the compositor has processed
+    // the release (and restored normal key routing) before this process
+    // exits. Dropping the proxy on exit would do the same a few milliseconds
+    // later, with a small race window in between.
+    if let Some(grab) = state.grab.take() {
+        grab.release();
+    }
+    event_queue.roundtrip(&mut state)?;
+    Ok(())
 }

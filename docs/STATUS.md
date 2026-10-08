@@ -1,6 +1,6 @@
 # Development Status Tracker
 
-Last updated: 2026-10-04 (B41–B42 fixed: Qt6 socket write SIGPIPE parity (B40 follow-up); daemon `ClientState::reload()` panic when the client connected during the B37 bind-then-load window)
+Last updated: 2026-10-06 (KI#2 restart key flood resolved: `hukiime-wayland` now shuts down gracefully on SIGTERM/SIGINT — holds the keyboard grab until all physically held keys are released (≤3 s) before exiting, so `systemctl restart` no longer replays held-key events into the focused terminal)
 
 > Full bug descriptions and fix recommendations are in the "Pending Fixes" section of `AGENTS.md`.
 > This file only tracks **progress**: `[ ]` todo / `[~]` in-progress / `[x]` done / `[!]` shelved (with reason)
@@ -60,6 +60,10 @@ Last updated: 2026-10-04 (B41–B42 fixed: Qt6 socket write SIGPIPE parity (B40 
 | B21 | config_dir() falls back to /tmp | [x] | `config_dir()`/`tables_dir()` changed back to `anyhow::Result`; errors clearly when HOME is unset (no more silent fallback to /tmp) |
 | B22 | ime-core had no unit tests | [x] (partial) | 16 unit tests added (B4 scenario + enter/delete/backspace/trait object) |
 | B23 | Android multi-ABI / loadLibrary guard | [x] | Added x86_64 (emulator) + rebuilt arm64-v8a/armeabi-v7a (minSdk 26→21 unified), jniLibs has all 3 ABIs; `loadLibrary` try/catch defers failure + `HukiimeIME` wraps JNI calls in `rustEngineOrNull`, a missing .so no longer crashes onCreate |
+
+## Completed (2026-10-06)
+- [x] **KI#2 restart key flood**: while `hukiime-wayland` holds the `zwp_input_method_keyboard_grab_v2`, physical key events are routed to the IM, not the focused window; if the process died while keys were still held, the compositor released the grab and replayed the held-key presses/repeats straight into the terminal (character flood). Fix: **graceful shutdown** — SIGTERM/SIGINT now land in an async-signal-safe handler that writes one byte to a self-pipe; the main loop (which polls the pipe fd alongside the Wayland fd and the daemon socket) arms a ≤3 s grace period during which it keeps the grab active and processes events normally, breaking only once `keys_down` (physically held keys) is empty — or the deadline is hit. With no keys held, exit is immediate. On exit the grab is released explicitly (`release` is the grab's destructor) and a final `roundtrip` guarantees the compositor restored normal key routing before the process exits. `pkg/systemd/hukiime-wayland.service` drops `ExecStopPost=/bin/sleep 0.5` (the in-process wait supersedes it). SIGKILL/crash can still flood (unavoidable — the grab dies with the process). `cargo build` + `cargo test --workspace` green; deployed + service restarted.
+  - Files: `crates/hukiime-wayland/src/lib.rs` (self-pipe + handler + main-loop shutdown path); `pkg/systemd/hukiime-wayland.service`; docs: this entry + AGENTS.md Known Issue #2 + service-file note.
 
 ## Completed (2026-08-30 session, PM)
 - [x] B17 Android JNI double-free (Rust `FREED` idempotent + Kotlin Cleaner/Closeable, JNI symbol binding live-tested)
