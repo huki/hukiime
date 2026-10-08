@@ -559,7 +559,7 @@ hukiime-ctl remove 1
     - Idempotency: the release path and the timer path share the `m_tap_pending` gate, so no double-send
   - Behavior: lone Shift tap = toggle mode; Shift+A×N = types A×N and does **not** toggle; Ctrl/Alt+Shift = combo, no toggle
   - Verified: `cmake --build build` compiles green; `grep -c` confirms the new diagnostic strings are in the .so; live test (qterminal with `QT_PLUGIN_PATH` pointing at the self-built .so): `shift press (arm)` → `shift sentinel sent (mode toggle)` (lone tap toggles correctly), the combo path logs `shift combo detected, cancel sentinel` + `shift combo release, no toggle` (no false toggle anymore); Rust workspace build + `cargo test` 47 tests green
-  - Note: the diagnostic `qDebug` (`[hukiime] shift …`) is kept in the production path for now; can be removed before release
+  - Note: the diagnostic `qDebug` (`[hukiime] shift …`) was removed from the production path on 2026-10-08
 
 ### Pending Fixes (B numbers consistent with docs/STATUS.md)
 
@@ -589,7 +589,7 @@ hukiime-ctl remove 1
 - [x] **B19**: CinParser `%selkey` parsing filters whitespace (`%endkey` was removed in B16); a stray space/tab in the value no longer becomes a selkey
 - [x] **B20**: Multi-client: two apps (e.g. two GTK/QT windows) both connect and end up sharing ONE global `ServerState` (buffer + candidates + page + mode) — any app's `Activate`/reset wipes the other app's in-progress composition. Fixed 2026-08-31: **full per-client (per-connection) state** — `ServerState` is now a read-only shared engine template (`Arc<ServerState>` with `slots: Vec<EngineSlot>`); each socket connection gets its own `ClientState` (own `TableEngine` cloned via `ImeEngine::clone_box()`, own `SwitchingManager`/`all_candidates`/`candidate_page`/`current`). `NextEngine`/`GetStatus`/`GetEngines` are per-client. `ImeEngine` gained `Sync` (required for `Arc` across tasks) + `clone_box()`; `Clone` on `SidecarConfig`(+subconfigs)/`CinTable`/`TrieNode`. Server no longer needs `Mutex` (one task owns one client). 2 new server.rs tests (independent buffer across clients, per-client mode). Old investigation/refactor plan below is SUPERSEDED.
 - [x] **B21**: `config_dir()` / `tables_dir()` now return `anyhow::Result<PathBuf>` and error when HOME is unset (was silently falling back to `/tmp`)
-- [x] **B22** (partial): ime-core unit tests — 16 tests covering B4 (selkey/root conflict in Composing), enter/delete/backspace, trait object
+- [x] **B22**: ime-core unit tests — 47 tests: B4/B24/B25/B26/B29/B30 regressions + full state-machine coverage (Idle/Composing/Ambiguous/CandidateOpen control keys, space semantics with/without `space_is_index0`, implicit selection `CommitAndCompose`, NUL sentinel in all 4 states, `clone_box` independence, preedit keyname formatting) — completed 2026-10-08
 - [x] **B23**: Android multi-ABI + `loadLibrary` guard — see 2026-08-30 (afternoon) session
 
 ### B20 Investigation (2026-08-31) — SUPERSEDED by the implementation in B20

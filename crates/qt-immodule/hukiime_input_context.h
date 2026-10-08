@@ -5,7 +5,6 @@
 #include <QLabel>
 #include <QWidget>
 #include <QTimer>
-#include <QDebug>
 
 class QVBoxLayout;
 

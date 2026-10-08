@@ -228,15 +228,15 @@ impl TableEngine {
         if let Some(idx) = self.selkey_index(key) {
             return self.select_candidate(self.config.selection.abs_index(idx));
         }
-        if self.table.keyname.contains_key(&key) || self.is_mode_key(key) {
-            if !self.candidates.is_empty() {
-                let word = self.candidates[0].clone();
-                self.reset_silent();
-                self.buffer.push(key);
-                self.state = State::Composing;
-                let next = self.evaluate();
-                return ImeOutput::CommitAndCompose(word, Box::new(next));
-            }
+        if (self.table.keyname.contains_key(&key) || self.is_mode_key(key))
+            && !self.candidates.is_empty()
+        {
+            let word = self.candidates[0].clone();
+            self.reset_silent();
+            self.buffer.push(key);
+            self.state = State::Composing;
+            let next = self.evaluate();
+            return ImeOutput::CommitAndCompose(word, Box::new(next));
         }
         ImeOutput::None
     }
@@ -898,5 +898,280 @@ a' 丁
         let out = e.process_key('\x00');
         assert_eq!(out, ImeOutput::None);
         assert_eq!(e.buffer(), &['=', 'a'], "sentinel must not enter composing buffer");
+    }
+
+    // ── B22 completion: state-machine coverage gaps ─────────────────────
+
+    /// A table where "a" has no exact entry but a longer entry "ab" exists,
+    /// so "a" lands in Composing (UpdatePreedit) — used by the tests below.
+    fn make_composing_table() -> TableEngine {
+        let cin = r#"%ename b22
+%cname B22
+%selkey '[]-\"{}_
+%keyname begin
+a 甲
+b 乙
+%keyname end
+%chardef begin
+ab 丁
+%chardef end
+"#;
+        let toml = include_str!("../tests/data/dayi3.toml");
+        TableEngine::new(parse_cin(cin).unwrap(), parse_sidecar(toml).unwrap())
+    }
+
+    #[test]
+    fn test_esc_in_idle_is_none() {
+        let mut e = make_engine();
+        assert_eq!(e.process_key('\x1b'), ImeOutput::None);
+    }
+
+    #[test]
+    fn test_backspace_in_idle_returns_reset() {
+        let mut e = make_engine();
+        assert_eq!(e.process_key('\x08'), ImeOutput::Reset);
+    }
+
+    #[test]
+    fn test_idle_non_root_key_is_none() {
+        // Uppercase 'Q' is not a root key: the engine ignores it and the
+        // adapter forwards the key to the app.
+        let mut e = make_engine();
+        assert_eq!(e.process_key('Q'), ImeOutput::None);
+        assert!(e.buffer().is_empty());
+    }
+
+    #[test]
+    fn test_esc_in_composing_resets() {
+        let mut e = make_composing_table();
+        e.process_key('a'); // Composing (no candidates, longer "ab" exists)
+        assert_eq!(e.process_key('\x1b'), ImeOutput::Reset);
+        assert!(e.buffer().is_empty());
+    }
+
+    #[test]
+    fn test_esc_in_candidate_open_resets() {
+        let mut e = make_engine();
+        e.process_key(';');
+        e.process_key(';');
+        e.process_key(';'); // CandidateOpen
+        assert_eq!(e.process_key('\x1b'), ImeOutput::Reset);
+        assert!(e.buffer().is_empty());
+        assert!(e.candidates().is_empty());
+    }
+
+    #[test]
+    fn test_backspace_to_empty_buffer_resets() {
+        let mut e = make_engine();
+        e.process_key('=');
+        let out = e.process_key('\x08');
+        assert_eq!(out, ImeOutput::Reset);
+        assert!(e.buffer().is_empty());
+    }
+
+    #[test]
+    fn test_backspace_in_candidate_open_reopens_previous_word() {
+        // ";;;" CandidateOpen → BS clears the candidate list and re-evaluates
+        // ";;" (which has its own candidates → Ambiguous ShowCandidates).
+        let mut e = make_engine();
+        e.process_key(';');
+        e.process_key(';');
+        e.process_key(';');
+        let out = e.process_key('\x08');
+        assert!(matches!(out, ImeOutput::ShowCandidates(_)),
+                "backspace from CandidateOpen must re-evaluate ';;', got {:?}", out);
+        assert_eq!(e.buffer(), &[';', ';']);
+    }
+
+    #[test]
+    fn test_space_in_composing_without_candidates_resets() {
+        // Composing buffer has no exact entry → space confirms nothing: Reset.
+        let mut e = make_composing_table();
+        e.process_key('a');
+        assert_eq!(e.process_key(' '), ImeOutput::Reset);
+    }
+
+    /// space_is_index0 = false: space in Ambiguous opens the candidate window
+    /// (no index-0 selection), and selkeys then map WITHOUT the +1 shift.
+    #[test]
+    fn test_ambiguous_space_without_index0_opens_candidates() {
+        let cin = include_str!("../tests/data/dayi3.cin");
+        let toml = r#"
+[mode]
+mode_key = "="
+[selection]
+space_is_index0 = false
+[commit]
+auto_commit_single = true
+"#;
+        let mut e = TableEngine::new(parse_cin(cin).unwrap(), parse_sidecar(toml).unwrap());
+        e.process_key('x'); // Ambiguous, 12 candidates, first is 水
+        let out = e.process_key(' ');
+        assert!(matches!(out, ImeOutput::ShowCandidates(_)),
+                "space without space_is_index0 must open candidates, got {:?}", out);
+        // selkey ' = index 0 → abs 0 (no shift) → first candidate 水
+        let sel = e.process_key('\'');
+        assert!(matches!(sel, ImeOutput::Commit(ref t) if t == "水"),
+                "selkey 0 must select index 0 without the space shift, got {:?}", sel);
+    }
+
+    /// space_is_index0 = false + auto_commit_single: a single-candidate
+    /// Ambiguous word commits directly on space.
+    #[test]
+    fn test_ambiguous_space_without_index0_single_auto_commits() {
+        let cin = include_str!("../tests/data/dayi3.cin");
+        let toml = r#"
+[mode]
+mode_key = "="
+[selection]
+space_is_index0 = false
+[commit]
+auto_commit_single = true
+"#;
+        let mut e = TableEngine::new(parse_cin(cin).unwrap(), parse_sidecar(toml).unwrap());
+        e.process_key('='); // Ambiguous: exactly one candidate 區 + longer entries
+        let out = e.process_key(' ');
+        assert!(matches!(out, ImeOutput::Commit(ref t) if t == "區"),
+                "space must auto-commit the single candidate, got {:?}", out);
+    }
+
+    #[test]
+    fn test_ambiguous_invalid_key_resets() {
+        // A non-root, non-selkey, non-mode key pushed onto an Ambiguous buffer
+        // forms an invalid sequence → evaluate() resets (candidates empty and
+        // no longer prefix).
+        let mut e = make_engine();
+        e.process_key('x'); // Ambiguous
+        assert_eq!(e.process_key('Q'), ImeOutput::Reset);
+        assert!(e.buffer().is_empty());
+    }
+
+    #[test]
+    fn test_candidate_open_selkey_out_of_range_is_none() {
+        let mut e = make_engine();
+        e.process_key(';');
+        e.process_key(';');
+        e.process_key(';'); // CandidateOpen, 2 candidates
+        // '{' = selkey index 7 → abs 8 > 2 → swallowed, buffer preserved
+        assert_eq!(e.process_key('{'), ImeOutput::None);
+        assert_eq!(e.buffer(), &[';', ';', ';']);
+    }
+
+    #[test]
+    fn test_candidate_open_root_implicit_selection() {
+        // A root key with the window open: commit candidate 0, start a new
+        // word with that key (implicit selection, CommitAndCompose).
+        let mut e = make_engine();
+        e.process_key(';');
+        e.process_key(';');
+        e.process_key(';'); // CandidateOpen, first candidate 蟲
+        match e.process_key('a') {
+            ImeOutput::CommitAndCompose(word, next) => {
+                assert_eq!(word, "蟲");
+                assert!(matches!(*next, ImeOutput::ShowCandidates(_)),
+                        "'a' must begin a new Ambiguous word, got {:?}", next);
+            }
+            other => panic!("root key in CandidateOpen must be CommitAndCompose, got {:?}", other),
+        }
+        assert_eq!(e.buffer(), &['a']);
+    }
+
+    #[test]
+    fn test_candidate_open_mode_key_implicit_selection() {
+        let mut e = make_engine();
+        e.process_key(';');
+        e.process_key(';');
+        e.process_key(';'); // CandidateOpen, first candidate 蟲
+        match e.process_key('=') {
+            ImeOutput::CommitAndCompose(word, next) => {
+                assert_eq!(word, "蟲");
+                assert!(matches!(&*next, ImeOutput::ShowCandidates(cl) if cl == &["區".to_string()]),
+                        "'=' must start the extend word (區), got {:?}", next);
+            }
+            other => panic!("mode key in CandidateOpen must be CommitAndCompose, got {:?}", other),
+        }
+        assert_eq!(e.buffer(), &['=']);
+    }
+
+    #[test]
+    fn test_candidate_open_non_root_key_is_none() {
+        let mut e = make_engine();
+        e.process_key(';');
+        e.process_key(';');
+        e.process_key(';');
+        assert_eq!(e.process_key('Q'), ImeOutput::None);
+        assert_eq!(e.buffer(), &[';', ';', ';']);
+    }
+
+    #[test]
+    fn test_candidate_open_space_without_index0_is_none() {
+        let cin = include_str!("../tests/data/dayi3.cin");
+        let toml = r#"
+[mode]
+mode_key = "="
+[selection]
+space_is_index0 = false
+[commit]
+auto_commit_single = true
+"#;
+        let mut e = TableEngine::new(parse_cin(cin).unwrap(), parse_sidecar(toml).unwrap());
+        e.process_key(';');
+        e.process_key(';');
+        e.process_key(';'); // CandidateOpen
+        // Without space_is_index0, space selects nothing and is not a root → swallow.
+        assert_eq!(e.process_key(' '), ImeOutput::None);
+        assert_eq!(e.buffer(), &[';', ';', ';']);
+    }
+
+    #[test]
+    fn test_nul_sentinel_absorbed_ambiguous() {
+        let mut e = make_engine();
+        e.process_key('x'); // Ambiguous
+        let out = e.process_key('\x00');
+        assert_eq!(out, ImeOutput::None);
+        assert_eq!(e.buffer(), &['x']);
+    }
+
+    #[test]
+    fn test_nul_sentinel_absorbed_candidate_open() {
+        let mut e = make_engine();
+        e.process_key(';');
+        e.process_key(';');
+        e.process_key(';'); // CandidateOpen
+        let out = e.process_key('\x00');
+        assert_eq!(out, ImeOutput::None);
+        assert_eq!(e.buffer(), &[';', ';', ';']);
+    }
+
+    /// B20: clone_box() must produce an independent engine that starts Idle,
+    /// so each per-connection ClientState owns its own composition.
+    #[test]
+    fn test_clone_box_starts_idle_and_is_independent() {
+        let mut e = make_engine();
+        e.process_key('=');
+        e.process_key('a'); // buffer "=a", candidates open
+        let mut cloned = e.clone_box();
+        assert!(cloned.buffer().is_empty(), "clone must start with an empty buffer");
+        assert!(cloned.candidates().is_empty(), "clone must start with no candidates");
+        // Driving the clone must not disturb the original.
+        cloned.process_key('x');
+        assert_eq!(e.buffer(), &['=', 'a'], "original buffer must be untouched");
+        assert_eq!(cloned.buffer(), &['x']);
+    }
+
+    #[test]
+    fn test_preedit_uses_keynames() {
+        // dayi3 keynames: '=' → 區, 'a' → 人
+        let mut e = make_engine();
+        e.process_key('=');
+        e.process_key('a');
+        assert_eq!(e.preedit(), "區人");
+    }
+
+    #[test]
+    fn test_selkeys_and_space_index0_accessors() {
+        let e = make_engine();
+        assert_eq!(e.selkeys(), &['\'', '[', ']', '-', '\\', '"', '{', '}', '_']);
+        assert!(e.space_is_index0());
     }
 }

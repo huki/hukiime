@@ -33,7 +33,6 @@ HukiimeInputContext::HukiimeInputContext()
 
 void HukiimeInputContext::send_shift_sentinel()
 {
-    qDebug() << "[hukiime] shift sentinel sent (mode toggle)";
     handleResponse(sendMessage(
         "{\"type\":\"key_event\",\"key\":\"\\u0000\","
         "\"modifiers\":{\"ctrl\":false,\"shift\":true,\"alt\":false}}"));
@@ -52,7 +51,6 @@ void HukiimeInputContext::on_shift_timer()
 
 HukiimeInputContext::~HukiimeInputContext()
 {
-    qDebug() << "HukiimeInputContext destroyed";
     if (m_sockfd >= 0) ::close(m_sockfd);
 }
 
@@ -392,7 +390,6 @@ bool HukiimeInputContext::filterEvent(const QEvent *event)
             m_tap_pending = true;
             m_sent_after_arm = false;
             m_shift_timer->start(350);
-            qDebug() << "[hukiime] shift press (arm)";
         } else {
             if (m_tap_pending) {
                 m_tap_pending = false;
@@ -400,8 +397,6 @@ bool HukiimeInputContext::filterEvent(const QEvent *event)
                 if (!m_sent_after_arm) {
                     // No other key in between → genuine lone tap → toggle mode
                     send_shift_sentinel();
-                } else {
-                    qDebug() << "[hukiime] shift combo release, no toggle";
                 }
                 return true;
             }
@@ -412,7 +407,6 @@ bool HukiimeInputContext::filterEvent(const QEvent *event)
         // A real key was pressed while Shift was held → this was a combo (e.g.
         // Shift+A typing 'A'), NOT a lone tap. Cancel: the later Shift release
         // must not toggle.
-        qDebug() << "[hukiime] shift combo detected, cancel sentinel";
         m_sent_after_arm = true;
         m_shift_timer->stop();
     }
