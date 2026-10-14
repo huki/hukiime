@@ -1,7 +1,7 @@
 # Development Status Tracker
 
-Last updated: 2026-10-14 (rewritten in ASD-STE100; macOS branch facts added; KI-6 fixed —
-the shared engine index)
+Last updated: 2026-10-14 (rewritten in ASD-STE100; KI-6 fixed — the shared engine index;
+branch `macos-imkit` merged into `master`)
 
 This file tracks **progress** only. The status marks are:
 
@@ -86,7 +86,7 @@ numbers are the same in both files.
 | — | xkbcommon integration | [ ] | The Wayland adapter uses a hardcoded US keyboard evdev mapping. |
 | — | Chewing (Bopomofo) engine | [ ] | `ChewingEngine: ImeEngine`. |
 | — | Windows TSF: preedit + candidate window + VM testing | [ ] | The skeleton is on branch `windows-dev`. |
-| — | macOS: merge branch `macos-imkit` back to `master` | [ ] | The branch last merged `master` on 2026-09-05. It does not have the XIM adapter, the B37 tray fix, B38–B42, or the SIGTERM fix. |
+| — | macOS: merge branch `macos-imkit` back to `master` | [x] | Merged into `master` on 2026-10-14. Only the two docs conflicted; the merge kept the master STE docs and updated them for the merge. `hukiime-macos` builds on Linux (`libhukiime_macos.so`); the workspace build and tests pass. Remaining: review the macOS adapter for the B38–B42 class of fixes. |
 | — | iOS keyboard extension | [ ] | Not started. |
 
 ---
@@ -94,6 +94,21 @@ numbers are the same in both files.
 ## 3. Work Log
 
 Newest first. Each entry states what the code does now.
+
+### 2026-10-14 — merge: `macos-imkit` into `master`
+
+- [x] Branch `macos-imkit` merged into `master`. The merge adds `crates/hukiime-macos/` (the Rust
+      FFI bridge, 13 C exports, cdylib) and `macos/` (7 Swift files, about 840 lines, IMKit). The
+      macOS code now shares one tree with the XIM adapter, B37, B38–B42, the SIGTERM fix, and KI-6.
+  - Only `AGENTS.md` and `docs/STATUS.md` conflicted. The merge kept the master STE docs and
+    updated them for the merge. All code merged cleanly.
+  - The header path in the docs was corrected: the header is `crates/hukiime-macos/hukiime_macos.h`
+    (not `include/hukiime_macos.h`).
+  - **Test:** `cargo build --workspace` passes and builds `libhukiime_macos.so` on Linux.
+    `cargo test --workspace` passes (ime-core 47, hukiime-socket 14, cli 9, sidecar 2+2, tray 1).
+  - **Next:** review the macOS adapter for the B38–B42 class of fixes (stale composing flag,
+    config re-sync after a reload). The macOS path has no socket, so the B40/B41 SIGPIPE class
+    does not apply.
 
 ### 2026-10-14 — KI-6: the shared engine index
 

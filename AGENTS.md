@@ -60,6 +60,7 @@ hukiime/
 │   ├── hukiime-test/        # Socket test tool
 │   ├── hukiime-tray/        # System tray icon (SNI)
 │   ├── hukiime-android/     # Android JNI bridge (cdylib)
+│   ├── hukiime-macos/       # macOS FFI bridge (cdylib, C ABI)
 │   ├── gtk-immodule/        # GTK3 IM module (C)
 │   │   ├── im-hukiime.c
 │   │   └── Makefile
@@ -73,15 +74,14 @@ hukiime/
 │       ├── im-hukiime-xim.c
 │       ├── test_xim_client.c
 │       └── Makefile
-└── macos/                   # macOS IMKit adapter (Swift) — branch macos-imkit only
+└── macos/                   # macOS IMKit adapter (Swift)
     ├── Makefile
     ├── Resources/Info.plist
     └── Sources/             # 7 Swift files, about 840 lines
 ```
 
-`crates/hukiime-macos/` (the Rust FFI bridge for macOS) is also on branch `macos-imkit`.
-The `master` branch has 12 crates. The `macos-imkit` branch has 12 crates too: it adds
-`hukiime-macos` and does not have `xim-immodule` yet.
+The `master` branch has 13 crates and the `macos/` Swift adapter. Branch `macos-imkit` merged
+into `master` on 2026-10-14.
 
 ---
 
@@ -89,7 +89,7 @@ The `master` branch has 12 crates. The `macos-imkit` branch has 12 crates too: i
 
 - `main` — clean history, ready for a GitHub release.
 - `master` — daily development.
-- `macos-imkit` — the macOS IMKit adapter. It merged `master` on 2026-09-05.
+- `macos-imkit` — the macOS IMKit adapter. It merged into `master` on 2026-10-14 (historical).
 - `windows-dev` — the Windows TSF adapter.
 
 When a feature is stable, squash the commits and merge to `main`.
@@ -1033,7 +1033,7 @@ Three separate faults were stacked.
   `crates/hukiime-cli/src/bin/hukiimed.rs` (main + early_bind); `crates/hukiime-tray/src/main.rs`
   (pre-registration query + disconnected_state).
 
-**Number note:** branch `macos-imkit` uses **B37** for a different bug (the macOS page>0 selection
+**Number note:** the macOS branch used **B37** for a different bug (the macOS page>0 selection
 fault, see 8.29). The two B37 entries are unrelated.
 
 ### 8.26 2026-10-04 — B38 to B42: adapter and daemon robustness
@@ -1096,15 +1096,15 @@ fault, see 8.29). The two B37 entries are unrelated.
 - [x] Also: the Qt6 production `qDebug` diagnostics were removed (B32 note), and the ime-core clippy
       `collapsible_if` warning was fixed.
 
-### 8.29 macOS IMKit adapter (branch `macos-imkit`)
+### 8.29 macOS IMKit adapter (merged into `master` 2026-10-14)
 
-This work lives on branch `macos-imkit`. That branch last merged `master` on 2026-09-05, so it does
-not yet have the XIM adapter, the B37 tray fix, B38–B42, or the SIGTERM fix. The engine code is the
-same (only a clippy refactor in `handle_candidate_open` plus added tests), so all engine rules in
-this file apply to macOS too.
+This work was done on branch `macos-imkit`. The branch merged into `master` on 2026-10-14, so the
+macOS code now shares one tree with the XIM adapter, the B37 tray fix, B38–B42, the SIGTERM fix,
+and KI-6. The engine code is the same (only a clippy refactor in `handle_candidate_open` plus
+added tests), so all engine rules in this file apply to macOS too.
 
-- [x] `crates/hukiime-macos/` — a Rust cdylib that puts `TableEngine` behind a C ABI. `include/
-      hukiime_macos.h` declares **13 exports**: create/destroy, `process_key`, `preedit`,
+- [x] `crates/hukiime-macos/` — a Rust cdylib that puts `TableEngine` behind a C ABI. `crates/
+      hukiime-macos/hukiime_macos.h` declares **13 exports**: create/destroy, `process_key`, `preedit`,
       `candidates`, `can_extend`, `reset`, `set_chinese_mode`, `chinese_mode`, `ime_name`,
       `rebuild`, and the engines.toml load helpers. One FFI call in, one JSON value out. There is
       no daemon, no socket, and no batch protocol (same bypass pattern as Android).
@@ -1298,7 +1298,7 @@ sidecar (TOML schema) ──┼→ ime-core (ImeEngine trait + TableEngine state
    hukiime-test (socket integration test)
 
    Bypass: hukiime-android (JNI cdylib, engine inside the IME process, no daemon)
-           hukiime-macos  (C ABI cdylib + Swift IMKit, branch macos-imkit, no daemon)
+           hukiime-macos  (C ABI cdylib + Swift IMKit, no daemon)
 ```
 
 Key code locations:
@@ -1320,8 +1320,8 @@ Key code locations:
 | IME service + key handling | `android/app/src/main/java/com/hukiime/ime/HukiimeIME.kt` |
 | Touch keyboard (canvas) | `android/app/.../DayiKeyboardView.kt` |
 | Candidate bar (swipe paging) | `android/app/.../CandidateBarView.kt` |
-| macOS FFI bridge (13 C exports) | `crates/hukiime-macos/src/lib.rs` + `include/hukiime_macos.h` (branch `macos-imkit`) |
-| macOS IMKit adapter | `macos/Sources/` — 7 Swift files, about 840 lines (branch `macos-imkit`) |
+| macOS FFI bridge (13 C exports) | `crates/hukiime-macos/src/lib.rs` + `crates/hukiime-macos/hukiime_macos.h` |
+| macOS IMKit adapter | `macos/Sources/` — 7 Swift files, about 840 lines |
 
 ---
 
@@ -1354,8 +1354,8 @@ Key code locations:
 - [ ] Chewing (Bopomofo) integration (`ChewingEngine: ImeEngine`)
 - [ ] Windows TSF adapter (the skeleton is done on `windows-dev`; still needed: preedit + candidate
       window + testing on a VM)
-- [x] macOS IMKit adapter — **done on branch `macos-imkit`** (see 8.29). Still to do: merge the
-      branch back to `master` and add the macOS fixes from B38–B42's era
+- [x] macOS IMKit adapter — **done and merged into `master`** (2026-10-14, see 8.29). Still to do:
+      review the macOS adapter for the B38–B42 class of fixes
 - [ ] iOS keyboard extension
 
 ---
@@ -1470,7 +1470,7 @@ Key code locations:
 11. Physical keyboard mode: CandidateBarView shows [中/EN] + the IME name (Chinese only) + the
     candidates, all in one row; a [中/EN] tap changes the mode through the `onModeToggle` callback.
 
-### macOS-specific notes (branch `macos-imkit`)
+### macOS-specific notes
 
 1. Build: `make -C macos bundle` (it builds `crates/hukiime-macos` as a cdylib, then the Swift .app,
     then copies to `~/Library/Input Methods/`).
