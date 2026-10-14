@@ -2,7 +2,7 @@ use crate::switching::detect_switch;
 use crate::{ClientMessage, EngineInfo, ServerMessage};
 use ime_core::{ImeEngine, ImeOutput};
 use sidecar::{abs_index, CandidateLayout, SwitchingConfig, SwitchingStyle, UiConfig};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::watch;
@@ -47,6 +47,15 @@ pub struct ServerState {
     /// to apply the new mode — a req→resp reply only reaches the client that
     /// sent the switch (e.g. the tray). See `subscribe_mode` + `handle_client`.
     mode_tx: watch::Sender<bool>,
+    /// Shared active engine index for every client connection (KI-6). Like the
+    /// zh/en mode, the engine is a machine property (fcitx/ibus single IME
+    /// state): a tray right-click `NextEngine` must switch the engine the
+    /// typing app uses, not just the tray's own connection. Each client keeps
+    /// a `current` mirror, synced through `engine_tx` (see `subscribe_engine` +
+    /// `handle_client`); the per-client live engine instances stay in
+    /// `ClientState.slots` (B20).
+    engine_index: AtomicUsize,
+    engine_tx: watch::Sender<usize>,
 }
 
 impl ServerState {
@@ -56,12 +65,15 @@ impl ServerState {
         // watch::channel starts with the current value; a fresh receiver sees
         // it via `borrow()` and only wakes on the *next* `send` (a flip).
         let (mode_tx, _rx) = watch::channel(initial);
+        let (engine_tx, _erx) = watch::channel(0usize);
         Self {
             slots: RwLock::new(Some(slots)),
             defaults: RwLock::new(defaults),
             version: AtomicU64::new(1),
             chinese_mode: AtomicBool::new(initial),
             mode_tx,
+            engine_index: AtomicUsize::new(0),
+            engine_tx,
         }
     }
 
@@ -74,12 +86,15 @@ impl ServerState {
     /// `install()` lands the bank.
     pub fn new_empty() -> Self {
         let (mode_tx, _rx) = watch::channel(false);
+        let (engine_tx, _erx) = watch::channel(0usize);
         Self {
             slots: RwLock::new(None),
             defaults: RwLock::new(Vec::new()),
             version: AtomicU64::new(0),
             chinese_mode: AtomicBool::new(false),
             mode_tx,
+            engine_index: AtomicUsize::new(0),
+            engine_tx,
         }
     }
 
@@ -105,14 +120,43 @@ impl ServerState {
         self.mode_tx.subscribe()
     }
 
+    /// The shared active engine index (KI-6). Always valid for the current
+    /// bank: `install()` clamps it when the bank shrinks.
+    pub fn engine_index(&self) -> usize {
+        self.engine_index.load(Ordering::Relaxed)
+    }
+
+    /// Set the shared engine index; publish on the watch channel **only when
+    /// it actually changes** so idle clients are not woken for a no-op
+    /// (mirrors `set_chinese_mode`, KI-6).
+    pub fn set_engine_index(&self, v: usize) {
+        let prev = self.engine_index.swap(v, Ordering::Relaxed);
+        if prev != v {
+            // Best-effort: if all receivers dropped the sender errors — ignore,
+            // the AtomicUsize already holds the authoritative value.
+            let _ = self.engine_tx.send(v);
+        }
+    }
+
+    /// A receiver a client task can `changed()`-await to learn about an
+    /// engine switch initiated by *other* clients (KI-6: the tray right-click
+    /// must switch the engine the typing app uses).
+    pub fn subscribe_engine(&self) -> watch::Receiver<usize> {
+        self.engine_tx.subscribe()
+    }
+
     /// Hot-replace the engine bank (e.g. after engines.toml changed; hukiimed
     /// re-loaded it and calls this). Atomic: readers always see a complete set;
     /// active clients pick it up on their next `reload()` poll.
     pub fn install(&self, slots: Vec<EngineSlot>) {
         let defaults = slots.iter().map(|s| s.switching_config.default_chinese).collect();
+        let n = slots.len();
         *self.defaults.write().unwrap() = defaults;
         *self.slots.write().unwrap() = Some(slots);
         self.version.fetch_add(1, Ordering::Relaxed);
+        // KI-6: the shared engine index must stay valid for the new bank —
+        // clamp it when the bank shrank, and publish so every client re-syncs.
+        self.set_engine_index(self.engine_index.load(Ordering::Relaxed).min(n.saturating_sub(1)));
     }
 
     /// Snapshot of the current engine bank (empty before the first `install`).
@@ -146,9 +190,12 @@ fn clone_slot(slot: &EngineSlot) -> EngineSlot {
 }
 
 /// Per-connection state (B20): each socket client owns its own composition
-/// buffer, candidate list, page, and active engine index. The zh/en mode is
-/// NOT here — it is the shared `ServerState.chinese_mode`, so every client
-/// (typing app, tray poll, second window) agrees.
+/// buffer, candidate list, page, and live engine instances. The zh/en mode
+/// and the active engine index are NOT here — they are the shared
+/// `ServerState.chinese_mode` / `ServerState.engine_index`, so every client
+/// (typing app, tray poll, second window) agrees. `current` is this client's
+/// mirror of the shared index, synced at connect, on `reload()`, and through
+/// the `engine_tx` watch in `handle_client` (KI-6).
 pub struct ClientState {
     /// Shared engine bank (hot-reloadable); `slots` is this client's live copy.
     pub shared: Arc<ServerState>,
@@ -164,7 +211,7 @@ impl ClientState {
     pub fn new(shared: Arc<ServerState>) -> Self {
         let slots = shared.snapshot().iter().map(clone_slot).collect::<Vec<_>>();
         let version = shared.version.load(Ordering::Relaxed);
-        let current = 0.min(slots.len().saturating_sub(1));
+        let current = shared.engine_index().min(slots.len().saturating_sub(1));
         Self {
             shared,
             slots,
@@ -176,11 +223,12 @@ impl ClientState {
     }
 
     /// Re-sync this client with the shared bank after a hot reload.
-    /// Preserves this client's user state — the active engine index (clamped
-    /// to the new bank) — while rebuilding every engine fresh from the newly
-    /// loaded tables/configs. The zh/en mode is shared on `ServerState`, so it
-    /// is untouched by this per-client reload. Any leftover buffer is returned
-    /// as `commit_text` for the caller to commit first (mirrors NextEngine).
+    /// The engine index is shared (KI-6), so the client re-reads it from
+    /// `ServerState` (already clamped to the new bank by `install()`) while
+    /// rebuilding every engine fresh from the newly loaded tables/configs.
+    /// The zh/en mode is shared on `ServerState` too, so it is untouched by
+    /// this per-client reload. Any leftover buffer is returned as
+    /// `commit_text` for the caller to commit first (mirrors NextEngine).
     /// Returns `(reloaded, commit_text)`.
     pub fn reload(&mut self) -> (bool, Option<String>) {
         if self.last_version == self.shared.version.load(Ordering::Relaxed) {
@@ -199,11 +247,49 @@ impl ClientState {
             }
             _ => None,
         };
-        let cur = self.current;
         self.last_version = self.shared.version.load(Ordering::Relaxed);
         self.slots = bank.iter().map(clone_slot).collect();
-        self.current = cur.min(self.slots.len() - 1);
+        self.current = self.shared.engine_index().min(self.slots.len() - 1);
         (true, commit_text)
+    }
+
+    /// KI-6: the shared engine index changed (another connection ran
+    /// `NextEngine` — e.g. the tray right-click). Switch this client's live
+    /// engine to `idx`: commit the leftover buffer on the old engine first
+    /// (mirrors the NextEngine reply), clear pagination, and return the push
+    /// payload (`Commit? + EngineChanged + Config`) — the same shape as the
+    /// hot-reload push. An out-of-range `idx` (this client's slots are stale
+    /// before a hot reload lands) returns empty: `reload()` rebuilds and
+    /// reports the switch instead.
+    pub fn switch_to_engine(&mut self, idx: usize) -> Vec<ServerMessage> {
+        if idx >= self.slots.len() {
+            return Vec::new();
+        }
+        let mut msgs = Vec::new();
+        if let Some(slot) = self.slots.get_mut(self.current) {
+            let raw_buffer: String = slot.engine.buffer().iter().collect();
+            slot.engine.reset();
+            if !raw_buffer.is_empty() {
+                msgs.push(ServerMessage::Commit { text: raw_buffer });
+            }
+        }
+        self.current = idx;
+        self.all_candidates.clear();
+        self.candidate_page = 0;
+        let slot = &self.slots[idx];
+        msgs.push(ServerMessage::EngineChanged {
+            index: idx,
+            ime_name: slot.ime_name.clone(),
+            chinese: self.shared.chinese_mode(),
+            icon: slot.icon.clone(),
+        });
+        msgs.push(ServerMessage::Config {
+            selkeys: slot.engine.selkeys().to_vec(),
+            space_is_index0: slot.engine.space_is_index0(),
+            candidate_layout_vertical: slot.ui.candidate_layout == CandidateLayout::Vertical,
+            ime_name: slot.ime_name.clone(),
+        });
+        msgs
     }
 
     /// Clear the engine buffer and all pagination state.
@@ -265,6 +351,10 @@ where
     // `changed()` either resolves (we push) or is pending (we proceed), it is
     // never "ready but dropped", so no flip is lost.
     let mut mode_rx = client.shared.subscribe_mode();
+    // KI-6: same broadcast pattern for the shared engine index — a
+    // `NextEngine` from another connection (the tray right-click) must reach
+    // the connection that is typing.
+    let mut engine_rx = client.shared.subscribe_engine();
     loop {
         // The bank changed since this client last synced: re-apply it.
         // Commit the leftover buffer (mirrors NextEngine), notify the adapter,
@@ -290,6 +380,10 @@ where
             // Push batch (is_reply=false): no `Reply` marker, so a client
             // reading its own reply applies this and keeps waiting.
             send_batch(&mut writer, msgs, false).await?;
+            // The reload push already reported the (clamped) shared index —
+            // consume any pending engine trigger so the select! arm below does
+            // not push a second EngineChanged+Config for the same state.
+            let _ = engine_rx.borrow_and_update();
             continue;
         }
 
@@ -299,6 +393,20 @@ where
                 let new_mode = *mode_rx.borrow_and_update();
                 // Push batch (is_reply=false): no `Reply` marker.
                 send_batch(&mut writer, vec![ServerMessage::ModeChanged { chinese: new_mode }], false).await?;
+            }
+            _ = engine_rx.changed() => {
+                let new_idx = *engine_rx.borrow_and_update();
+                // KI-6: another connection switched the shared engine (tray
+                // right-click / Ctrl+Shift elsewhere). Commit this client's
+                // leftover buffer, switch its live engine, and push the new
+                // Config — same shape as the hot-reload push. Out-of-range
+                // (stale slots before a hot reload) is skipped: the reload()
+                // at the loop top rebuilds and reports instead.
+                let msgs = client.switch_to_engine(new_idx);
+                if !msgs.is_empty() {
+                    // Push batch (is_reply=false): no `Reply` marker.
+                    send_batch(&mut writer, msgs, false).await?;
+                }
             }
             line_res = tokio::time::timeout(RELOAD_POLL, lines.next_line()) => {
                 match line_res {
@@ -313,10 +421,14 @@ where
                             }
                         };
                         let prev_mode = client.shared.chinese_mode();
+                        let prev_engine = client.shared.engine_index();
                         let responses = process_message(msg, &mut client);
                         // B35: compute BEFORE send_batch moves `responses`.
                         let carried_mode =
                             responses.iter().any(|m| matches!(m, ServerMessage::ModeChanged { .. }));
+                        // KI-6: same double-send guard for the engine index.
+                        let carried_engine =
+                            responses.iter().any(|m| matches!(m, ServerMessage::EngineChanged { .. }));
                         // Reply batch (is_reply=true): first line is `Reply`, so the
                         // client stops after this batch (pushes ahead of it are
                         // applied and kept waiting for — and never mistaken for —
@@ -337,6 +449,13 @@ where
                             // receiver to the latest published value, so the next
                             // `mode_rx.changed()` in select! is pending again.
                             let _ = mode_rx.borrow_and_update();
+                        }
+                        // KI-6: same rule for the shared engine index — the
+                        // NextEngine reply already carried `EngineChanged`, so
+                        // eat this client's own watch trigger (other clients
+                        // still get their push).
+                        if client.shared.engine_index() != prev_engine && carried_engine {
+                            let _ = engine_rx.borrow_and_update();
                         }
                     }
                     Ok(Ok(None)) => break, // client closed
@@ -402,9 +521,10 @@ fn process_message(msg: ClientMessage, state: &mut ClientState) -> Vec<ServerMes
         return vec![ServerMessage::None];
     }
 
-    // GetStatus: report this client's own mode/engine
+    // GetStatus: report the shared mode/engine (KI-6: the engine index is
+    // shared, so the tray's poll reflects the engine the typing app uses).
     if msg == ClientMessage::GetStatus {
-        let cur = state.current;
+        let cur = state.shared.engine_index().min(state.slots.len() - 1);
         return vec![ServerMessage::Status {
             chinese: state.shared.chinese_mode(),
             engine_index: cur,
@@ -415,18 +535,25 @@ fn process_message(msg: ClientMessage, state: &mut ClientState) -> Vec<ServerMes
 
     // GetEngines: return list of all loaded engines
     if msg == ClientMessage::GetEngines {
+        let active_idx = state.shared.engine_index();
         let engines = state.slots.iter().enumerate().map(|(i, s)| EngineInfo {
             index: i,
             ime_name: s.ime_name.clone(),
             icon: s.icon.clone(),
-            active: i == state.current,
+            active: i == active_idx,
         }).collect();
         return vec![ServerMessage::EngineList { engines }];
     }
 
-    // NextEngine: cycle EN → Engine[0] ZH → Engine[1] ZH → … → EN (per client)
+    // NextEngine: cycle EN → Engine[0] ZH → Engine[1] ZH → … → EN.
+    // KI-6: the index is SHARED (like the zh/en mode from B35) — the cycle
+    // advances the shared index, and every other connection picks it up
+    // through the `engine_tx` watch push in `handle_client`.
     if msg == ClientMessage::NextEngine {
+        // The leftover buffer lives on this client's live engine (`current`);
+        // the cycle advances from the shared index.
         let cur = state.current;
+        let shared_cur = state.shared.engine_index().min(state.slots.len() - 1);
         let chinese = state.shared.chinese_mode();
 
         // Commit any in-progress buffer before switching
@@ -436,15 +563,16 @@ fn process_message(msg: ClientMessage, state: &mut ClientState) -> Vec<ServerMes
         let (next_idx, next_chinese) = if !chinese {
             // EN → Engine[0] in Chinese mode
             (0, true)
-        } else if cur + 1 < state.slots.len() {
+        } else if shared_cur + 1 < state.slots.len() {
             // ZH Engine[n] → ZH Engine[n+1]
-            (cur + 1, true)
+            (shared_cur + 1, true)
         } else {
             // ZH last engine → EN, reset to Engine[0]
             (0, false)
         };
 
         state.current = next_idx;
+        state.shared.set_engine_index(next_idx);
         state.shared.set_chinese_mode(next_chinese);
         state.slots[next_idx].engine.reset();
 
@@ -767,6 +895,14 @@ a' 丁
         )
     }
 
+    /// The same template engine under a different IME name (KI-6 multi-engine
+    /// tests need to tell the engines apart in the replies).
+    fn template_slot_named(name: &str) -> EngineSlot {
+        let mut slot = template_slot();
+        slot.ime_name = name.to_string();
+        slot
+    }
+
     /// B20 core: one client's in-progress composition must survive another
     /// client's Activate/reset. Old global ServerState wiped both.
     #[test]
@@ -817,6 +953,91 @@ a' 丁
         assert!(!a.shared.chinese_mode());
         let out_a = process_message(ClientMessage::KeyEvent { key: 'a', modifiers: Default::default() }, &mut a);
         assert!(out_a.iter().any(|m| matches!(m, ServerMessage::Commit { ref text } if text == "a")), "English a commits literal: {out_a:?}");
+    }
+
+    /// KI-6: `NextEngine` advances the SHARED engine index (like the shared
+    /// mode from B35), so a tray-connection switch is visible to the typing
+    /// client: its `GetStatus` reports the new engine, and the watch-driven
+    /// `switch_to_engine` sync moves its live engine to the new slot.
+    #[test]
+    fn ki6_next_engine_switches_the_shared_index() {
+        let shared = Arc::new(ServerState::new_multi(vec![
+            template_slot_named("A"),
+            template_slot_named("B"),
+        ]));
+        let mut a = ClientState::new(Arc::clone(&shared)); // the typing app
+        let mut b = ClientState::new(Arc::clone(&shared)); // the tray
+
+        // b cycles: EN → A ZH → B ZH.
+        process_message(ClientMessage::NextEngine, &mut b);
+        assert!(shared.chinese_mode(), "EN → engine 0 in Chinese");
+        assert_eq!(shared.engine_index(), 0);
+        process_message(ClientMessage::NextEngine, &mut b);
+        assert_eq!(shared.engine_index(), 1, "the shared index must advance");
+        assert_eq!(b.current, 1);
+
+        // a never sent NextEngine, yet its GetStatus reports the shared engine.
+        let out = process_message(ClientMessage::GetStatus, &mut a);
+        assert!(
+            out.iter().any(|m| matches!(m, ServerMessage::Status { engine_index: 1, ref ime_name, .. } if ime_name == "B")),
+            "a must see the shared engine B: {out:?}"
+        );
+
+        // a's engine_rx watch arm (handle_client) syncs its live engine.
+        let push = a.switch_to_engine(shared.engine_index());
+        assert_eq!(a.current, 1, "a's mirror follows the shared index");
+        assert!(
+            push.iter().any(|m| matches!(m, ServerMessage::EngineChanged { index: 1, ref ime_name, .. } if ime_name == "B")),
+            "push must carry EngineChanged: {push:?}"
+        );
+        assert!(
+            push.iter().any(|m| matches!(m, ServerMessage::Config { ref ime_name, .. } if ime_name == "B")),
+            "push must carry the new Config: {push:?}"
+        );
+    }
+
+    /// KI-6: the cross-client engine switch commits the typing client's own
+    /// leftover buffer first (per-client buffer, B20 — mirrors the NextEngine
+    /// reply), then clears the old engine.
+    #[test]
+    fn ki6_engine_switch_push_commits_leftover_buffer() {
+        let shared = Arc::new(ServerState::new_multi(vec![
+            template_slot_named("A"),
+            template_slot_named("B"),
+        ]));
+        shared.set_chinese_mode(true);
+        let mut a = ClientState::new(Arc::clone(&shared));
+
+        // a composes 'a' on engine 0.
+        let out = process_message(ClientMessage::KeyEvent { key: 'a', modifiers: Default::default() }, &mut a);
+        assert!(out.iter().any(|m| matches!(m, ServerMessage::Preedit { .. })), "{out:?}");
+        assert_eq!(a.slots[0].engine.buffer(), &['a']);
+
+        // Another connection switches the shared engine 0 → 1.
+        shared.set_engine_index(1);
+        let push = a.switch_to_engine(shared.engine_index());
+        assert!(
+            push.iter().any(|m| matches!(m, ServerMessage::Commit { ref text } if text == "a")),
+            "leftover buffer must be committed first: {push:?}"
+        );
+        assert!(a.slots[0].engine.buffer().is_empty(), "old engine cleared");
+        assert_eq!(a.current, 1);
+    }
+
+    /// KI-6: `install()` keeps the shared engine index valid when the bank
+    /// shrinks (hot reload removing engines must not leave a dangling index).
+    #[test]
+    fn ki6_install_clamps_shared_index() {
+        let shared = ServerState::new_multi(vec![
+            template_slot_named("A"),
+            template_slot_named("B"),
+            template_slot_named("C"),
+        ]);
+        shared.set_engine_index(2);
+        assert_eq!(shared.engine_index(), 2);
+
+        shared.install(vec![template_slot_named("A")]);
+        assert_eq!(shared.engine_index(), 0, "index must clamp to the smaller bank");
     }
 
     /// Hot reload: after `install()` swaps the bank, `reload()` re-syncs the

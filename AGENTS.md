@@ -1126,6 +1126,31 @@ this file apply to macOS too.
       display name 虎崎輸入法, minimum macOS 14.0), copies it to `~/Library/Input Methods/`, and
       registers it. `make -C macos log` tails the IMK debug log.
 
+### 8.30 2026-10-14 — KI-6: the tray engine switch did not reach the typing app
+
+- **Problem:** with 2 or more engines, a tray right-click (`NextEngine`) changed only the tray's
+  own engine index. The application that was typing stayed on the old engine (Known Issue 6).
+- **Cause:** `NextEngine` changed the per-client `current` index of the connection that sent it.
+  The zh/en mode is shared globally (B35), but the engine index was not.
+- **Fix (daemon, `hukiime-socket/src/server.rs`):** the engine index is now **shared globally**,
+  like the mode. `ServerState` holds `engine_index: AtomicUsize` + `engine_tx:
+  watch::Sender<usize>`. `set_engine_index()` publishes only on a real change (the B10 no-op rule).
+  `NextEngine` advances the shared index; every other connection picks it up through a third
+  `tokio::select!` branch (`engine_rx`) and pushes `Commit` (its own leftover buffer, per-client
+  B20) + `EngineChanged` + `Config` — the same shape as the hot-reload push. `ClientState.current`
+  is now a mirror, synced at connect, on `reload()`, and on the watch push. `install()` clamps the
+  shared index when the bank shrinks. The B35 sender-side double-send guard now covers the engine
+  watch too (`carried_engine` → `borrow_and_update()`). This **reverses** the per-client engine
+  index from B20/8.22; the buffer, candidates, and page stay per client.
+- **Adapters:** no change. The Wayland adapter already applies `EngineChanged`/`Config` pushes;
+  GTK3, Qt6, and XIM apply `Config` (selkeys + `space_is_index0`) and skip `EngineChanged`.
+- **Test:** 3 new `server.rs` tests (shared index across clients, leftover-buffer commit on the
+  switch push, `install()` clamp); hukiime-socket 14/14. A live isolated-daemon test (2 engines,
+  2 connections): the tray switched A → B, the typing client received exactly one
+  `[EngineChanged, Config]` push, then its `a` key committed the B engine's character; the reverse
+  direction (app → tray push), the no-op case (index unchanged → no engine push), and the
+  last-engine → EN reset (index 1 → 0 → both pushes) also pass, with no protocol desync.
+
 ---
 
 ## 9. Fixed Bugs B1–B23 (all closed)
@@ -1286,7 +1311,7 @@ Key code locations:
 | Per-client state (B20) | `crates/hukiime-socket/src/server.rs:152` (ClientState), `:138` (clone_slot) |
 | process_message main state machine (per-client) | `crates/hukiime-socket/src/server.rs:393` |
 | Pagination interception (page>0 selkey) | `crates/hukiime-socket/src/server.rs:567,587` |
-| NextEngine cycle (per-client) | `crates/hukiime-socket/src/server.rs:428` |
+| NextEngine cycle (shared index, KI-6) | `crates/hukiime-socket/src/server.rs` (`set_engine_index` + `engine_rx` arm) |
 | Shift-tap NUL sentinel | `crates/hukiime-socket/src/switching.rs:19` (`detect_switch`) |
 | Wayland key routing (14 branches) | `crates/hukiime-wayland/src/lib.rs:838-1030` |
 | Sticky routing (forwarded_keys) | `crates/hukiime-wayland/src/lib.rs:553,850-852` |
@@ -1352,14 +1377,8 @@ Key code locations:
    (B32, 2026-09-01)**: the Qt6 module now uses a 350 ms `QTimer` tap-detection fallback, so a lone
    Shift changes the mode even when Qt drops the *release* event after focus; a Shift+letter combo
    (a letter pressed before the release) correctly does **not** change the mode.
-6. **Tray right-click does not change the typing app's engine** (found 2026-10-14, verified from
-   code, not yet fixed): `ClientMessage::NextEngine` changes only the **per-client** `current` index
-   of the connection that sent it — here the tray's own `ClientState`
-   (`crates/hukiime-socket/src/server.rs:428`). The mode is shared globally (B35), but the engine
-   index is not. So with 2 or more engines, a tray right-click changes the tray's own state and the
-   `EngineChanged` push, while the application that is typing stays on the old engine. The Wayland
-   Ctrl+Shift path and the macOS Ctrl+Shift path are not affected (they send `NextEngine` from the
-   adapter that is typing). A fix needs a shared engine index (like `chinese_mode`) or a broadcast.
+6. ~~**Tray right-click does not change the typing app's engine**~~ — **RESOLVED (KI-6,
+   2026-10-14)**: see 8.30. The engine index is now shared globally, like the mode (B35).
 
 ---
 
@@ -1401,14 +1420,14 @@ Key code locations:
     initialization.
 20. Temp files go to `/tmp/ramdisk/`, not `/tmp/`.
 21. Multi-engine config: `~/.config/hukiime/engines.toml` has priority over the CLI arguments.
-22. `EngineSlot` is the per-engine unit in `ServerState.slots`; `ServerState.current` = the active
-    index (per client).
+22. `EngineSlot` is the per-engine unit in `ServerState.slots`; the active engine index is
+    **shared** on `ServerState` (KI-6); `ClientState.current` is a per-connection mirror of it.
 23. `SetChineseMode` uses the struct variant `{ chinese: bool }` — a serde internally-tagged enum
     cannot serialize a newtype variant that holds a primitive (bool, int, ...).
 24. Ctrl+Shift detection: put it in the `ctrl_held && is_shift_key` branch, before the
     `ctrl_held || alt_held` forward.
-25. Tray SNI: left-click = change zh/en (`SetChineseMode`), right-click = `NextEngine` (see Known
-    Issue 6); the icon comes from a PNG or the text fallback.
+25. Tray SNI: left-click = change zh/en (`SetChineseMode`), right-click = `NextEngine` (shared
+    engine index, KI-6); the icon comes from a PNG or the text fallback.
 26. Icon search order: `~/.config/hukiime/icons/{stem}.png` → `~/Projects/hukiime/icons/{stem}.png`.
 27. `hukiime-ctl add --portal` uses zenity (which wraps the XDG portal on modern desktops).
 28. After a release rebuild: `cargo build --release -p hukiime-cli -p hukiime-tray`; install

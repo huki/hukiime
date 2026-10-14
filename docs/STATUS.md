@@ -1,7 +1,7 @@
 # Development Status Tracker
 
-Last updated: 2026-10-14 (rewritten in ASD-STE100; macOS branch facts added; the tray
-`NextEngine` finding added as an open item)
+Last updated: 2026-10-14 (rewritten in ASD-STE100; macOS branch facts added; KI-6 fixed —
+the shared engine index)
 
 This file tracks **progress** only. The status marks are:
 
@@ -82,7 +82,7 @@ numbers are the same in both files.
 
 | ID | Item | Status | Notes |
 |---|---|---|---|
-| KI-6 | The tray right-click (`NextEngine`) changes only the tray's own engine index. With 2 or more engines, the application that is typing stays on the old engine. | [ ] | Found 2026-10-14 and verified from code. `NextEngine` changes the per-client `current` index of the connection that sent it (`crates/hukiime-socket/src/server.rs:428`). The mode is shared globally (B35); the engine index is not. The Wayland Ctrl+Shift path and the macOS Ctrl+Shift path are not affected. A fix needs a shared engine index (like `chinese_mode`) or a broadcast. |
+| KI-6 | The tray right-click (`NextEngine`) changes only the tray's own engine index. With 2 or more engines, the application that is typing stays on the old engine. | [x] | Fixed 2026-10-14. `NextEngine` changed the per-client `current` index of the connection that sent it. The mode is shared globally (B35); the engine index was not. Fix: the engine index is now **shared globally**. `ServerState` holds `engine_index: AtomicUsize` + `engine_tx: watch::Sender<usize>`. `set_engine_index()` publishes only on a real change. Every connection picks the change up through a third `tokio::select!` branch, and pushes `Commit` (its own leftover buffer) + `EngineChanged` + `Config`. `install()` clamps the shared index when the bank shrinks. 3 new server.rs tests; hukiime-socket 14/14; a live isolated-daemon test passed both directions. See AGENTS.md 8.30. |
 | — | xkbcommon integration | [ ] | The Wayland adapter uses a hardcoded US keyboard evdev mapping. |
 | — | Chewing (Bopomofo) engine | [ ] | `ChewingEngine: ImeEngine`. |
 | — | Windows TSF: preedit + candidate window + VM testing | [ ] | The skeleton is on branch `windows-dev`. |
@@ -94,6 +94,25 @@ numbers are the same in both files.
 ## 3. Work Log
 
 Newest first. Each entry states what the code does now.
+
+### 2026-10-14 — KI-6: the shared engine index
+
+- [x] **KI-6**: With 2 or more engines, a tray right-click (`NextEngine`) changed only the tray's
+      own engine index. The application that was typing stayed on the old engine.
+  - **Cause:** The engine index was per-client (B20). The zh/en mode is shared (B35), but the
+        engine index was not.
+  - **Fix:** The engine index is now **shared globally**. `ServerState` gained `engine_index:
+        AtomicUsize` + `engine_tx: watch::Sender<usize>`. `set_engine_index()` publishes only on a
+        real change (the B10 no-op rule). `handle_client` gained a third `tokio::select!` branch
+        (`engine_rx`). It pushes `Commit` (the client's own leftover buffer) + `EngineChanged` +
+        `Config` — the same shape as the hot-reload push. `ClientState.current` is a mirror. It
+        syncs at connect, on `reload()`, and on the watch push. `install()` clamps the shared index
+        when the bank shrinks. The B35 sender-side double-send guard now covers the engine watch
+        too (`carried_engine`). The adapters need no change.
+  - **Test:** 3 new server.rs tests. hukiime-socket 14/14. A live isolated-daemon test (2 engines,
+        2 connections) passed both directions, the no-op case, and the last-engine → EN reset. See
+        AGENTS.md 8.30.
+  - Files: `crates/hukiime-socket/src/server.rs`.
 
 ### 2026-10-14 — documentation
 
