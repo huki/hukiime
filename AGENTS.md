@@ -1104,10 +1104,12 @@ and KI-6. The engine code is the same (only a clippy refactor in `handle_candida
 added tests), so all engine rules in this file apply to macOS too.
 
 - [x] `crates/hukiime-macos/` — a Rust cdylib that puts `TableEngine` behind a C ABI. `crates/
-      hukiime-macos/hukiime_macos.h` declares **13 exports**: create/destroy, `process_key`, `preedit`,
-      `candidates`, `can_extend`, `reset`, `set_chinese_mode`, `chinese_mode`, `ime_name`,
-      `rebuild`, and the engines.toml load helpers. One FFI call in, one JSON value out. There is
-      no daemon, no socket, and no batch protocol (same bypass pattern as Android).
+      hukiime-macos/hukiime_macos.h` declares **13 exports**: `hukiime_create`/`hukiime_destroy`,
+      `process_key`, `get_preedit`, `get_candidates`, `get_selkeys`, `can_extend`,
+      `space_is_index0`, `get_ime_name`, `reset`, `free_string`, and the two engines.toml helpers
+      (`load_engines_json`/`save_engines_json`). The zh/en mode lives on the Swift side (per
+      `IMKInputController`), not in the FFI. One FFI call in, one JSON value out. There
+      is no daemon, no socket, and no batch protocol (same bypass pattern as Android).
 - [x] `macos/Sources/` — 7 Swift files, about 840 lines, an `IMKInputController` (IMKit) adapter.
   - Key routing follows the GTK3/XIM ladder: Chinese mode + root key/selkey → engine; editing keys
     while not composing → pass through; Shift tap via `flagsChanged` (no timer needed on macOS);
@@ -1475,7 +1477,7 @@ Key code locations:
 1. Build: `make -C macos bundle` (it builds `crates/hukiime-macos` as a cdylib, then the Swift .app,
     then copies to `~/Library/Input Methods/`).
 2. Bundle id `com.hukiime.inputmethod.dayi`, display name 虎崎輸入法, minimum macOS 14.0.
-3. The engine is reached through the C ABI in `crates/hukiime-macos/include/hukiime_macos.h`
+3. The engine is reached through the C ABI in `crates/hukiime-macos/hukiime_macos.h`
    (13 exports). There is no daemon and no socket.
 4. PgUp = 116, PgDn = 121 (macOS virtual key codes).
 5. The candidate list is the system `IMKCandidates`, fed only the current page, with an

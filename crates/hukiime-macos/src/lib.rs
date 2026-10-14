@@ -46,10 +46,13 @@ struct MacEnginesConfig {
 
 /// Create a new engine from .cin and .toml content strings.
 /// Returns null on parse failure. Caller must call hukiime_destroy().
+///
+/// # Safety
+/// `cin` and `toml` must be valid pointers to NUL-terminated C strings.
 #[no_mangle]
-pub extern "C" fn hukiime_create(cin: *const c_char, toml: *const c_char) -> *mut c_void {
-    let cin_str = unsafe { CStr::from_ptr(cin).to_str().unwrap_or("") };
-    let toml_str = unsafe { CStr::from_ptr(toml).to_str().unwrap_or("") };
+pub unsafe extern "C" fn hukiime_create(cin: *const c_char, toml: *const c_char) -> *mut c_void {
+    let cin_str = CStr::from_ptr(cin).to_str().unwrap_or("");
+    let toml_str = CStr::from_ptr(toml).to_str().unwrap_or("");
 
     let table = match parse_cin(cin_str) {
         Ok(t) => t,
@@ -78,80 +81,110 @@ pub extern "C" fn hukiime_create(cin: *const c_char, toml: *const c_char) -> *mu
 ///   {"type":"commit_and_compose","text":"...","next":{...}}
 ///   {"type":"reset"}
 ///   {"type":"none"}
+///
+/// # Safety
+/// `ptr` must be null, or a live pointer from hukiime_create (not yet destroyed).
 #[no_mangle]
-pub extern "C" fn hukiime_process_key(ptr: *mut c_void, key: u32) -> *mut c_char {
+pub unsafe extern "C" fn hukiime_process_key(ptr: *mut c_void, key: u32) -> *mut c_char {
     if ptr.is_null() { return to_cstring(r#"{"type":"none"}"#); }
-    let m = unsafe { engine_ref(ptr) };
+    let m = engine_ref(ptr);
     let ch = char::from_u32(key).unwrap_or('\0');
     to_cstring(output_to_json(&m.engine.process_key(ch)))
 }
 
 /// Current preedit string. Free with hukiime_free_string.
+///
+/// # Safety
+/// `ptr` must be null, or a live pointer from hukiime_create (not yet destroyed).
 #[no_mangle]
-pub extern "C" fn hukiime_get_preedit(ptr: *mut c_void) -> *mut c_char {
+pub unsafe extern "C" fn hukiime_get_preedit(ptr: *mut c_void) -> *mut c_char {
     if ptr.is_null() { return to_cstring(""); }
-    to_cstring(unsafe { engine_ref(ptr) }.engine.preedit())
+    to_cstring(engine_ref(ptr).engine.preedit())
 }
 
 /// Current candidates as JSON array. Free with hukiime_free_string.
+///
+/// # Safety
+/// `ptr` must be null, or a live pointer from hukiime_create (not yet destroyed).
 #[no_mangle]
-pub extern "C" fn hukiime_get_candidates(ptr: *mut c_void) -> *mut c_char {
+pub unsafe extern "C" fn hukiime_get_candidates(ptr: *mut c_void) -> *mut c_char {
     if ptr.is_null() { return to_cstring("[]"); }
-    to_cstring(serde_json::to_string(unsafe { engine_ref(ptr) }.engine.candidates()).unwrap_or_default())
+    to_cstring(serde_json::to_string(engine_ref(ptr).engine.candidates()).unwrap_or_default())
 }
 
 /// Selection keys as plain string. Free with hukiime_free_string.
+///
+/// # Safety
+/// `ptr` must be null, or a live pointer from hukiime_create (not yet destroyed).
 #[no_mangle]
-pub extern "C" fn hukiime_get_selkeys(ptr: *mut c_void) -> *mut c_char {
+pub unsafe extern "C" fn hukiime_get_selkeys(ptr: *mut c_void) -> *mut c_char {
     if ptr.is_null() { return to_cstring(""); }
-    let s: String = unsafe { engine_ref(ptr) }.engine.selkeys().iter().collect();
+    let s: String = engine_ref(ptr).engine.selkeys().iter().collect();
     to_cstring(s)
 }
 
 /// Returns 1 if the given key can extend the current buffer (i.e. buffer + key
 /// is a valid prefix of a longer entry). Adapter should route such keys to
 /// hukiime_process_key rather than committing a candidate (B26/B27 parity).
+///
+/// # Safety
+/// `ptr` must be null, or a live pointer from hukiime_create (not yet destroyed).
 #[no_mangle]
-pub extern "C" fn hukiime_can_extend(ptr: *mut c_void, key: u32) -> u8 {
+pub unsafe extern "C" fn hukiime_can_extend(ptr: *mut c_void, key: u32) -> u8 {
     if ptr.is_null() {
         return 0;
     }
-    let engine = unsafe { engine_ref(ptr) };
+    let engine = engine_ref(ptr);
     let ch = char::from_u32(key).unwrap_or('\0');
     engine.engine.can_extend(ch) as u8
 }
 
 /// Returns 1 if space selects index 0 (Dayi/Boshiamy style), 0 otherwise.
+///
+/// # Safety
+/// `ptr` must be null, or a live pointer from hukiime_create (not yet destroyed).
 #[no_mangle]
-pub extern "C" fn hukiime_space_is_index0(ptr: *mut c_void) -> u8 {
+pub unsafe extern "C" fn hukiime_space_is_index0(ptr: *mut c_void) -> u8 {
     if ptr.is_null() { return 1; }
-    unsafe { engine_ref(ptr) }.engine.space_is_index0() as u8
+    engine_ref(ptr).engine.space_is_index0() as u8
 }
 
 /// IME name from %tcname/%cname/%ename in the .cin file. Free with hukiime_free_string.
+///
+/// # Safety
+/// `ptr` must be null, or a live pointer from hukiime_create (not yet destroyed).
 #[no_mangle]
-pub extern "C" fn hukiime_get_ime_name(ptr: *mut c_void) -> *mut c_char {
+pub unsafe extern "C" fn hukiime_get_ime_name(ptr: *mut c_void) -> *mut c_char {
     if ptr.is_null() { return to_cstring(""); }
-    to_cstring(&unsafe { engine_ref(ptr) }.ime_name)
+    to_cstring(&engine_ref(ptr).ime_name)
 }
 
 /// Reset the engine to Idle state.
+///
+/// # Safety
+/// `ptr` must be null, or a live pointer from hukiime_create (not yet destroyed).
 #[no_mangle]
-pub extern "C" fn hukiime_reset(ptr: *mut c_void) {
+pub unsafe extern "C" fn hukiime_reset(ptr: *mut c_void) {
     if ptr.is_null() { return; }
-    unsafe { engine_ref(ptr) }.engine.reset();
+    engine_ref(ptr).engine.reset();
 }
 
 /// Free a string returned by any hukiime_* function.
+///
+/// # Safety
+/// `s` must be null, or a pointer returned by a hukiime_* function, freed once.
 #[no_mangle]
-pub extern "C" fn hukiime_free_string(s: *mut c_char) {
-    if !s.is_null() { unsafe { drop(CString::from_raw(s)) }; }
+pub unsafe extern "C" fn hukiime_free_string(s: *mut c_char) {
+    if !s.is_null() { drop(CString::from_raw(s)); }
 }
 
 /// Destroy the engine and free all resources.
+///
+/// # Safety
+/// `ptr` must be null, or a live pointer from hukiime_create, destroyed once.
 #[no_mangle]
-pub extern "C" fn hukiime_destroy(ptr: *mut c_void) {
-    if !ptr.is_null() { unsafe { drop(Box::from_raw(ptr as *mut EngineWithMeta)) }; }
+pub unsafe extern "C" fn hukiime_destroy(ptr: *mut c_void) {
+    if !ptr.is_null() { drop(Box::from_raw(ptr as *mut EngineWithMeta)); }
 }
 
 // ── FFI: engines.toml management ─────────────────────────────────────────
@@ -160,9 +193,12 @@ pub extern "C" fn hukiime_destroy(ptr: *mut c_void) {
 /// Returns "[]" if file absent. Free with hukiime_free_string.
 ///
 /// JSON: [{"cin":"dayi3.cin","toml":"dayi3.toml","name":"易(3)"},...]
+///
+/// # Safety
+/// `support_dir` must be a valid pointer to a NUL-terminated C string.
 #[no_mangle]
-pub extern "C" fn hukiime_load_engines_json(support_dir: *const c_char) -> *mut c_char {
-    let dir = unsafe { CStr::from_ptr(support_dir).to_str().unwrap_or("") };
+pub unsafe extern "C" fn hukiime_load_engines_json(support_dir: *const c_char) -> *mut c_char {
+    let dir = CStr::from_ptr(support_dir).to_str().unwrap_or("");
     let config: MacEnginesConfig = std::fs::read_to_string(Path::new(dir).join("engines.toml"))
         .ok()
         .and_then(|s| toml::from_str(&s).ok())
@@ -172,13 +208,16 @@ pub extern "C" fn hukiime_load_engines_json(support_dir: *const c_char) -> *mut 
 
 /// Save engines.toml to support_dir from a JSON array string.
 /// Returns 0 on success, -1 on error.
+///
+/// # Safety
+/// `support_dir` and `json` must be valid pointers to NUL-terminated C strings.
 #[no_mangle]
-pub extern "C" fn hukiime_save_engines_json(
+pub unsafe extern "C" fn hukiime_save_engines_json(
     support_dir: *const c_char,
     json: *const c_char,
 ) -> c_int {
-    let dir = unsafe { CStr::from_ptr(support_dir).to_str().unwrap_or("") };
-    let json_str = unsafe { CStr::from_ptr(json).to_str().unwrap_or("[]") };
+    let dir = CStr::from_ptr(support_dir).to_str().unwrap_or("");
+    let json_str = CStr::from_ptr(json).to_str().unwrap_or("[]");
     let engines: Vec<MacEngineEntry> = match serde_json::from_str(json_str) {
         Ok(v) => v,
         Err(_) => return -1,
