@@ -56,6 +56,12 @@ final class EngineManager {
 
     // MARK: - Switching
 
+    func selectIndex(_ idx: Int) {
+        guard idx < slots.count else { return }
+        if idx != currentIndex { current?.engine.reset() }
+        currentIndex = idx
+    }
+
     @discardableResult
     func nextEngine() -> EngineSlot? {
         guard slots.count > 1 else { return current }

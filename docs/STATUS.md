@@ -65,6 +65,7 @@ numbers are the same in both files.
 | B40 | GTK3 + XIM: a raw `write()` to a dead daemon socket raised SIGPIPE and killed the host app or the XIM server when the daemon restarted. | [x] | There was no `MSG_NOSIGNAL` and no SIGPIPE setup anywhere. After a daemon restart, the first write to the old socket killed the whole GTK app (the module lives inside the app process) or the XIM server, so the reconnect logic never ran. Fix: `write()` → `send(..., MSG_NOSIGNAL)` at all 3 sites (GTK3 `send_message` ×2, XIM `ctx_send` ×1). The call returns EPIPE and the reconnect path works. Per-send `MSG_NOSIGNAL` was chosen over process-wide `signal(SIGPIPE, SIG_IGN)` because an IM module must not change the host app's global signal setup. gcc/cmake are clean. |
 | B41 | Qt6: `sendMessage` still used raw `::write()` — the same SIGPIPE kill as B40, missed in the B40 sweep. | [x] | `hukiime_input_context.cpp`: `::write` → `::send(..., MSG_NOSIGNAL)` (same as B40; `readOneBatch` uses `::read` and is not affected). `cmake --build` is clean. |
 | B42 | Daemon: `ClientState::reload()` panicked (the `slots[current]` index) when the client had connected during the B37 bind-then-load window and `install()` later landed the bank. | [x] | `reload()` built `commit_text` by indexing `self.slots[self.current]`. A client built from an **empty** bank has empty live slots, so the first reload after `install()` panicked and the connection was dropped. That defeated B37's "queue on the listener, get a benign reply". Fix: use `self.slots.get(self.current)` — empty slots simply have no buffer to carry over, then the normal rebuild proceeds. New regression test `reload_from_empty_client_slots_does_not_panic`; hukiime-socket 11/11 pass; clippy shows only pre-existing warnings. |
+| B43 | macOS (was "B39" on branch `macos-imkit`; renumbered because master already used B39): two menu-bar icons (one changed picture with the 中/En mode), the Setup window listed no engines, and two engine config formats lived side by side. | [x] | Three causes. **(a)** the leftover `MenuBarController` second `NSStatusItem`; **(b)** `ComponentInputModeDict` in `Info.plist` exposed two TIS modes; **(c)** engines were stored in the legacy `table.cin` + `config.toml`, but Setup and `EngineManager` read only `engines.toml`. Fix: removed `MenuBarController` and the AppDelegate status-item code; the mode is a plain internal `chineseMode` flag (Shift tap / Ctrl+Space / IMK menu); `HukiimeInputController.menu()` override = mode toggle + engine list (`selectIndex`) + "Open Setup…"; `Info.plist` sets `tsInputMethodIconFileKey = dayi3.tiff` + `CFBundleIconFile = dayi3`, no `ComponentInputModeDict`; `Makefile` gained an `icns` target (`icons/dayi3.png` → `iconutil`); config unified on `engines.toml` (`[[engine]]`) for Setup and `EngineManager.load()` (legacy fallback kept). macOS now matches the vChewing/OpenVanilla convention. `make clean && make && make install` green, one TIS source confirmed. See AGENTS.md 8.31. |
 
 ### Low priority
 
@@ -94,6 +95,19 @@ numbers are the same in both files.
 ## 3. Work Log
 
 Newest first. Each entry states what the code does now.
+
+### 2026-10-21 — merge: the unpushed B43 macOS UX commit (was B39 on the branch)
+
+- [x] The 2026-09-06 macOS UX commit (one static icon + IMK menu + `engines.toml` unification)
+      was on `macos-imkit` but was never pushed, so the 2026-10-14 merge did not include it.
+      `macos-imkit` was pushed and merged into `master` again. Only `AGENTS.md` and
+      `docs/STATUS.md` conflicted; all code merged cleanly.
+  - The docs renamed the fix **B43** (the branch had called it B39, which collides with
+    master's B39 Qt6 fix; the branch's B37 macOS-port id was also dropped — it is covered by
+    8.29 in `AGENTS.md`).
+  - **Next:** rebuild and live-test the macOS app on this Mac (`make -C macos bundle`),
+    confirm the single static icon, the IMK menu (mode + engine list + Setup), and that the
+    KI-6 shared daemon index is unaffected (macOS uses the in-process FFI, not the daemon).
 
 ### 2026-10-14 — merge: `macos-imkit` into `master`
 

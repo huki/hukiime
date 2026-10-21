@@ -1122,6 +1122,8 @@ added tests), so all engine rules in this file apply to macOS too.
     extend the buffer. Fixed with the same `!canExtend` guard as Android B26/B27.
   - A menu-bar `NSStatusItem` shows 中/EN and toggles the mode. Note: `chineseMode` is
     per-`IMKInputController` (per app), so the menu-bar icon can disagree with the focused app.
+    (This was superseded by B43 on 2026-10-21, see 8.31: the icon is now static and the second
+    `NSStatusItem` is gone.)
   - Engine configuration comes from `~/Library/Application Support/Hukiime/engines.toml`, read
     through the FFI `rebuild`/load helpers.
 - [x] Build and install: `make -C macos bundle` builds the .app (`com.hukiime.inputmethod.dayi`,
@@ -1152,6 +1154,36 @@ added tests), so all engine rules in this file apply to macOS too.
   `[EngineChanged, Config]` push, then its `a` key committed the B engine's character; the reverse
   direction (app → tray push), the no-op case (index unchanged → no engine push), and the
   last-engine → EN reset (index 1 → 0 → both pushes) also pass, with no protocol desync.
+
+### 8.31 2026-10-21 — B43: one static macOS icon + the IMK menu (merged from `macos-imkit`)
+
+This work was done on branch `macos-imkit` on 2026-09-06 as "B39". The branch commit was never
+pushed before the 10-14 merge, so it entered `master` with this second merge. On the branch the
+id collided with master's B39 (Qt6 dead branches), so the docs renamed it **B43**.
+
+- **Problem (macOS):** two menu-bar icons — the IMK icon plus a second `NSStatusItem` that
+  changed picture with the 中/En mode; the Setup window listed no engines; two engine config
+  formats lived side by side.
+- **Causes:** (a) the old `MenuBarController` code path (a second `NSStatusItem`); (b)
+  `ComponentInputModeDict` in `Info.plist` exposed two TIS modes (`.chinese`/`.english`);
+  (c) engines were stored in the legacy `table.cin` + `config.toml`, but Setup and
+  `EngineManager` read only `engines.toml`.
+- **Fix (Swift):** removed `MenuBarController` and the `AppDelegate` status-item code. The
+  中/En mode is now a plain internal `chineseMode` flag (Shift tap / Ctrl+Space / IMK menu).
+  `HukiimeInputController` gained a `menu()` override: mode toggle + engine list
+  (`EngineManager.slots` + `selectIndex(_:)`) + "Open Setup…".
+- **Fix (bundle):** `Info.plist` sets `tsInputMethodIconFileKey = dayi3.tiff` and
+  `CFBundleIconFile = dayi3`, no `ComponentInputModeDict`. `Makefile` gained an `icns` target
+  (`icons/dayi3.png` → `iconutil -c icns`); `bundle` depends on it.
+- **Fix (config):** `~/Library/Application Support/Hukiime/engines.toml` (`[[engine]]` entries)
+  is the one path for Setup and `EngineManager.load()`; the legacy `table.cin`/`config.toml`
+  fallback is kept for old installs.
+- **Platform note:** macOS now matches vChewing/OpenVanilla convention — static icon, the mode
+  does not change the picture, the IMK menu owns mode/engine/Setup. Linux/Windows/Android keep
+  their own icon-switch convention.
+- **Interaction with KI-6:** the IMK menu switches engines through the in-process FFI
+  (`selectIndex`), not through the daemon, so the KI-6 shared daemon index does not apply to
+  macOS. Live check on the Mac is still to do.
 
 ---
 
