@@ -5,7 +5,7 @@ DYLIB_DST  := $(BUNDLE)/Frameworks/libhukiime_macos.dylib
 MIN_OS     := 14.0
 ICON_NAME  := dayi3
 
-.PHONY: all rust swift icns bundle install clean
+.PHONY: all rust swift icns bundle install uninstall clean test
 
 all: bundle
 
@@ -84,3 +84,12 @@ uninstall:
 
 clean:
 	rm -rf Hukiime.app
+
+# Unit tests for the Foundation-only sources (ImeOutput + CandidateLogic).
+# Run on a Mac (needs the Xcode/Swift toolchain XCTest). The IMKit controller
+# itself is not unit-testable headless, so it is not compiled here.
+CORE_SRC := Sources/ImeOutput.swift Sources/CandidateLogic.swift
+test:
+	swiftc -o /tmp/opencode/hukiime-macos-tests \
+		$(CORE_SRC) Tests/HukiimeTests.swift -framework XCTest && \
+		/tmp/opencode/hukiime-macos-tests

@@ -1,6 +1,6 @@
 import Foundation
 
-indirect enum ImeOutput {
+indirect enum ImeOutput: Equatable {
     case none
     case reset
     case preedit(String)

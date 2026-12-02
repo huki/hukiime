@@ -51,7 +51,7 @@ class HukiimeInputController: IMKInputController {
         if composing {
             switch event.keyCode {
             case 116: // Page Up
-                if currentPage > 0 {
+                if CandidateLogic.canPageUp(page: currentPage) {
                     isChangingPage = true
                     currentPage -= 1
                     updateCandidatesPage()
@@ -60,7 +60,7 @@ class HukiimeInputController: IMKInputController {
                 }
                 return true
             case 121: // Page Down
-                if (currentPage + 1) * pageSize < allCandidates.count {
+                if CandidateLogic.canPageDown(count: allCandidates.count, page: currentPage) {
                     isChangingPage = true
                     currentPage += 1
                     updateCandidatesPage()
@@ -86,7 +86,7 @@ class HukiimeInputController: IMKInputController {
             if !eng.canExtend(scalar) {
                 if scalar.value == 0x20 && eng.spaceIsIndex0 {
                     // Out-of-range space: consume, commit nothing (B3 parity)
-                    let absIdx = currentPage * pageSize
+                    let absIdx = CandidateLogic.absIndex(page: currentPage, rel: 0)
                     if absIdx < allCandidates.count {
                         let word = allCandidates[absIdx]
                         clearPreedit(client: sender); hideCandidates()
@@ -95,10 +95,10 @@ class HukiimeInputController: IMKInputController {
                     }
                     return true
                 }
-                if let selIdx = eng.selkeys.firstIndex(of: ch) {
+                if let relIdx = CandidateLogic.selkeyRelIndex(
+                    selkeys: eng.selkeys, key: ch, spaceIsIndex0: eng.spaceIsIndex0) {
                     // Out-of-range selkey: consume, commit nothing (B3 parity)
-                    let relIdx = eng.spaceIsIndex0 ? selIdx + 1 : selIdx
-                    let absIdx = currentPage * pageSize + relIdx
+                    let absIdx = CandidateLogic.absIndex(page: currentPage, rel: relIdx)
                     if absIdx < allCandidates.count {
                         let word = allCandidates[absIdx]
                         clearPreedit(client: sender); hideCandidates()
@@ -266,13 +266,10 @@ class HukiimeInputController: IMKInputController {
     private var allCandidates: [String] = []
     private var currentCandidates: [String] = []
     private var currentPage: Int = 0
-    private let pageSize = 10
     private var isChangingPage = false
 
     private func updateCandidatesPage() {
-        let start = currentPage * pageSize
-        let end = min(start + pageSize, allCandidates.count)
-        currentCandidates = start < end ? Array(allCandidates[start..<end]) : []
+        currentCandidates = CandidateLogic.pageSlice(allCandidates, page: currentPage)
     }
 
     override func candidates(_ sender: Any!) -> [Any]! {
