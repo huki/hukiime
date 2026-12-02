@@ -1,5 +1,9 @@
 use cin_parser::CinTable;
 use sidecar::SidecarConfig;
+use std::sync::Arc;
+
+#[cfg(test)]
+mod properties;
 
 // ── State machine output ──────────────────────────────────────
 
@@ -51,8 +55,10 @@ enum State {
 }
 
 pub struct TableEngine {
-    table: CinTable,
-    config: SidecarConfig,
+    /// Shared by `Arc`: per-connection engines (`clone_box`, B20) clone the
+    /// definition in O(1) instead of deep-copying the whole trie.
+    table: Arc<CinTable>,
+    config: Arc<SidecarConfig>,
     state: State,
     buffer: Vec<char>,
     candidates: Vec<String>,
@@ -61,8 +67,8 @@ pub struct TableEngine {
 impl TableEngine {
     pub fn new(table: CinTable, config: SidecarConfig) -> Self {
         Self {
-            table,
-            config,
+            table: Arc::new(table),
+            config: Arc::new(config),
             state: State::Idle,
             buffer: Vec::new(),
             candidates: Vec::new(),
@@ -103,6 +109,12 @@ impl TableEngine {
         if key == ' ' {
             return self.handle_space_in_composing();
         }
+        // No mode-key branch here (B44, added 2026-11-30, reverted the same
+        // day by user decision): `=` is a plain root key, so a dead prefix +
+        // `=` (`m4=`) falls through to the buffer push below; `evaluate()`
+        // finds no entry and no longer prefix → `do_reset()`. Buffer and key
+        // are both discarded and nothing is committed — the same treatment as
+        // any dead root key in the dead-buffer matrix (AGENTS.md 8.33).
         if self.is_selkey(key) {
             // Selkey/root conflict: if this key starts a valid longer entry,
             // let it form a longer key name (e.g. Dayi's ' = selkey AND 號
@@ -171,6 +183,10 @@ impl TableEngine {
         // Guard `!can_extend(key)`: when the mode key is itself a valid
         // continuation of the buffer (e.g. `=` → `==` → `===`), it is a
         // normal extension, not a new word — fall through to buffer-push.
+        // Kept by user decision (2026-11-30): the candidate window is already
+        // open here, like CandidateOpen. In Composing (no candidates) the
+        // mode key gets no such branch — a dead prefix there Resets (B44
+        // reverted).
         if self.is_mode_key(key) && !self.candidates.is_empty() && !self.can_extend(key) {
             let word = self.candidates[0].clone();
             self.reset_silent();
@@ -265,6 +281,12 @@ impl TableEngine {
                 }
             }
             (true, true) => {
+                // B45: this buffer has no candidates, so the engine must not keep
+                // the previous (shorter) buffer's list. `candidates()` is a public
+                // view of the visible list — Android reads it directly to decide
+                // selkey interception — so a stale list here commits a wrong
+                // character. The invariant is candidates() == trie.get(buffer()).
+                self.candidates.clear();
                 self.state = State::Composing;
                 ImeOutput::UpdatePreedit(self.format_preedit())
             }
@@ -338,8 +360,14 @@ impl ImeEngine for TableEngine {
         // Clone from the underlying table/config rather than the whole engine:
         // the resulting engine is guaranteed to start in the Idle state so each
         // per-client connection owns an independent composition (B20).
-        let cloned = TableEngine::new(self.table.clone(), self.config.clone());
-        Box::new(cloned)
+        // Arc clones make this O(1) — no trie deep copy per connection.
+        Box::new(Self {
+            table: Arc::clone(&self.table),
+            config: Arc::clone(&self.config),
+            state: State::Idle,
+            buffer: Vec::new(),
+            candidates: Vec::new(),
+        })
     }
 
     fn process_key(&mut self, key: char) -> ImeOutput {
@@ -879,6 +907,25 @@ a' 丁
         assert_eq!(e.buffer(), &['=', '=', '='], "buffer must be '==='");
     }
 
+    /// B44 was added 2026-11-30 (Composing + mode key → discard the dead
+    /// prefix and restart on `=`) and **reverted the same day by user
+    /// decision**: `=` is a plain root key, so it must follow the dead-buffer
+    /// matrix like every other root (AGENTS.md 8.33). This test pins the
+    /// reverted behavior: `m4` then `=` → `Reset` — buffer and key discarded,
+    /// nothing committed, no restart on `=`.
+    #[test]
+    fn test_composing_dead_prefix_mode_key_resets() {
+        let mut e = make_engine();
+        e.process_key('m');
+        let out2 = e.process_key('4');
+        assert!(matches!(out2, ImeOutput::UpdatePreedit(_)),
+                "m4 should be Composing, got {:?}", out2);
+        let out = e.process_key('=');
+        assert_eq!(out, ImeOutput::Reset,
+                "'=' after dead prefix m4 must Reset like any dead root key");
+        assert!(e.buffer().is_empty(), "the whole composition must be discarded");
+    }
+
     /// B8: the '\x00' solo-modifier sentinel must be absorbed in every state and
     /// never pushed into the buffer (it leaked as NUL garbage otherwise).
     #[test]
@@ -1173,5 +1220,57 @@ auto_commit_single = true
         let e = make_engine();
         assert_eq!(e.selkeys(), &['\'', '[', ']', '-', '\\', '"', '{', '}', '_']);
         assert!(e.space_is_index0());
+    }
+
+    /// B45: entering the Composing state must clear the candidate list. The
+    /// public `candidates()` view has to match the current buffer because the
+    /// Android adapter reads it directly to decide selkey interception.
+    /// Old bug: `m` (6 candidates) then `4` left buffer `m4` still carrying
+    /// `m`'s 6 candidates, so Android committed a stale character.
+    #[test]
+    fn test_composing_clears_stale_candidates() {
+        let mut e = make_engine();
+        let out_m = e.process_key('m');
+        assert!(matches!(out_m, ImeOutput::ShowCandidates(_)),
+                "'m' is Ambiguous, got {:?}", out_m);
+        assert_eq!(e.candidates().len(), 6, "'m' shows 6 candidates");
+
+        // `m4` is a valid longer prefix with NO entry of its own → Composing.
+        let out_4 = e.process_key('4');
+        assert!(matches!(out_4, ImeOutput::UpdatePreedit(_)),
+                "`m4` is Composing, got {:?}", out_4);
+        assert!(e.candidates().is_empty(),
+                "Composing must carry no candidates, got {:?}", e.candidates());
+    }
+
+    /// B45 downstream guard: with the stale list gone, a selkey on a Composing
+    /// buffer keeps the engine's own swallow-and-keep rule (B4) in every
+    /// adapter — the Android intercept layer can no longer commit `m`'s 2nd
+    /// candidate while the buffer is `m4`.
+    #[test]
+    fn test_composing_selkey_keeps_buffer_never_stale_commit() {
+        let mut e = make_engine();
+        e.process_key('m');
+        e.process_key('4'); // Composing, no candidates (B45)
+        match e.process_key('\'') {
+            ImeOutput::None => {}
+            other => panic!("selkey on a Composing buffer must be swallowed, got {:?}", other),
+        }
+        assert_eq!(e.buffer(), &['m', '4'], "buffer must survive the swallowed selkey");
+        assert!(e.candidates().is_empty(), "still no candidates, got {:?}", e.candidates());
+    }
+
+    /// The dead-buffer matrix, Composing half (documented decision, 2026-11-30):
+    /// a table root key that cannot extend the buffer RESETS and loses the
+    /// buffer — it must never implicit-commit. `=x` words stay reachable only
+    /// through the mode-key branch (B44).
+    #[test]
+    fn test_dead_root_key_in_composing_resets() {
+        let mut e = make_engine();
+        e.process_key('m');
+        e.process_key('4'); // Composing
+        assert_eq!(e.process_key('q'), ImeOutput::Reset,
+                "dead root key in Composing must Reset");
+        assert!(e.buffer().is_empty(), "Reset clears the buffer");
     }
 }
