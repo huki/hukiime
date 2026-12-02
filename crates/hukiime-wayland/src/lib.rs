@@ -199,10 +199,18 @@ impl SocketClient {
         let mut out = Vec::new();
         let fd = self.reader_fd();
         loop {
-            let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-            let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
-            if rc <= 0 || (pfd.revents & (libc::POLLIN | libc::POLLHUP)) == 0 {
-                break;
+            // Data may already sit in BufReader's internal buffer: the kernel
+            // can deliver two batches in one read, and after consuming the
+            // first, `poll` on the fd reports nothing while the second waits
+            // in the user-space buffer (push delayed until the next event).
+            // Gate on the buffer first; only poll when it is empty.
+            let buffered = !self.reader.buffer().is_empty();
+            if !buffered {
+                let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+                let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+                if rc <= 0 || (pfd.revents & (libc::POLLIN | libc::POLLHUP)) == 0 {
+                    break;
+                }
             }
             // One push batch: first line is always a payload (never `Reply`),
             // so read_first_line + read_body is the whole batch.
@@ -1330,4 +1338,207 @@ pub fn run() -> anyhow::Result<()> {
     }
     event_queue.roundtrip(&mut state)?;
     Ok(())
+}
+
+// ── Tests ─────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, Write};
+    use std::os::unix::net::UnixStream;
+
+    // ── linux_keycode_to_char: evdev codes, no -8 shift (KI: note 7) ──────
+
+    #[test]
+    fn keycode_maps_letters_digits_and_symbols() {
+        assert_eq!(linux_keycode_to_char(30, false), Some('a'));
+        assert_eq!(linux_keycode_to_char(35, false), Some('h'));
+        assert_eq!(linux_keycode_to_char(11, false), Some('0'));
+        assert_eq!(linux_keycode_to_char(13, false), Some('='));
+        assert_eq!(linux_keycode_to_char(40, false), Some('\''));
+        assert_eq!(linux_keycode_to_char(12, false), Some('-'));
+    }
+
+    #[test]
+    fn keycode_maps_shifted_layer() {
+        assert_eq!(linux_keycode_to_char(30, true), Some('A'));
+        assert_eq!(linux_keycode_to_char(11, true), Some(')'));
+        assert_eq!(linux_keycode_to_char(12, true), Some('_'));
+        assert_eq!(linux_keycode_to_char(13, true), Some('+'));
+        assert_eq!(linux_keycode_to_char(26, true), Some('{'));
+        assert_eq!(linux_keycode_to_char(40, true), Some('"'));
+        assert_eq!(linux_keycode_to_char(53, true), Some('?'));
+    }
+
+    #[test]
+    fn keycode_maps_control_keys_both_layers() {
+        for shift in [false, true] {
+            assert_eq!(linux_keycode_to_char(14, shift), Some('\x08')); // Backspace
+            assert_eq!(linux_keycode_to_char(28, shift), Some('\n'));   // Enter
+            assert_eq!(linux_keycode_to_char(111, shift), Some('\x7f')); // Delete
+            assert_eq!(linux_keycode_to_char(104, shift), Some('\x0b')); // PgUp
+            assert_eq!(linux_keycode_to_char(109, shift), Some('\x0c')); // PgDn
+            assert_eq!(linux_keycode_to_char(1, shift), Some('\x1b'));  // ESC
+            assert_eq!(linux_keycode_to_char(57, shift), Some(' '));    // Space
+            // Lone Shift -> NUL sentinel (mode toggle, B8)
+            assert_eq!(linux_keycode_to_char(42, shift), Some('\x00'));
+            assert_eq!(linux_keycode_to_char(54, shift), Some('\x00'));
+        }
+    }
+
+    #[test]
+    fn keycode_unmapped_keys_return_none() {
+        assert_eq!(linux_keycode_to_char(56, false), None);  // Alt_L
+        assert_eq!(linux_keycode_to_char(29, false), None);  // Ctrl_L
+        assert_eq!(linux_keycode_to_char(999, true), None);
+    }
+
+    // ── CandidateWindow::selkey_for — label math (B34/B33 parity) ─────────
+
+    fn window_with(selkeys: &str, space0: bool) -> CandidateWindow {
+        let mut w = CandidateWindow::new();
+        w.update_selkeys(selkeys.chars().collect(), space0);
+        w
+    }
+
+    #[test]
+    fn selkey_for_space_index0_shifts_labels() {
+        let w = window_with("'[]", true);
+        assert_eq!(w.selkey_for(0), "\u{2423}"); // ␣ on slot 0
+        assert_eq!(w.selkey_for(1), "'");
+        assert_eq!(w.selkey_for(3), "]");
+        assert_eq!(w.selkey_for(4), ""); // no 4th selkey
+    }
+
+    #[test]
+    fn selkey_for_without_space_index0_uses_plain_labels() {
+        let w = window_with("'[]", false);
+        assert_eq!(w.selkey_for(0), "'");
+        assert_eq!(w.selkey_for(2), "]");
+        assert_eq!(w.selkey_for(3), "");
+    }
+
+    // ── mode_popup_text (B20/B35 popup label rule) ────────────────────────
+
+    #[test]
+    fn mode_popup_text_labels() {
+        assert_eq!(mode_popup_text(true, "易(3)"), "易(3)");
+        assert_eq!(mode_popup_text(true, ""), "中");
+        assert_eq!(mode_popup_text(false, "易(3)"), "EN");
+        assert_eq!(mode_popup_text(false, ""), "EN");
+    }
+
+    // ── SocketClient batch protocol (B36) — offline over socketpair ───────
+    //
+    // Built directly from UnixStream::pair: end A is held by the client
+    // (writer + reader share it, exactly like connect()), end B is the fake
+    // daemon. No daemon, no environment dependency.
+
+    const REPLY: &str = r#"{"type":"reply"}"#;
+    const NONE: &str = r#"{"type":"none"}"#;
+    const PUSH_MODE: &str = r#"{"type":"mode_changed","chinese":true}"#;
+    const COMMIT_A: &str = r#"{"type":"commit","text":"a"}"#;
+
+    fn pair_client() -> (SocketClient, UnixStream) {
+        let (a, b) = UnixStream::pair().unwrap();
+        let client = SocketClient {
+            writer: a.try_clone().unwrap(),
+            reader: std::io::BufReader::new(a),
+        };
+        (client, b)
+    }
+
+    fn fake_write(fake: &mut UnixStream, lines: &[&str]) {
+        for l in lines {
+            writeln!(fake, "{l}").unwrap();
+        }
+        fake.flush().unwrap();
+    }
+
+    #[test]
+    fn read_batch_consumes_none_terminator() {
+        let (mut client, mut fake) = pair_client();
+        fake_write(&mut fake, &[REPLY, COMMIT_A, NONE]);
+        let (first, body) = client.read_batch();
+        assert!(matches!(first, Some(ServerMessage::Reply)));
+        assert_eq!(body.len(), 1);
+        // The `None` sentinel was consumed and not returned.
+        assert!(matches!(body[0], ServerMessage::Commit { .. }));
+    }
+
+    #[test]
+    fn read_reply_skips_push_batches_and_stops_at_reply() {
+        // B36 core: a push batch standing in front of the real reply must be
+        // applied and then skipped — never taken as the answer.
+        let (mut client, mut fake) = pair_client();
+        fake_write(&mut fake, &[PUSH_MODE, NONE, REPLY, COMMIT_A, NONE]);
+        let msgs = client.read_reply();
+        assert_eq!(msgs.len(), 2, "push first, then the reply payload");
+        assert!(matches!(msgs[0], ServerMessage::ModeChanged { chinese: true }));
+        assert!(matches!(msgs[1], ServerMessage::Commit { .. }));
+    }
+
+    #[test]
+    fn read_reply_never_returns_the_reply_marker() {
+        let (mut client, mut fake) = pair_client();
+        fake_write(&mut fake, &[REPLY, NONE]);
+        assert!(client.read_reply().is_empty());
+    }
+
+    #[test]
+    fn read_reply_returns_partial_on_eof() {
+        let (mut client, mut fake) = pair_client();
+        // Reply batch cut short by a daemon crash (no None terminator).
+        writeln!(fake, "{REPLY}").unwrap();
+        writeln!(fake, "{COMMIT_A}").unwrap();
+        fake.flush().unwrap();
+        drop(fake);
+        let msgs = client.read_reply();
+        assert_eq!(msgs.len(), 1);
+    }
+
+    #[test]
+    fn read_body_skips_unparsable_lines() {
+        let (mut client, mut fake) = pair_client();
+        fake_write(&mut fake, &[REPLY, "not json", COMMIT_A, NONE]);
+        let msgs = client.read_reply();
+        assert_eq!(msgs.len(), 1, "garbage line dropped, valid line kept");
+    }
+
+    #[test]
+    fn drain_pushes_returns_empty_without_pending_data() {
+        let (mut client, _fake) = pair_client();
+        // poll(fd, 0) gate: must return at once, never block.
+        assert!(client.drain_pushes().is_empty());
+    }
+
+    #[test]
+    fn drain_pushes_reads_queued_push_batches_then_stops() {
+        let (mut client, mut fake) = pair_client();
+        fake_write(&mut fake, &[PUSH_MODE, NONE, COMMIT_A, NONE]);
+        let msgs = client.drain_pushes();
+        assert_eq!(msgs.len(), 2, "both push batches drained in order");
+        assert!(matches!(msgs[0], ServerMessage::ModeChanged { .. }));
+        assert!(matches!(msgs[1], ServerMessage::Commit { .. }));
+        // Second drain: socket is empty again.
+        assert!(client.drain_pushes().is_empty());
+    }
+
+    #[test]
+    fn send_round_trips_request_and_reply() {
+        // Pre-queue the answer, then send(): the request line must reach the
+        // fake daemon and the pre-queued reply batch must come back.
+        let (mut client, mut fake) = pair_client();
+        fake_write(&mut fake, &[REPLY, COMMIT_A, NONE]);
+        let msgs = client.send(ClientMessage::KeyEvent {
+            key: 'a',
+            modifiers: Modifiers::default(),
+        });
+        assert_eq!(msgs.len(), 1);
+        let mut req = String::new();
+        std::io::BufReader::new(&mut fake).read_line(&mut req).unwrap();
+        let parsed: ClientMessage = serde_json::from_str(req.trim()).unwrap();
+        assert!(matches!(parsed, ClientMessage::KeyEvent { key: 'a', .. }));
+    }
 }
