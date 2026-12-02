@@ -80,20 +80,8 @@ class HukiimeIME : InputMethodService() {
             null
         }
 
-    private fun extractCinName(cin: String): String {
-        var cname = ""
-        var ename = ""
-        for (line in cin.lineSequence()) {
-            val t = line.trim()
-            when {
-                t.startsWith("%tcname ") -> return t.substringAfter(" ").trim()
-                t.startsWith("%cname ") && cname.isEmpty() -> cname = t.substringAfter(" ").trim()
-                t.startsWith("%ename ") && ename.isEmpty() -> ename = t.substringAfter(" ").trim()
-                t == "%chardef begin" -> break
-            }
-        }
-        return cname.ifEmpty { ename }
-    }
+    // extractCinName / resolveSelkey / counterRotateNavKey(rotation, keyCode) are
+    // pure helpers; they live in the companion object below (internal: unit-test seam).
 
     private fun buildKeyLabels(eng: RustEngine): Map<Char, String> {
         val labels = mutableMapOf<Char, String>()
@@ -260,7 +248,7 @@ class HukiimeIME : InputMethodService() {
         val allCandidates = eng.candidates()
         if (allCandidates.isNotEmpty() && !eng.canExtend(key)) {
             val page = keyboardView?.candidatePage() ?: 0
-            val absIdx = resolveSelkey(eng, key, page)
+            val absIdx = resolveSelkey(eng.selkeys(), eng.spaceIsIndex0(), key, page)
             if (absIdx != null) {
                 handleCandidateSelect(absIdx)
                 return
@@ -276,20 +264,6 @@ class HukiimeIME : InputMethodService() {
         val output = eng.processKey(key)
         handleOutput(output)
         updateCandidates(eng.candidates())
-    }
-
-    private fun resolveSelkey(eng: RustEngine, key: Char, page: Int): Int? {
-        val selkeys = eng.selkeys()
-        // Mirror of sidecar::abs_index (Kotlin cannot share the Rust helper)
-        val relIdx = if (eng.spaceIsIndex0()) {
-            when (key) {
-                ' ' -> 0
-                else -> selkeys.indexOf(key).takeIf { it >= 0 }?.plus(1)
-            }
-        } else {
-            selkeys.indexOf(key).takeIf { it >= 0 }
-        }
-        return relIdx?.let { page * 10 + it }
     }
 
     private fun handleOutput(output: EngineOutput) {
@@ -332,27 +306,10 @@ class HukiimeIME : InputMethodService() {
     }
 
     @Suppress("DEPRECATION")
-    private fun counterRotateNavKey(keyCode: Int): Int {
-        val rotation = (getSystemService(WINDOW_SERVICE) as android.view.WindowManager)
-            .defaultDisplay.rotation
-        return when (rotation) {
-            android.view.Surface.ROTATION_90 -> when (keyCode) {
-                KeyEvent.KEYCODE_DPAD_LEFT  -> KeyEvent.KEYCODE_DPAD_UP
-                KeyEvent.KEYCODE_DPAD_RIGHT -> KeyEvent.KEYCODE_DPAD_DOWN
-                KeyEvent.KEYCODE_DPAD_UP    -> KeyEvent.KEYCODE_DPAD_RIGHT
-                KeyEvent.KEYCODE_DPAD_DOWN  -> KeyEvent.KEYCODE_DPAD_LEFT
-                else -> keyCode
-            }
-            android.view.Surface.ROTATION_270 -> when (keyCode) {
-                KeyEvent.KEYCODE_DPAD_LEFT  -> KeyEvent.KEYCODE_DPAD_DOWN
-                KeyEvent.KEYCODE_DPAD_RIGHT -> KeyEvent.KEYCODE_DPAD_UP
-                KeyEvent.KEYCODE_DPAD_UP    -> KeyEvent.KEYCODE_DPAD_LEFT
-                KeyEvent.KEYCODE_DPAD_DOWN  -> KeyEvent.KEYCODE_DPAD_RIGHT
-                else -> keyCode
-            }
-            else -> keyCode
-        }
-    }
+    private fun counterRotateNavKey(keyCode: Int): Int = counterRotateNavKey(
+        (getSystemService(WINDOW_SERVICE) as android.view.WindowManager).defaultDisplay.rotation,
+        keyCode,
+    )
 
     private fun hasHardwareKeyboard(): Boolean {
         val cfg = resources.configuration
@@ -432,6 +389,61 @@ class HukiimeIME : InputMethodService() {
 
     companion object {
         private const val TAG = "HukiimeIME"
+
+        /** IME name from the .cin header: %tcname wins, else first %cname, else %ename;
+         *  the header scan stops at %chardef begin. (internal: unit-test seam) */
+        internal fun extractCinName(cin: String): String {
+            var cname = ""
+            var ename = ""
+            for (line in cin.lineSequence()) {
+                val t = line.trim()
+                when {
+                    t.startsWith("%tcname ") -> return t.substringAfter(" ").trim()
+                    t.startsWith("%cname ") && cname.isEmpty() -> cname = t.substringAfter(" ").trim()
+                    t.startsWith("%ename ") && ename.isEmpty() -> ename = t.substringAfter(" ").trim()
+                    t == "%chardef begin" -> break
+                }
+            }
+            return cname.ifEmpty { ename }
+        }
+
+        /** Page-aware selkey -> absolute candidate index.
+         *  Mirror of sidecar::abs_index (Kotlin cannot share the Rust helper); B11/B26/B27.
+         *  (internal: unit-test seam) */
+        internal fun resolveSelkey(selkeys: String, spaceIsIndex0: Boolean, key: Char, page: Int): Int? {
+            val relIdx = if (spaceIsIndex0) {
+                when (key) {
+                    ' ' -> 0
+                    else -> selkeys.indexOf(key).takeIf { it >= 0 }?.plus(1)
+                }
+            } else {
+                selkeys.indexOf(key).takeIf { it >= 0 }
+            }
+            return relIdx?.let { page * 10 + it }
+        }
+
+        /** DPAD counter-rotation in landscape (see 8.3): Android applies its own
+         *  rotation, so ROTATION_90/270 mappings are the inverse of what you expect.
+         *  (internal: unit-test seam) */
+        internal fun counterRotateNavKey(rotation: Int, keyCode: Int): Int {
+            return when (rotation) {
+                android.view.Surface.ROTATION_90 -> when (keyCode) {
+                    KeyEvent.KEYCODE_DPAD_LEFT  -> KeyEvent.KEYCODE_DPAD_UP
+                    KeyEvent.KEYCODE_DPAD_RIGHT -> KeyEvent.KEYCODE_DPAD_DOWN
+                    KeyEvent.KEYCODE_DPAD_UP    -> KeyEvent.KEYCODE_DPAD_RIGHT
+                    KeyEvent.KEYCODE_DPAD_DOWN  -> KeyEvent.KEYCODE_DPAD_LEFT
+                    else -> keyCode
+                }
+                android.view.Surface.ROTATION_270 -> when (keyCode) {
+                    KeyEvent.KEYCODE_DPAD_LEFT  -> KeyEvent.KEYCODE_DPAD_DOWN
+                    KeyEvent.KEYCODE_DPAD_RIGHT -> KeyEvent.KEYCODE_DPAD_UP
+                    KeyEvent.KEYCODE_DPAD_UP    -> KeyEvent.KEYCODE_DPAD_LEFT
+                    KeyEvent.KEYCODE_DPAD_DOWN  -> KeyEvent.KEYCODE_DPAD_RIGHT
+                    else -> keyCode
+                }
+                else -> keyCode
+            }
+        }
 
         private val NAV_KEYCODES = setOf(
             KeyEvent.KEYCODE_DPAD_LEFT,  KeyEvent.KEYCODE_DPAD_RIGHT,

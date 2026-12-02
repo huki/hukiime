@@ -53,29 +53,6 @@ class RustEngine(cinContent: String, tomlContent: String) : AutoCloseable {
      *  old engine and return false. */
     fun rebuild(cin: String, toml: String): Boolean = rebuild(ptr, cin, toml) != 0.toByte()
 
-    private fun parseOutput(json: String): EngineOutput {
-        return try {
-            val obj = JSONObject(json)
-            when (obj.getString("type")) {
-                "commit" -> EngineOutput.Commit(obj.getString("text"))
-                "preedit" -> EngineOutput.Preedit(obj.getString("text"))
-                "candidates" -> {
-                    val arr = obj.getJSONArray("candidates")
-                    EngineOutput.Candidates(List(arr.length()) { arr.getString(it) })
-                }
-                "commit_and_compose" -> {
-                    val text = obj.getString("text")
-                    val next = parseOutput(obj.getJSONObject("next").toString())
-                    EngineOutput.CommitAndCompose(text, next)
-                }
-                "reset" -> EngineOutput.Reset
-                else -> EngineOutput.None
-            }
-        } catch (_: Exception) {
-            EngineOutput.None
-        }
-    }
-
     private external fun create(cin: String, toml: String): Long
     private external fun processKey(ptr: Long, key: Char): String?
     private external fun getPreedit(ptr: Long): String?
@@ -88,6 +65,30 @@ class RustEngine(cinContent: String, tomlContent: String) : AutoCloseable {
     private external fun rebuild(ptr: Long, cin: String, toml: String): Byte
 
     companion object {
+        /** Parse one engine JSON output line (internal: unit-test seam; no instance state used). */
+        internal fun parseOutput(json: String): EngineOutput {
+            return try {
+                val obj = JSONObject(json)
+                when (obj.getString("type")) {
+                    "commit" -> EngineOutput.Commit(obj.getString("text"))
+                    "preedit" -> EngineOutput.Preedit(obj.getString("text"))
+                    "candidates" -> {
+                        val arr = obj.getJSONArray("candidates")
+                        EngineOutput.Candidates(List(arr.length()) { arr.getString(it) })
+                    }
+                    "commit_and_compose" -> {
+                        val text = obj.getString("text")
+                        val next = parseOutput(obj.getJSONObject("next").toString())
+                        EngineOutput.CommitAndCompose(text, next)
+                    }
+                    "reset" -> EngineOutput.Reset
+                    else -> EngineOutput.None
+                }
+            } catch (_: Exception) {
+                EngineOutput.None
+            }
+        }
+
         // static external: both the Cleaner thread and close() release through this, avoiding the Cleaner
         // action holding a strong reference to any RustEngine instance.
         private external fun destroyNative(ptr: Long)

@@ -38,6 +38,10 @@ android {
 }
 
 dependencies {
+    // JVM unit tests (src/test): JUnit 4 + a REAL org.json, because the unit-test
+    // android.jar only carries stubs whose methods throw "Stub!".
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
 }
 
 // ── Rust (NDK) build automation ─────────────────────────────────
