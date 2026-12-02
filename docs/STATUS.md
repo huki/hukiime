@@ -1,7 +1,9 @@
 # Development Status Tracker
 
-Last updated: 2026-10-14 (rewritten in ASD-STE100; KI-6 fixed — the shared engine index;
-branch `macos-imkit` merged into `master`)
+Last updated: 2026-12-02 (test coverage batch complete — Rust 144 + XIM 20 + GTK3 18 +
+Qt6 23 + Kotlin 25 JVM tests all green offline; the Swift XCTest suite (Phase 4) is
+delivered and needs `make -C macos test` on a Mac. Bugs found and fixed along the way:
+B46–B51; see AGENTS.md 8.34–8.36)
 
 This file tracks **progress** only. The status marks are:
 
@@ -67,6 +69,16 @@ numbers are the same in both files.
 | B42 | Daemon: `ClientState::reload()` panicked (the `slots[current]` index) when the client had connected during the B37 bind-then-load window and `install()` later landed the bank. | [x] | `reload()` built `commit_text` by indexing `self.slots[self.current]`. A client built from an **empty** bank has empty live slots, so the first reload after `install()` panicked and the connection was dropped. That defeated B37's "queue on the listener, get a benign reply". Fix: use `self.slots.get(self.current)` — empty slots simply have no buffer to carry over, then the normal rebuild proceeds. New regression test `reload_from_empty_client_slots_does_not_panic`; hukiime-socket 11/11 pass; clippy shows only pre-existing warnings. |
 | B43 | macOS (was "B39" on branch `macos-imkit`; renumbered because master already used B39): two menu-bar icons (one changed picture with the 中/En mode), the Setup window listed no engines, and two engine config formats lived side by side. | [x] | Three causes. **(a)** the leftover `MenuBarController` second `NSStatusItem`; **(b)** `ComponentInputModeDict` in `Info.plist` exposed two TIS modes; **(c)** engines were stored in the legacy `table.cin` + `config.toml`, but Setup and `EngineManager` read only `engines.toml`. Fix: removed `MenuBarController` and the AppDelegate status-item code; the mode is a plain internal `chineseMode` flag (Shift tap / Ctrl+Space / IMK menu); `HukiimeInputController.menu()` override = mode toggle + engine list (`selectIndex`) + "Open Setup…"; `Info.plist` sets `tsInputMethodIconFileKey = dayi3.tiff` + `CFBundleIconFile = dayi3`, no `ComponentInputModeDict`; `Makefile` gained an `icns` target (`icons/dayi3.png` → `iconutil`); config unified on `engines.toml` (`[[engine]]`) for Setup and `EngineManager.load()` (legacy fallback kept). macOS now matches the vChewing/OpenVanilla convention. `make clean && make && make install` green, one TIS source confirmed. See AGENTS.md 8.31. |
 
+| B44 | Engine: in the Composing state the mode key `=` was swallowed (the B29 variant the B29 fix missed). Found by the new property test `mode_key_never_swallowed`. | [x] | **REVERTED 2026-11-30 by user decision**: `=` is a plain root key, so a dead prefix + `=` (`m4` + `=`) must `Reset` like any dead root key — buffer and key discarded, nothing committed, no restart on `=`. The B44 `handle_composing` branch was removed; the regression test became `test_composing_dead_prefix_mode_key_resets` (pins the Reset). The B29 `handle_ambiguous` branch is kept (`x` + `=` still implicit-selects + restarts, parity with CandidateOpen). `mode_key_never_swallowed` no longer covers Composing. Original B44 note: root cause was B29's mode-key branch living in `handle_ambiguous` only. Found by `proptest` (shrunk input: seq `\ . 4 /` + `=`, seed saved in `crates/ime-core/proptest-regressions/`). The 8 property invariants (`crates/ime-core/src/properties.rs`) stay. ime-core 60/60; the workspace builds and passes. See AGENTS.md 8.32 + 8.33. |
+| B45 | Engine: the Composing state kept the **previous buffer's** candidate list. `m` (6 candidates) + `4` (`m4` = valid longer prefix, no entry) left buffer `m4` still carrying `m`'s candidates. Android committed a stale character (`m4` + `'` → 冂); the daemon's page>0 selkey path had the same latent B3-class commit after a paging + Composing transition. | [x] | Three layers. **Engine:** the `(true, true)` arm of `evaluate()` did not clear `self.candidates` — now it does; the tightened all-states `candidates_match_trie` property pins the invariant (it also found a second stale path, seq `\ . 4 /`). **Daemon:** the `UpdatePreedit` arm now clears `all_candidates` + `candidate_page`. **Adapters:** GTK3 and Qt6 gained `candidate_window_hide()` / `hideCandidates()` on `preedit` (Wayland/XIM already had it). New tests: 3 unit + 1 daemon; dead-buffer matrix documented (AGENTS.md 8.33) and pinned by the new `dead_root_key_matrix` property. ime-core 60/60, hukiime-socket 15/15; GTK3/Qt6 build clean; no Kotlin change (Android needs `buildRustLibs`). |
+| B46 | Wayland adapter: a daemon push was delayed. With two push batches close together (mode change + hot reload), the adapter applied the first and missed the second until an unrelated Wayland event woke the loop, so mode/engine state stayed stale. B35/B36 push-handling family. | [x] | The `drain_pushes()` gate polled only the socket fd. The kernel delivered both batches in one `read()`; after the first batch, the second batch's bytes sat in `BufReader`'s user-space buffer, so `poll(fd, 0)` reported no POLLIN and the drain exited. Fix: gate on the reader buffer first — skip the poll when bytes are already buffered, poll the fd only when it is empty. Found by the new `hukiime-wayland` test suite (`UnixStream::pair()` fake daemon); two regression tests pin both the empty gate and the two-batches-in-one-write case. hukiime-wayland 15/15. Unit-level only: the live fix needs release build + install + restart. See AGENTS.md 8.34. |
+| B47 | XIM adapter: `read_line` at EOF mid-line returned the byte count without NUL-terminating the buffer, so the caller parsed stale stack bytes. | [x] | Fix: NUL-terminate on EOF (`im-hukiime-xim.c`). Found by the new XIM unit suite (`test_xim_unit.c`, 20 tests, `make test`). See AGENTS.md 8.35. |
+| B48 | XIM adapter: the `config` parser dropped the `]` selkey. `]` is a legal Dayi selkey CHAR, but the in-element scan also stopped at `,`/`]`, so the element `"]"` ended the array scan early and every later selkey was lost. | [x] | Fix: inside a quoted element only `"` ends it. Parity check: the GTK3 and Qt6 parsers never had this bug (pinned by tests in all three suites). See AGENTS.md 8.35. |
+| B49 | GTK3 module: `json_append_unescaped` decoded `\uXXXX` but not `\"`, `\\`, `\n`, `\t`, `\r`. serde_json escapes `"` and `\` in every text value, so preedit/commit text carrying the `'`/`"`/`\` selkeys gained stray backslashes or truncated at an escaped quote. | [x] | Fix: decode the standard JSON escapes (parity with the XIM `json_extract_str`). Found by the new GTK3 unit suite (`test_gtk_unit.c`, 18 tests, `make test`). See AGENTS.md 8.35. |
+| B50 | Qt6 module: same escape family — `handleResponse` extracted commit/preedit text by scanning to the next **raw** quote (truncation at `\"`) and left doubled backslashes. | [x] | Fix: new `json_extract_str` helper (parity with B49/XIM) applied to commit, preedit, and candidate values. Found by the new Qt6 unit suite (`test_qt_unit.cpp`, 23 tests, `ctest`). See AGENTS.md 8.35. |
+| B51 | Qt6 module: `readOneBatch` discarded every byte a single `read()` delivered AFTER the `none` sentinel line. When the daemon coalesced a push + the reply into one chunk, the reply was applied as a push and `sendMessage` waited forever for a reply that had already arrived (hang). B46 coalescing class on the Qt side. | [x] | Fix: carry the tail bytes in `m_batch_carry` for the next `readOneBatch`; the sentinel is judged line-complete (`none` + `\n`). Pinned by `readReplyBatch` + `sendPushThenReply`. See AGENTS.md 8.35. |
+| B52 | Kotlin adapter: the `RustEngine.selkeys()` JNI-null fallback string `'[]\-\"{}_ ` ends with a **space**; with `spaceIsIndex0=false` a space press resolves as a literal selkey at index 9 and would select a candidate. | [x] | Characterized, not changed: no real table reaches it (B19 strips whitespace from `%selkey`; the daemon `abs_index` behaves identically). Pinned by `fallbackStringTrailingSpaceIsLiteralSelkey` + the macOS-side note. Found by the new Kotlin suite (25 JVM tests). See AGENTS.md 8.36. |
+
 ### Low priority
 
 | ID | Item | Status | Fix |
@@ -95,6 +107,75 @@ numbers are the same in both files.
 ## 3. Work Log
 
 Newest first. Each entry states what the code does now.
+
+### 2026-12-02 — Kotlin + Swift test suites (Phase 3 + Phase 4)
+
+- [x] **Kotlin (Android)**: new `app/src/test` — 25 JVM unit tests, all green
+      (`./gradlew :app:testDebugUnitTest -x buildRustLibs`). Deps: `junit:junit:4.13.2`
+      + a REAL `org.json:json` (the unit-test android.jar stubs throw "Stub!").
+      Pure helpers moved to `internal companion object` seams (behavior unchanged):
+      `HukiimeIME.extractCinName / resolveSelkey(selkeys, spaceIsIndex0, key, page) /
+      counterRotateNavKey(rotation, keyCode)`, `CandidateBarView.pageCount/pageSlice`,
+      `RustEngine.parseOutput` (companion). Tests pin: the B11 abs_index mirror
+      (space_is_index0 shift + page*10 offset), the B26/B27 non-selkey null, the .cin
+      name precedence (%tcname > %cname > %ename, stop at %chardef begin), the
+      landscape DPAD counter-rotation table, paging math, and the JSON output parser
+      (all variants + malformed → None + `\"`/`\\` escapes — B49/B50 family, Kotlin side).
+- [x] Characterized: the `RustEngine.getSelkeys` fallback string ends with a space —
+      with spaceIsIndex0=false that space resolves as a literal selkey index 9. No real
+      table reaches it (B19). Pinned as a test.
+- [x] **Swift (macOS)**: extracted the pure paging/selkey math into
+      `macos/Sources/CandidateLogic.swift` (pageSlice / canPageUp / canPageDown /
+      selkeyRelIndex / absIndex — same values the controller used; PAGE_SIZE=10 parity
+      with the daemon + Android). `ImeOutput` gained `Equatable`. New XCTest suite
+      `macos/Tests/HukiimeTests.swift` (ImeOutput JSON parser + CandidateLogic) and a
+      `make -C macos test` target. **Not compile-verified**: no Swift toolchain on the
+      Linux host — run `make -C macos test` and `make -C macos bundle` on the Mac.
+- **Next:** run the Swift suite + bundle build on the Mac; live desktop verification
+      of B46–B51 needs release build + install + service restart.
+
+### 2026-12-02 — B47–B51 + the C/C++ adapter test batch (61 new tests)
+
+- [x] **Test coverage**: unit suites for the three Linux adapters that had none. Each
+      includes the production source into one test TU (no daemon, no display):
+      XIM `test_xim_unit.c` 20 (`#define main` trick), GTK3 `test_gtk_unit.c` 18
+      (GTypeModule registration + `socketpair` fake daemon), Qt6 `test_qt_unit.cpp`
+      23 (QtTest + `#define private public` + offscreen platform; moc cannot lex
+      backslash-containing raw strings — plain escaped strings only).
+      Covered: batch reader boundaries, `handleResponse` mirrors, key routing,
+      shift-tap state machine, socket paths.
+- [x] **B47/B48** (XIM): EOF mid-line not NUL-terminated; `config` parser dropped the
+      `]` selkey. Fixed in `im-hukiime-xim.c`.
+- [x] **B49** (GTK3): JSON string escapes (`\"`, `\\`, ...) not decoded. Fixed in
+      `im-hukiime.c`.
+- [x] **B50/B51** (Qt6): same escape family in commit/preedit/candidates; `readOneBatch`
+      discarded the bytes after the `none` sentinel (coalesced reply lost → `sendMessage`
+      hang). Fixed in `hukiime_input_context.cpp/.h` (`json_extract_str`, `m_batch_carry`).
+- [x] Characterized (not changed): the C adapters hardcode the socket path; Qt6 honors
+      `XDG_RUNTIME_DIR`; none reads `HUKIIME_SOCKET`.
+- **Next:** Kotlin `src/test` (Phase 3), then Swift `ImeOutput` XCTest (Phase 4).
+
+### 2026-12-02 — B46 + the Rust test-coverage batch (55 new tests)
+
+- [x] **B46**: `drain_pushes` (Wayland adapter) could leave a second queued push
+      batch in `BufReader`'s user-space buffer when the kernel delivered two
+      batches in one `read()`; the fd-only poll gate never fired again. Fixed by
+      checking `self.reader.buffer()` before polling. Two regression tests pin the
+      behavior. See the B46 row above and `AGENTS.md` 8.34.
+- [x] **Test coverage**: added in-file `#[cfg(test)]` suites to the five crates that
+      had zero tests — `hukiime-macos` 17 (the 13 C ABI exports: null safety, `.cin`
+      overrides, name precedence, JSON shapes, engines.toml round-trip),
+      `hukiime-wayland` 15 (`linux_keycode_to_char` layers, selkey label math,
+      `SocketClient` B36 batch semantics over a `UnixStream::pair()` fake daemon),
+      `hukiimed` 8 (`load_one_engine` + `file_sig` B28 detection), `hukiime-ctl` 5
+      (add/remove round-trip + B14 guards, HOME-isolated), `hukiime-tray` 10 (icon
+      rendering + PNG search + `query_status` handshake). `cargo test --workspace`
+      = 144 passed, 0 failed.
+- [x] The new test code adds **no clippy warnings**; pre-existing production
+      warnings were left alone to keep the diff clean.
+- **Next:** C/C++ adapter test harnesses (XIM via the `-Dmain=xim_main` re-compile,
+  GTK3 pure functions + socketpair, Qt6 Qt::Test target), then Kotlin `src/test`,
+  then Swift `ImeOutput` XCTest.
 
 ### 2026-10-21 — merge: the unpushed B43 macOS UX commit (was B39 on the branch)
 

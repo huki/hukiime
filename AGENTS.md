@@ -1187,6 +1187,291 @@ id collided with master's B39 (Qt6 dead branches), so the docs renamed it **B43*
 
 ---
 
+### 8.32 2026-11-30 — B44: property test suite, the Composing mode-key fault, and O(1) `clone_box`
+
+- [x] **Property-based invariants** added to ime-core: `crates/ime-core/src/properties.rs`
+  (dev-dependency `proptest`, 512 cases per property, random key sequences up to length 64 over
+  the real dayi3 table, shrinking on, failing seeds recorded in
+  `crates/ime-core/proptest-regressions/properties.txt`). Each property pins a historical bug
+  class:
+
+  | Property | Bug class it pins |
+  |---|---|
+  | `nul_never_enters_buffer` | B8 |
+  | `extend_beats_selection` | B4/B24/B25/B26/B27 (meta-invariant: `can_extend(key)` and non-Idle ⇒ the key extends the buffer; the only legal commit is `auto_commit_single` of the newly completed entry) |
+  | `mode_key_never_swallowed` | B29/B30 (after the mode key the buffer must end with the mode key; Composing is excluded since the B44 revert) |
+  | `state_matches_buffer` | the invariant B38 breaks at the adapter mirror (buffer non-empty ⇔ state ≠ Idle) |
+  | `candidates_match_trie` | B2/B3 (shown candidates always equal `trie.get(buffer)`) |
+  | `enter_commits_raw_buffer` | the Enter raw-commit contract |
+  | `esc_always_clears` | the ESC edge in all four states |
+  | `clone_is_independent` | B20 |
+
+- [x] **B44** (found by `mode_key_never_swallowed`; shrunk minimal input: seq `\ . 4 /` then `=`):
+  - **Problem:** in the Composing state (a prefix with no candidates yet, e.g. `m4`), pressing
+    the mode key `=` returned `Reset` and lost the `=`. `=X` extended words were not typable
+    from such a prefix. This is the B29 variant the B29 fix missed — B29 added its branch to
+    `handle_ambiguous` only.
+  - **Cause:** `handle_composing` pushed `=` onto the buffer; `m4=` is not a valid entry, so
+    `evaluate()` hit `(true, false)` → `do_reset()`.
+  - **Fix (ime-core):** added the mode-key branch to `handle_composing` (after space, before
+    the selkey branch): `is_mode_key && !can_extend` → discard the dead prefix (`reset_silent`),
+    push the mode key, `Composing`, `evaluate`. Composing has no candidates to implicit-select
+    (unlike the B29 Ambiguous case), so a plain restart is correct.
+  - **Test:** the property now passes; regression test `test_composing_mode_key_restarts_not_swallowed`;
+    the proptest regression file replays the found seed forever. ime-core 56/56 (47 unit + 8
+    property + 1 regression). The whole workspace builds and passes.
+  - **REVERTED the same day (user decision):** the user ruled that `=` is a plain
+    **root key**, so it must follow the dead-buffer key rules: a dead prefix + mode key
+    (`m4` + `=`) **Reset**s — buffer and key discarded, nothing committed, no restart on
+    `=`. The `handle_composing` mode-key branch was removed; the regression test became
+    `test_composing_dead_prefix_mode_key_resets` (it pins the Reset). The `handle_ambiguous`
+    mode-key branch from B29 is **kept** (`x` + `=` still implicit-selects and restarts on
+    `=` — the candidate window is already open there, parity with CandidateOpen).
+    `mode_key_never_swallowed` no longer covers Composing (`prop_assume`); the mode key is
+    pinned in CandidateOpen by `dead_root_key_matrix`. See 8.33.
+- [x] **Performance — O(1) `clone_box` (the only measured 10× win).** Benchmarked the hot path
+  (`crates/ime-core/examples/bench.rs`): `process_key` 85 ns/key, .cin parse + trie build 3 ms
+  (28,001 entries), `preedit()` 11 ns — none of these is the bottleneck. But `clone_box` cost
+  **1,092 µs per connection**: every socket connection deep-copies the whole trie (GTK3 opens a
+  connection per focus in/out), and every hot reload rebuilds each client's engine. Fix:
+  `TableEngine` stores `Arc<CinTable>` + `Arc<SidecarConfig>`; `clone_box` shares both with
+  `Arc::clone`. Measured **0.0 µs** (>1000×). No public API change, no adapter change.
+- **Files:** `crates/ime-core/src/lib.rs` (B44 branch, Arc fields, `clone_box`, regression test);
+  `crates/ime-core/src/properties.rs` (new); `crates/ime-core/Cargo.toml` (proptest);
+  `crates/ime-core/examples/bench.rs` (new); `crates/ime-core/proptest-regressions/properties.txt` (new).
+
+---
+
+### 8.33 2026-11-30 — B45: stale candidates in the Composing state, and the dead-buffer matrix
+
+**B45 — the engine kept the previous buffer's candidate list in Composing**
+
+- **Problem:** the public `candidates()` view did not match the buffer in the
+  Composing state. `m` (Ambiguous, 6 candidates) + `4` (`m4` is a valid longer
+  prefix with no entry of its own) left buffer `m4` still carrying `m`'s 6
+  candidates.
+- **Downstream damage (Android):** `HukiimeIME.kt` decides selkey interception
+  from `eng.candidates()`, which is page-independent. With the stale list,
+  `m4` + `'` committed 冂 (`m`'s 2nd candidate) while the desktop swallowed
+  the same key. The engine never saw the key.
+- **Downstream damage (daemon, latent B3-class):** the `UpdatePreedit` arm of
+  `process_message` did not clear `all_candidates`/`candidate_page`. After
+  paging, a Composing transition left a paged stale list, so the page>0
+  selkey interception committed a character of the shorter buffer. With
+  dayi3.cin (no code > 3 keys) the fault is unreachable; a table with >10
+  candidates and 4-key extensions makes it reachable.
+- **Fix (ime-core):** the `(true, true)` arm of `evaluate()` (valid prefix, no
+  entry → Composing) now clears `self.candidates`. The invariant "the public
+  `candidates()` view matches the current buffer in every state" is pinned by
+  the tightened `candidates_match_trie` property (the Ambiguous/CandidateOpen
+  guard was removed; it found a second stale path, seq `\ . 4 /`).
+- **Fix (daemon):** the `UpdatePreedit` arm now clears `all_candidates` and
+  sets `candidate_page = 0`.
+- **Fix (adapters — window hiding):** Wayland and XIM already hid the
+  candidate window on every `preedit` message. GTK3 and Qt6 did not, so they
+  now call `candidate_window_hide()` / `hideCandidates()` in the `preedit`
+  branch (parity). A `show_candidates` later in the same batch re-shows it.
+- **Test:** 3 new unit tests (`test_composing_clears_stale_candidates`,
+  `test_composing_selkey_keeps_buffer_never_stale_commit`,
+  `test_dead_root_key_matrix_in_composing_resets`); 1 new daemon test
+  (`update_preedit_clears_stale_page_candidates` — 12 candidates, paged, then
+  a Composing transition must drop the list). ime-core 60/60, hukiime-socket
+  15/15, workspace green. No Kotlin change: the engine fix makes the Android
+  intercept condition `candidates.isNotEmpty()` correct on its own. Android
+  needs `./gradlew buildRustLibs` to pick up the engine fix.
+
+**Dead-buffer matrix (documented decision — keep as is, do not unify)**
+
+A key that is neither extendable (`can_extend`) nor a valid selection has no
+good outcome: every IME must choose what to destroy. The verified behavior:
+
+| Buffer state | dead table root key | dead selkey |
+|---|---|---|
+| Composing (`m4`) | **Reset** — buffer lost, key lost | swallow, buffer kept (B4) |
+| Ambiguous (`x`, `==`) | **Reset** — buffer lost, key lost | swallow, buffer kept (B25) |
+| CandidateOpen (`40`, `d5`, `k1` — a complete entry) | **implicit-select cand[0] + restart** with the key | (selkeys select) |
+
+- The Composing/Ambiguous Reset and the CandidateOpen implicit-select are the
+  two designed branches, not an inconsistency to remove. CandidateOpen means
+  the composition is already a valid complete entry, so saving its first
+  candidate is right. Composing/Ambiguous are not completable, so implicit
+  commit would output a character the user never finished.
+- **Mode key `=` (user decision, 2026-11-30):** in **Composing** the mode key
+  follows the matrix exactly like a dead table root key — dead prefix + `=`
+  (`m4` + `=`) → **Reset**, nothing committed (B44 reverted, see 8.32). In
+  **Ambiguous** the B29 branch is kept as the documented exception: the
+  candidate window is already open there, so `x` + `=` implicit-selects the
+  first candidate and restarts on `=` — parity with CandidateOpen, where the
+  shared root/mode-key branch does the same.
+- External comparison (sources checked on disk):
+  - **gcin 2.9.4** — `gtab-invalid-key-in` = 1 default: an invalid key during
+    composition is **swallowed, buffer kept** (`invalid_key_in()` gtab.cpp,
+    plus the MaxPress bell path). gcin's implicit select
+    (`gtab-press-full-auto-send`) fires only at the **MaxPress complete-code
+    boundary**, not on wrong keys.
+  - **DIME** — `ClearOnBeep` = TRUE default: an invalid key **clears the whole
+    composition** (KeyProcesser.cpp / Config.cpp).
+  - **PIME** — blind append: `compositionChar +=` with `maxCharLength` = 4
+    (cinbase); the invalid key enters the buffer.
+  - **Official Dayi 8.0 (Windows)** — the user-selectable 組字錯誤 modes;
+    "自動清除模式" clears on a composition error (manual lines 110, 1496).
+- Our rule = the narrow "auto-clear" family (same as Dayi 8.0's option and
+  DIME's default) in Composing/Ambiguous, plus the gcin full-code implicit
+  select in CandidateOpen. No external IME implicit-commits a dead root key in
+  a dead (incomplete) buffer, so the matrix is **kept, not unified**.
+- New property `dead_root_key_matrix` pins the decision: a dead root key in
+  Composing/Ambiguous must `Reset` (never implicit-commit); in CandidateOpen
+  it must `CommitAndCompose`. Any future change must be a deliberate edit of
+  this property.
+
+**Files:** `crates/ime-core/src/lib.rs` (B45 clear + 3 regression tests);
+`crates/ime-core/src/properties.rs` (tightened `candidates_match_trie`, new
+`dead_root_key_matrix`); `crates/hukiime-socket/src/server.rs` (UpdatePreedit
+arm + new test); `crates/gtk-immodule/im-hukiime.c` + `crates/qt-immodule/hukiime_input_context.cpp`
+(preedit hides the candidate window).
+
+---
+
+### 8.34 2026-12-02 — B46: `drain_pushes` left a queued push batch in the BufReader buffer
+
+Found by the new test-coverage batch (55 tests added to the five Rust crates that had
+none: `hukiime-macos` 17, `hukiime-wayland` 15, `hukiimed` 8, `hukiime-ctl` 5,
+`hukiime-tray` 10; workspace total 144, all green). The Wayland tests drive
+`SocketClient` over a `UnixStream::pair()` fake daemon.
+
+- **Problem:** the Wayland adapter delayed a daemon push. When the daemon sent two
+  push batches close together (for example a mode change, then a hot-reload push),
+  the adapter applied the first and did not see the second until some Wayland event
+  woke the main loop. The adapter's mode/engine state stayed stale in the window.
+- **Cause:** the `SocketClient::drain_pushes()` gate polled only the daemon socket fd.
+  The kernel can deliver both batches in one `read()`. After the adapter consumes
+  the first batch, the second batch's bytes sit in `BufReader`'s user-space buffer,
+  so `poll(fd, 0)` reports no POLLIN and the drain loop exits. This is the
+  B35/B36 push-handling family.
+- **Fix (`hukiime-wayland/src/lib.rs`):** gate on the reader buffer first —
+  `let buffered = !self.reader.buffer().is_empty();` — skip the poll when bytes are
+  already buffered, and poll the fd only when the buffer is empty.
+- **Test:** two regression tests pin the behavior:
+  `drain_pushes_returns_empty_without_pending_data` and
+  `drain_pushes_reads_queued_push_batches_then_stops` (both batches in one write;
+  the drain must consume both, then stop). `cargo test -p hukiime-wayland` 15/15;
+  the new test code adds no clippy warnings. Unit-level verification only — the
+  live desktop fix needs a release build + install + `systemctl --user restart
+  hukiime-wayland`.
+
+---
+
+### 8.35 2026-12-02 — B47–B51: the C/C++ adapter test batch (XIM, GTK3, Qt6)
+
+Added unit suites to the three Linux adapters that had none. Each suite includes the
+production source into one test TU, so file-static helpers and private state are
+reachable with no daemon and no display. Found and fixed five real bugs.
+
+- [x] **Test harnesses** (all three run offline):
+  - `crates/xim-immodule/test_xim_unit.c` — 20 tests. Trick: `#define main
+    xim_main_unused` before `#include "im-hukiime-xim.c"`. Makefile targets
+    `test_xim_unit` + `test`.
+  - `crates/gtk-immodule/test_gtk_unit.c` — 18 tests. Trick: register the module
+    type with `hukiime_im_context_register_type()` + `g_type_module_use()` (the
+    GTypeModule subclass must wire `load`/`unload` or `g_type_module_use` crashes
+    at NULL). Fake daemon over `socketpair`; the poll gate watches `ctx->sockfd`,
+    not the peer. Makefile target `test`.
+  - `crates/qt-immodule/test_qt_unit.cpp` — 23 tests (QtTest, `ctest`). Trick:
+    `#define private public` before the header, then include the plugin .cpp in
+    the same TU (the plugin .so is NOT linked, so no duplicate symbols); the
+    header is listed in the test target so AUTOMOC generates the class moc.
+    `QT_QPA_PLATFORM=offscreen` (set as a CTest property) makes the QWidget
+    candidate window testable. moc gotcha: moc cannot lex a raw string literal
+    (`R"(...)"`) that contains a backslash — a class holding one makes moc emit
+    an EMPTY `.moc` ("No relevant classes found") and the link fails on the
+    vtable. Plain escaped C strings only.
+  - Covered per adapter: batch reader boundaries (reply marker vs push, marker
+    split across reads, EOF mid-batch), `handleResponse` state mirrors (B38
+    composing flag, config selkeys, candidate window show/hide), key routing
+    (Ctrl+Space, Ctrl/Alt combos, shift-tap NUL sentinel + combo cancel, idle
+    editing-key gate, PgUp/PgDn), socket-path resolution, sendMessage wiring.
+- [x] **B47** (XIM): `read_line` at EOF mid-line returned the byte count without
+  NUL-terminating the buffer, so the caller parsed stale stack bytes. Fix:
+  NUL-terminate on EOF. Pinned by a unit test.
+- [x] **B48** (XIM): the `config` parser **dropped the `]` selkey**. Inside a
+  quoted element the scan also stopped at `,` and `]`, but `]` is a legal Dayi
+  selkey CHAR: the element `"]"` ended the array scan early and every later key
+  was lost. Fix: inside a quoted element only `"` ends it. Parity check: the
+  GTK3 and Qt6 parsers never had this bug (verified by tests in all three).
+- [x] **B49** (GTK3): `json_append_unescaped` decoded `\uXXXX` but not the other
+  JSON escapes (`\"`, `\\`, `\n`, `\t`, `\r`). serde_json escapes `"` and `\` in
+  every text value, so preedit/commit text carrying the `'`/`"`/`\` selkeys
+  gained stray backslashes or truncated at an escaped quote. Fix: decode the
+  standard escapes (parity with the XIM `json_extract_str`).
+- [x] **B50** (Qt6): the same escape family — `handleResponse` extracted commit
+  and preedit text by scanning to the next **raw** quote (truncation at `\"`) and
+  left doubled backslashes. Fix: new `json_extract_str` helper (parity with
+  B49/XIM) applied to commit, preedit, and candidate values.
+- [x] **B51** (Qt6): `readOneBatch` discarded every byte a single `read()`
+  delivered AFTER the `none` sentinel line. When the daemon coalesced a push and
+  the reply into one chunk, the reply folded into the push batch, was applied as
+  a push, and `sendMessage` then waited forever for a reply that had already
+  arrived (the B46 coalescing class on the Qt side — the test run hung before
+  the fix). Fix: carry the tail bytes in `m_batch_carry` for the next
+  `readOneBatch`; the sentinel is now judged line-complete (`none` + `\n`).
+- **Characterized, not changed:** GTK3/XIM `get_socket_path` hardcode
+  `/run/user/<uid>/hukiime.sock`; Qt6 `socketPath()` honors `XDG_RUNTIME_DIR`.
+  None of the three reads `HUKIIME_SOCKET` (only the daemon does).
+- **Test totals:** XIM 20, GTK3 18, Qt6 23 — all green
+  (`make test` in each C dir, `ctest --test-dir build` in Qt6). Production fixes:
+  `im-hukiime-xim.c` (B47/B48), `im-hukiime.c` (B49), `hukiime_input_context.cpp/.h`
+  (B50/B51). Live desktop effect needs release build + install + service restart.
+
+### 8.36 2026-12-02 — B52: the Kotlin and Swift test suites (Phase 3 + Phase 4)
+
+- [x] **Kotlin (Android)**: new `app/src/test/kotlin` — 25 JVM unit tests, all green
+  (`export JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64 && ./gradlew
+  :app:testDebugUnitTest -x buildRustLibs`). Deps added to `app/build.gradle.kts`:
+  `testImplementation junit:junit:4.13.2` + `org.json:json:20240303` — a REAL org.json
+  is required because the unit-test android.jar only carries stubs that throw "Stub!".
+- [x] **Test seams (behavior-preserving extraction)**: pure helpers moved into
+  `internal companion object` blocks so no service/View/JNI is instantiated:
+  `HukiimeIME.extractCinName`, `HukiimeIME.resolveSelkey(selkeys, spaceIsIndex0, key,
+  page)` (the instance wrapper now passes `eng.selkeys()/eng.spaceIsIndex0()`),
+  `HukiimeIME.counterRotateNavKey(rotation, keyCode)` (the instance wrapper reads the
+  WindowManager rotation), `CandidateBarView.pageCount/pageSlice` (internal companion),
+  `RustEngine.parseOutput` (moved to the companion; no instance state).
+- [x] **What the tests pin**: the B11 `abs_index` mirror (space→0, selkeys +1,
+  page*10 offset, B26/B27 non-selkey → null); `.cin` name precedence
+  (%tcname > %cname > %ename, header scan stops at `%chardef begin`); the 8.3 landscape
+  DPAD counter-rotation table (ROTATION_0/90/270); PAGE_SIZE=10 paging math
+  (out-of-range page → empty, never a wrap); and `parseOutput` — every variant,
+  nested `commit_and_compose`, malformed/unknown/missing-field → `None`, and the
+  `\"`/`\\` escape decode (B49/B50 family, Kotlin side via JSONObject).
+- [x] **B52** (test-found, characterized not fixed): `RustEngine.selkeys()` falls back
+  to the literal string `'[]\-\"{}_ ` **with a trailing space** when the JNI returns
+  null. With `spaceIsIndex0=false` that space resolves as a literal selkey at index 9.
+  No real table reaches it (B19 strips whitespace from `%selkey`, and the daemon
+  `abs_index` behaves the same way), so the behavior is **pinned by a test**, not
+  changed. The macOS nil-fallback is `[]` (no such case).
+- [x] **Swift (macOS)**: extracted the controller's pure math into
+  `macos/Sources/CandidateLogic.swift` (`pageSlice` / `canPageUp` / `canPageDown` /
+  `selkeyRelIndex` / `absIndex`, PAGE_SIZE=10 — the controller now calls these, same
+  values as before, the private `pageSize` member is gone). `ImeOutput` gained
+  `Equatable` (synthesized; enables XCTAssertEqual). New suite
+  `macos/Tests/HukiimeTests.swift` (ImeOutput parser: all variants + malformed →
+  `.none` + missing sub-fields → empty + `\"`/`\\` escapes; CandidateLogic: paging
+  guards, selkey rel index both space modes, page offset). Makefile gained a `test`
+  target that compiles ONLY `ImeOutput.swift + CandidateLogic.swift + Tests` (IMKit and
+  the Rust FFI are not linked).
+- **Verification status**: Kotlin 25/25 green + `assembleDebug` clean on this host.
+  The Swift suite is **not compile-verified** — no Swift toolchain on Linux. On the Mac:
+  `make -C macos test`, and re-run `make -C macos bundle` once (the controller refactor
+  touches the production build).
+- **Files:** `android/app/build.gradle.kts` (test deps); `android/app/src/test/kotlin/
+  com/hukiime/ime/{RustEngineParseOutputTest,ImeLogicTest}.kt` (new);
+  `HukiimeIME.kt` / `RustEngine.kt` / `CandidateBarView.kt` (seams, behavior unchanged);
+  `macos/Sources/CandidateLogic.swift` (new), `ImeOutput.swift` (Equatable),
+  `HukiimeInputController.swift` (calls CandidateLogic), `macos/Tests/HukiimeTests.swift`
+  (new), `macos/Makefile` (`test` target).
+
+---
+
 ## 9. Fixed Bugs B1–B23 (all closed)
 
 The B numbers are the same in this file and in `docs/STATUS.md`. All items below are `[x]`.
@@ -1339,6 +1624,7 @@ Key code locations:
 
 | Topic | Location |
 |---|---|
+| Property invariants (pins B2/B3/B4/B8/B20/B24/B25/B26/B27/B29/B30/B38 classes + the dead-buffer matrix) | `crates/ime-core/src/properties.rs` |
 | State machine enum + evaluate() quad-split | `crates/ime-core/src/lib.rs:7,244` |
 | Ambiguous selection (selkey/root conflict) | `crates/ime-core/src/lib.rs:136-205` |
 | `CommitAndCompose` (implicit select) | `crates/ime-core/src/lib.rs:14` (def), evaluate (trigger) |
