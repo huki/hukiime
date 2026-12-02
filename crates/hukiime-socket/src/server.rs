@@ -759,7 +759,17 @@ fn process_message(msg: ClientMessage, state: &mut ClientState) -> Vec<ServerMes
                     state.candidate_page = 0;
                     vec![ServerMessage::Commit { text }]
                 }
-                ImeOutput::UpdatePreedit(text) => vec![ServerMessage::Preedit { text }],
+                ImeOutput::UpdatePreedit(text) => {
+                    // B45: this buffer has no candidates, so the daemon must drop
+                    // its own page list too. A stale `all_candidates` let the
+                    // page>0 selkey interception below commit a character that
+                    // belongs to a shorter buffer (the B3 class). Adapters need
+                    // no new message: Wayland (lib.rs) and XIM already hide the
+                    // window on `preedit`, and GTK3/Qt6 gained the same rule.
+                    state.all_candidates.clear();
+                    state.candidate_page = 0;
+                    vec![ServerMessage::Preedit { text }]
+                }
                 ImeOutput::ShowCandidates(candidates) => {
                     let preedit_text = state.slots[cur].engine.preedit();
                     state.all_candidates = candidates;
@@ -1159,5 +1169,77 @@ a' 丁
         assert!(!first.contains("\"type\":\"reply\""), "push must NOT lead with Reply: {body:?}");
         assert!(first.contains("\"type\":\"mode_changed\""), "first line should be payload: {body:?}");
         assert!(last.contains("\"type\":\"none\""), "last line must be sentinel: {body:?}");
+    }
+
+    /// B45: when the engine leaves a candidate list for the Composing state
+    /// (a valid longer prefix with no entry of its own), the daemon must drop
+    /// its own page list too. Old bug: `m` (12 candidates, paged to page 1)
+    /// then `4` left `all_candidates` holding `m`'s list with `candidate_page`
+    /// still 1, so the next selkey committed a character that belongs to `m`
+    /// while the buffer was `m4` — the B3 class of error by a different route.
+    #[test]
+    fn update_preedit_clears_stale_page_candidates() {
+        let cin = "\
+%ename b45test
+%cname B45
+%selkey '[]-\\\"{}_
+%keyname begin
+m 母
+4 四
+a 甲
+%keyname end
+%chardef begin
+m 乙01
+m 乙02
+m 乙03
+m 乙04
+m 乙05
+m 乙06
+m 乙07
+m 乙08
+m 乙09
+m 乙10
+m 乙11
+m 乙12
+m4a 丙
+%chardef end
+";
+        let toml = "[selection]\nspace_is_index0 = true\n";
+        let slot = EngineSlot::new(
+            Box::new(TableEngine::new(parse_cin(cin).unwrap(), parse_sidecar(toml).unwrap())),
+            SwitchingConfig::default(),
+            UiConfig::default(),
+            "B45".to_string(),
+            None,
+        );
+        let shared = Arc::new(ServerState::new_multi(vec![slot]));
+        shared.set_chinese_mode(true);
+        let mut c = ClientState::new(shared);
+
+        let press = |c: &mut ClientState, k: char| {
+            process_message(ClientMessage::KeyEvent { key: k, modifiers: Default::default() }, c)
+        };
+
+        // `m` → 12 candidates (Ambiguous), then page down to page 1.
+        let out = press(&mut c, 'm');
+        assert!(out.iter().any(|m| matches!(m, ServerMessage::ShowCandidates { .. })),
+                "`m` must show candidates: {out:?}");
+        assert_eq!(c.all_candidates.len(), 12);
+        process_message(ClientMessage::PageDown, &mut c);
+        assert_eq!(c.candidate_page, 1, "must be on page 1");
+
+        // `4` → `m4` is a valid longer prefix with NO entry: Composing, preedit only.
+        let out = press(&mut c, '4');
+        assert!(out.iter().any(|m| matches!(m, ServerMessage::Preedit { .. })),
+                "`m4` must be Composing: {out:?}");
+        assert!(c.all_candidates.is_empty(), "the page list must be dropped (B45)");
+        assert_eq!(c.candidate_page, 0, "the page counter must be reset (B45)");
+
+        // Old bug: page 1 + the stale 12-item list made this selkey commit
+        // `m`'s 12th candidate. The engine swallows `'` and keeps `m4`.
+        let out = press(&mut c, '\'');
+        assert!(!out.iter().any(|m| matches!(m, ServerMessage::Commit { .. })),
+                "must not commit a stale candidate: {out:?}");
+        assert_eq!(c.slots[0].engine.buffer(), &['m', '4'], "buffer must survive");
     }
 }
