@@ -175,3 +175,129 @@ async fn main() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+// ── Tests ─────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Mutex, MutexGuard};
+
+    // config_dir()/tables_dir() resolve from HOME at call time, so these
+    // tests point HOME at a private temp tree. HOME is process-global: every
+    // test that touches it takes this lock (serializes them) and restores
+    // the old value through a Drop guard even on panic.
+    static HOME_LOCK: Mutex<()> = Mutex::new(());
+
+    struct HomeGuard {
+        _ser: MutexGuard<'static, ()>,
+        old: Option<String>,
+        home: PathBuf,
+    }
+
+    impl HomeGuard {
+        fn new(tag: &str) -> Self {
+            let ser = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let home = std::env::temp_dir().join(format!("hukiime-ctl-test-{tag}-{}", std::process::id()));
+            std::fs::create_dir_all(&home).unwrap();
+            let old = std::env::var("HOME").ok();
+            std::env::set_var("HOME", &home);
+            Self { _ser: ser, old, home }
+        }
+        fn config_dir(&self) -> PathBuf {
+            self.home.join(".config").join("hukiime")
+        }
+    }
+
+    impl Drop for HomeGuard {
+        fn drop(&mut self) {
+            match &self.old {
+                Some(v) => std::env::set_var("HOME", v),
+                None => std::env::remove_var("HOME"),
+            }
+            std::fs::remove_dir_all(&self.home).ok();
+        }
+    }
+
+    fn fixture(name: &str) -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../cin-parser/tests/data")
+            .join(name)
+    }
+
+    #[test]
+    fn add_then_remove_round_trip() {
+        let _h = HomeGuard::new("roundtrip");
+        do_add(fixture("dayi3.cin"), None).unwrap();
+
+        // The .cin was copied into the tables dir and registered.
+        let cfg = load_engines().unwrap().expect("engines.toml written");
+        assert_eq!(cfg.engine.len(), 1);
+        let tables = sidecar::tables_dir().unwrap();
+        assert_eq!(cfg.engine[0].cin, tables.join("dayi3.cin"));
+        assert!(tables.join("dayi3.cin").exists());
+        assert_eq!(cfg.engine[0].toml, None); // no toml => built-in defaults
+
+        // Remove: entry gone, copied table file deleted, user's original kept.
+        cmd_remove(0).unwrap();
+        let cfg = load_engines().unwrap().unwrap();
+        assert!(cfg.engine.is_empty());
+        assert!(!tables.join("dayi3.cin").exists());
+        assert!(fixture("dayi3.cin").exists());
+    }
+
+    #[test]
+    fn add_rejects_duplicate_registration() {
+        // B14: a blind re-run must not overwrite table files or append a
+        // duplicate entry.
+        let _h = HomeGuard::new("dup");
+        do_add(fixture("dayi3.cin"), None).unwrap();
+        let err = do_add(fixture("dayi3.cin"), None).unwrap_err().to_string();
+        assert!(err.contains("already registered as engine [0]"), "got: {err}");
+        assert_eq!(load_engines().unwrap().unwrap().engine.len(), 1);
+    }
+
+    #[test]
+    fn remove_out_of_range_errors() {
+        let _h = HomeGuard::new("range");
+        let err = cmd_remove(0).unwrap_err().to_string();
+        assert!(err.contains("out of range"), "got: {err}");
+    }
+
+    #[test]
+    fn remove_never_deletes_files_outside_the_tables_dir() {
+        // B14 guard: an entry whose .cin lives elsewhere (user's original)
+        // is unregistered but the file itself survives.
+        let h = HomeGuard::new("outside");
+        let outside = h.home.join("original.cin");
+        std::fs::copy(fixture("dayi3.cin"), &outside).unwrap();
+        save_engines(&sidecar::EnginesConfig {
+            engine: vec![EngineEntry { cin: outside.clone(), toml: None, icon: None }],
+        })
+        .unwrap();
+
+        cmd_remove(0).unwrap();
+        assert!(load_engines().unwrap().unwrap().engine.is_empty());
+        assert!(outside.exists(), "files outside the tables dir must never be deleted");
+    }
+
+    #[test]
+    fn remove_keeps_table_files_still_used_by_another_entry() {
+        let h = HomeGuard::new("shared");
+        let shared = h.config_dir().join("tables").join("dayi3.cin");
+        std::fs::create_dir_all(shared.parent().unwrap()).unwrap();
+        std::fs::copy(fixture("dayi3.cin"), &shared).unwrap();
+        save_engines(&sidecar::EnginesConfig {
+            engine: vec![
+                EngineEntry { cin: shared.clone(), toml: None, icon: None },
+                EngineEntry { cin: shared.clone(), toml: None, icon: None },
+            ],
+        })
+        .unwrap();
+
+        cmd_remove(0).unwrap();
+        assert!(shared.exists(), "still referenced by engine [0] after removal");
+        cmd_remove(0).unwrap();
+        assert!(!shared.exists(), "last user gone -> table file cleaned up");
+    }
+}

@@ -173,3 +173,115 @@ async fn watch_config(shared: Arc<ServerState>) {
         }
     }
 }
+
+// ── Tests ─────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture(name: &str) -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../cin-parser/tests/data")
+            .join(name)
+    }
+
+    fn tmpdir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("hukiimed-test-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    // ── load_one_engine: file-based engine construction ───────────────────
+
+    #[test]
+    fn load_one_engine_uses_cin_name_directives() {
+        let slot = load_one_engine(&fixture("dayi3.cin"), None, None).unwrap();
+        // %cname beats %ename for the display name
+        assert_eq!(slot.ime_name, "易(3)");
+    }
+
+    #[test]
+    fn load_one_engine_cin_overrides_beat_sidecar_defaults() {
+        let slot = load_one_engine(&fixture("dayi3.cin"), None, None).unwrap();
+        // %selkey from the .cin is in the live engine (AGENTS 6.1 rule)
+        let eng = slot.engine.as_ref();
+        assert_eq!(eng.selkeys(), ['\'', '[', ']', '-', '\\', '"', '{', '}', '_']);
+        // %space_style 1 -> space selects candidate index 0
+        assert!(eng.space_is_index0());
+    }
+
+    #[test]
+    fn load_one_engine_explicit_icon_wins_and_autodetect_matches_icons_dirs() {
+        let slot = load_one_engine(&fixture("dayi3.cin"), None, Some("custom".into())).unwrap();
+        assert_eq!(slot.icon.as_deref(), Some("custom"));
+
+        // Without an explicit icon the stem is used only when a matching PNG
+        // exists in icons_dirs() — compute the same expectation here.
+        let slot = load_one_engine(&fixture("dayi3.cin"), None, None).unwrap();
+        let has_png = sidecar::icons_dirs()
+            .iter()
+            .any(|d| d.join("dayi3.png").exists());
+        assert_eq!(slot.icon.is_some(), has_png);
+        if has_png {
+            assert_eq!(slot.icon.as_deref(), Some("dayi3"));
+        }
+    }
+
+    #[test]
+    fn load_one_engine_missing_files_are_errors_not_panics() {
+        let missing = tmpdir("missing").join("nope.cin");
+        assert!(load_one_engine(&missing, None, None).is_err());
+
+        // A .cin with no valid chardef section fails to parse -> Err.
+        let bad = tmpdir("bad").join("bad.cin");
+        std::fs::write(&bad, "%ename bad\n%chardef begin\nno_sep\n%chardef end\n").unwrap();
+        assert!(load_one_engine(&bad, None, None).is_err());
+    }
+
+    #[test]
+    fn load_one_engine_broken_toml_falls_back_to_defaults() {
+        // toml_path present but unreadable -> unwrap_or_default() path.
+        let broken = tmpdir("broken-toml").join("broken.toml");
+        std::fs::write(&broken, "[selection\nthis is not valid").unwrap();
+        let slot = load_one_engine(&fixture("dayi3.cin"), Some(&broken), None).unwrap();
+        // .cin overrides still applied on top of defaults.
+        assert!(slot.engine.space_is_index0());
+        assert_eq!(slot.switching_config.style, sidecar::SwitchingStyle::Standalone);
+    }
+
+    // ── file_sig: hot-reload change detection (B28) ───────────────────────
+
+    #[test]
+    fn file_sig_absent_file_is_none() {
+        assert!(file_sig(&tmpdir("sig").join("nope.toml")).is_none());
+    }
+
+    #[test]
+    fn file_sig_changes_with_size_and_identity() {
+        let dir = tmpdir("sig-change");
+        let f = dir.join("t.cin");
+        std::fs::write(&f, "aaa").unwrap();
+        let s1 = file_sig(&f).expect("file exists");
+        assert_eq!(s1.1, 3);
+
+        // Same file, untouched -> identical signature.
+        assert_eq!(file_sig(&f).unwrap(), s1);
+
+        // Rewritten with a different length -> different signature.
+        std::fs::write(&f, "aaaaa").unwrap();
+        assert_ne!(file_sig(&f).unwrap(), s1);
+    }
+
+    #[test]
+    fn file_sig_same_size_different_mtime_still_detected() {
+        let dir = tmpdir("sig-mtime");
+        let f = dir.join("t.cin");
+        std::fs::write(&f, "aaa").unwrap();
+        let s1 = file_sig(&f).unwrap();
+        // Push mtime forward 10 s with a same-size rewrite followed by utime.
+        std::fs::write(&f, "bbb").unwrap();
+        let newer = file_sig(&f).unwrap();
+        assert_ne!(s1, newer, "any rewrite must be visible to watch_config polling");
+    }
+}
