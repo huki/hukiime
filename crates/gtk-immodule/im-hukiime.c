@@ -179,6 +179,19 @@ json_append_unescaped (GString *text, const gchar **pp)
                 g_string_append_len (text, utf8, len);
             p += 6;
         }
+        else if (p[0] == '\\' && p[1])
+        {
+            /* B49: decode the standard JSON string escapes. serde_json
+             * escapes '"' and '\' in every text value, so without this a
+             * preedit/commit containing a backslash or quote gained a stray
+             * backslash. Parity with the XIM adapter's json_extract_str. */
+            char c = p[1];
+            if      (c == 'n') g_string_append_c (text, '\n');
+            else if (c == 't') g_string_append_c (text, '\t');
+            else if (c == 'r') g_string_append_c (text, '\r');
+            else               g_string_append_c (text, c);
+            p += 2;
+        }
         else
         {
             g_string_append_c (text, *p);
@@ -436,6 +449,10 @@ static void handle_response(HukiimeIMContext *ctx, const gchar *json)
         }
         ctx->composing = ctx->preedit && ctx->preedit[0] != '\0';
         g_signal_emit_by_name(ctx, "preedit-changed");
+        /* B45: a preedit-only update means this buffer has no candidates, so a
+         * stale list must not stay on screen. Parity with Wayland (lib.rs) and
+         * XIM: a show_candidates later in the same batch re-shows it. */
+        candidate_window_hide();
     }
     else if (strstr(json, "\"type\":\"reset\""))
     {
