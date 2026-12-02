@@ -294,7 +294,7 @@ static int read_line(int fd, char *buf, int bufsiz) {
     while (n < bufsiz - 1) {
         char ch;
         ssize_t r = read(fd, &ch, 1);
-        if (r == 0) return n > 0 ? n : 0;
+        if (r == 0) { buf[n] = '\0'; return n; } // B47: EOF mid-line must NUL-terminate
         if (r < 0) { if (errno == EINTR) continue; return -1; }
         if (ch == '\n') break;
         buf[n++] = ch;
@@ -478,10 +478,14 @@ static void ctx_handle_response(XimCtx *ctx, const char *json) {
             while (*p && *p != ']' && i < 31) {
                 if (*p == '"') {
                     p++;
+                    // B48: inside a quoted element only '"' (and the closing
+                    // quote skip) ends it. ',' and ']' are legal selkey CHARS
+                    // (']' is a Dayi selkey); testing for them here used to
+                    // drop that element entirely.
                     if (p[0] == '\\' && p[1]) { ctx->selkeys[i++] = p[1]; p += 2; }
-                    else if (*p != '"' && *p != ',' && *p != ']') {
+                    else if (*p != '"') {
                         ctx->selkeys[i++] = *p; p++;
-                        while (*p && *p != '"' && *p != ',' && *p != ']') p++;
+                        while (*p && *p != '"') p++;
                     }
                     while (*p && *p != '"') p++;
                     if (*p == '"') p++;
