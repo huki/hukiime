@@ -28,6 +28,11 @@ private:
     void handleResponse(const QString &json);
     QString readOneBatch(bool *is_reply);
 
+    // B51: bytes a single read() delivered after the batch's `none` sentinel
+    // line. They belong to the NEXT batch, so they are carried here instead
+    // of being discarded with the batch text (same coalescing class as B46).
+    QString m_batch_carry;
+
     int m_sockfd = -1;
     bool m_connected = false;
     QString m_preedit;

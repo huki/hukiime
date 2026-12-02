@@ -88,26 +88,42 @@ bool HukiimeInputContext::connectSocket()
 // which has a payload first line.
 QString HukiimeInputContext::readOneBatch(bool *is_reply)
 {
-    QString result;
+    // B51: one recv() can deliver more than one batch (the same coalescing
+    // that bit the Wayland adapter in B46). Anything the read delivered AFTER
+    // the sentinel line is kept in m_batch_carry and starts the NEXT
+    // readOneBatch, instead of being discarded with the batch text. Losing it
+    // made sendMessage wait forever for a reply that had already arrived.
+    QString result = m_batch_carry;
+    m_batch_carry.clear();
     char buf[4096];
     bool classified = false; // first-line reply classification pending
     if (is_reply) *is_reply = false;
     while (true) {
+        // Classify once the FIRST LINE is complete (a newline has been
+        // seen). Deciding from the raw first recv() chunk would be wrong
+        // if the daemon delivered the marker split across two reads.
+        if (!classified && result.contains('\n')) {
+            classified = true;
+            if (is_reply) {
+                const int nl = result.indexOf('\n');
+                *is_reply = result.left(nl).contains("\"type\":\"reply\"");
+            }
+        }
+        // The sentinel LINE ends the batch. Keep any tail bytes for the next
+        // call (they belong to the next batch).
+        const int sent = result.indexOf("\"type\":\"none\"");
+        if (sent >= 0) {
+            const int nl = result.indexOf('\n', sent);
+            if (nl >= 0) {
+                if (nl + 1 < result.length())
+                    m_batch_carry = result.mid(nl + 1);
+                result.truncate(nl);
+                break; // sentinel line: batch complete
+            }
+        }
         ssize_t n = ::read(m_sockfd, buf, sizeof(buf) - 1);
         if (n > 0) {
             result += QString::fromUtf8(buf, n);
-            // Classify once the FIRST LINE is complete (a newline has been
-            // seen). Deciding from the raw first recv() chunk would be wrong
-            // if the daemon delivered the marker split across two reads.
-            if (!classified && result.contains('\n')) {
-                classified = true;
-                if (is_reply) {
-                    const int nl = result.indexOf('\n');
-                    *is_reply = result.left(nl).contains("\"type\":\"reply\"");
-                }
-            }
-            if (result.contains("\"type\":\"none\""))
-                break; // sentinel: batch complete
         } else if (n == 0) {
             m_connected = false;
             return {};
@@ -250,26 +266,65 @@ void HukiimeInputContext::hideCandidates()
     if (m_candidate_window) m_candidate_window->hide();
 }
 
+// B50: decode the JSON string escapes serde_json produces (`\"`, `\\`, `\n`,
+// `\uXXXX`, ...). Scanning to the next raw quote truncated the text at an
+// escaped quote and left doubled backslashes — with the `'`/`"`/`\` Dayi
+// selkeys the preedit/commit showed mangled text. Same fix as B49 in the
+// GTK3 module and json_extract_str in the XIM server. pos is the first value
+// char (right after `"key":"`); *next receives the index after the closing
+// quote so list parsers can continue.
+static QString json_extract_str(const QString &line, int pos, int *next = nullptr)
+{
+    QString out;
+    for (int i = pos; i < line.length();) {
+        const QChar c = line[i];
+        if (c == '"') { if (next) *next = i + 1; return out; }
+        if (c == '\\' && i + 1 < line.length()) {
+            const QChar n = line[i + 1];
+            switch (n.unicode()) {
+            case '"':  out += '"';  i += 2; continue;
+            case '\\': out += '\\'; i += 2; continue;
+            case '/':  out += '/';  i += 2; continue;
+            case 'n':  out += '\n'; i += 2; continue;
+            case 'r':  out += '\r'; i += 2; continue;
+            case 't':  out += '\t'; i += 2; continue;
+            case 'b':  out += '\b'; i += 2; continue;
+            case 'f':  out += '\f'; i += 2; continue;
+            case 'u':
+                if (i + 5 < line.length()) {
+                    bool ok = false;
+                    const uint cp = line.mid(i + 2, 4).toUInt(&ok, 16);
+                    if (ok) { out += QChar(cp); i += 6; continue; }
+                }
+                break;
+            default: break;
+            }
+        }
+        out += c;
+        i++;
+    }
+    if (next) *next = line.length();
+    return out;
+}
+
 void HukiimeInputContext::handleResponse(const QString &json)
 {
     if (json.isEmpty()) return;
     const QStringList lines = json.split('\n', Qt::SkipEmptyParts);
     for (const QString &line : lines) {
         if (line.contains("\"type\":\"commit\"")) {
-            int start = line.indexOf("\"text\":\"") + 8;
-            int end = line.indexOf('"', start);
-            if (start > 7 && end > start) {
+            int start = line.indexOf("\"text\":\"");
+            if (start >= 0) {
                 QInputMethodEvent ev;
-                ev.setCommitString(line.mid(start, end - start));
+                ev.setCommitString(json_extract_str(line, start + 8));
                 if (m_focusObject) QCoreApplication::sendEvent(m_focusObject, &ev);
                 m_preedit.clear();
                 m_composing = false;
             }
             hideCandidates();
         } else if (line.contains("\"type\":\"preedit\"")) {
-            int start = line.indexOf("\"text\":\"") + 8;
-            int end = line.indexOf('"', start);
-            m_preedit = (start > 7 && end > start) ? line.mid(start, end - start) : QString();
+            int start = line.indexOf("\"text\":\"");
+            m_preedit = (start >= 0) ? json_extract_str(line, start + 8) : QString();
             m_composing = !m_preedit.isEmpty();
             QList<QInputMethodEvent::Attribute> attrs;
             if (!m_preedit.isEmpty()) {
@@ -280,6 +335,10 @@ void HukiimeInputContext::handleResponse(const QString &json)
             }
             QInputMethodEvent ev(m_preedit, attrs);
             if (m_focusObject) QCoreApplication::sendEvent(m_focusObject, &ev);
+            // B45: a preedit-only update means this buffer has no candidates, so
+            // a stale list must not stay on screen. A show_candidates later in
+            // the same batch re-shows it (parity with Wayland/XIM/GTK3).
+            hideCandidates();
         } else if (line.contains("\"type\":\"reset\"")) {
             if (!m_preedit.isEmpty()) {
                 QInputMethodEvent ev;
@@ -320,11 +379,9 @@ void HukiimeInputContext::handleResponse(const QString &json)
                 int i = cstart + 14; // point to first " after [
                 while (i < line.length() && line[i] != ']' && cands.size() < 10) {
                     if (line[i] == '"') {
-                        i++;
-                        int end = line.indexOf('"', i);
-                        if (end < 0) break;
-                        cands.append(line.mid(i, end - i));
-                        i = end + 1;
+                        int next = i + 1;
+                        cands.append(json_extract_str(line, next, &next));
+                        i = next;
                     } else { i++; }
                 }
             }
