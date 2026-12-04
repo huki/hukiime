@@ -289,6 +289,36 @@ private slots:
         QVERIFY(ctx.m_candidate_window->isHidden());
     }
 
+    void candidateWindowB53NoFocusSteal()
+    {
+        // B53: the window must never take X keyboard focus. The old Qt::Popup
+        // type activates and grabs: Qt then dropped the IM focus object
+        // (setFocusObject(nullptr) -> "deactivate" -> the daemon wipes the
+        // composing buffer) on every keystroke that re-showed the window, so
+        // each Chinese character restarted from an empty buffer.
+        HukiimeInputContext ctx;
+        ctx.handleResponse("{\"type\":\"show_candidates\",\"candidates\":[\"a\",\"b\"]}");
+        QVERIFY(ctx.m_candidate_window != nullptr);
+        QCOMPARE(int(ctx.m_candidate_window->windowType()), int(Qt::ToolTip));
+        QVERIFY(ctx.m_candidate_window->testAttribute(Qt::WA_ShowWithoutActivating));
+        QCOMPARE(int(ctx.m_candidate_window->focusPolicy()), int(Qt::NoFocus));
+    }
+
+    void preeditBatchNoHideShowCycle()
+    {
+        // B53: a batch with preedit + show_candidates must not hide-then-show
+        // (the per-keystroke cycle that made the focus churn visible).
+        // B45 still holds: a preedit-only batch hides the stale list.
+        HukiimeInputContext ctx;
+        ctx.handleResponse("{\"type\":\"show_candidates\",\"candidates\":[\"x\"]}");
+        QVERIFY(!ctx.m_candidate_window->isHidden());
+        ctx.handleResponse("{\"type\":\"preedit\",\"text\":\"q\"}\n"
+                           "{\"type\":\"show_candidates\",\"candidates\":[\"y\"]}");
+        QVERIFY(!ctx.m_candidate_window->isHidden());
+        ctx.handleResponse("{\"type\":\"preedit\",\"text\":\"q\"}");
+        QVERIFY(ctx.m_candidate_window->isHidden());
+    }
+
     void deleteSurroundingNoFocus()
     {
         // No focus object: emission is skipped; must not crash.

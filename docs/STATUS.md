@@ -1,9 +1,9 @@
 # Development Status Tracker
 
-Last updated: 2026-12-02 (test coverage batch complete — Rust 144 + XIM 20 + GTK3 18 +
-Qt6 23 + Kotlin 25 JVM tests all green offline; the Swift XCTest suite (Phase 4) is
-delivered and needs `make -C macos test` on a Mac. Bugs found and fixed along the way:
-B46–B51; see AGENTS.md 8.34–8.36)
+Last updated: 2026-12-04 (B53 fixed: the Qt6 candidate window stole keyboard focus and
+reset the composing buffer on every keystroke — the Dec 2 regression that ate characters
+in Chinese mode. Reproduced end-to-end with a live Qt app + wire-log; fix verified live;
+2 new Qt6 unit tests, suite now 25. See AGENTS.md 8.37)
 
 This file tracks **progress** only. The status marks are:
 
@@ -78,6 +78,7 @@ numbers are the same in both files.
 | B50 | Qt6 module: same escape family — `handleResponse` extracted commit/preedit text by scanning to the next **raw** quote (truncation at `\"`) and left doubled backslashes. | [x] | Fix: new `json_extract_str` helper (parity with B49/XIM) applied to commit, preedit, and candidate values. Found by the new Qt6 unit suite (`test_qt_unit.cpp`, 23 tests, `ctest`). See AGENTS.md 8.35. |
 | B51 | Qt6 module: `readOneBatch` discarded every byte a single `read()` delivered AFTER the `none` sentinel line. When the daemon coalesced a push + the reply into one chunk, the reply was applied as a push and `sendMessage` waited forever for a reply that had already arrived (hang). B46 coalescing class on the Qt side. | [x] | Fix: carry the tail bytes in `m_batch_carry` for the next `readOneBatch`; the sentinel is judged line-complete (`none` + `\n`). Pinned by `readReplyBatch` + `sendPushThenReply`. See AGENTS.md 8.35. |
 | B52 | Kotlin adapter: the `RustEngine.selkeys()` JNI-null fallback string `'[]\-\"{}_ ` ends with a **space**; with `spaceIsIndex0=false` a space press resolves as a literal selkey at index 9 and would select a candidate. | [x] | Characterized, not changed: no real table reaches it (B19 strips whitespace from `%selkey`; the daemon `abs_index` behaves identically). Pinned by `fallbackStringTrailingSpaceIsLiteralSelkey` + the macOS-side note. Found by the new Kotlin suite (25 JVM tests). See AGENTS.md 8.36. |
+| B53 | Qt6 module: after the 2026-12-02 update, Chinese input was reset on **every keystroke** — preedit appeared then cleared, candidates died, Space committed a raw space, and each key's buffer restarted. | [x] | The candidate window is a `Qt::Popup`: it takes an X keyboard grab + activation, so Qt dropped the IM focus object (`setFocusObject(nullptr)` → `deactivate` → the daemon wiped the composition) and restored it (`activate`). B45 added `hideCandidates()` to the `preedit` branch, so every keystroke re-created that hide→show cycle → focus churn per key. Fix: the window is now `Qt::ToolTip` + `WA_ShowWithoutActivating` + `NoFocus` (fcitx5-qt convention — never steals focus), and a batch that has `show_candidates` skips the preedit hide (no pointless cycle). Reproduced and verified live (Qt probe app + socat wire log); pinned by `candidateWindowB53NoFocusSteal` + `preeditBatchNoHideShowCycle`; Qt6 suite 25/25. See AGENTS.md 8.37. |
 
 ### Low priority
 
@@ -107,6 +108,41 @@ numbers are the same in both files.
 ## 3. Work Log
 
 Newest first. Each entry states what the code does now.
+
+### 2026-12-04 — B53: the Qt6 candidate window stole focus and wiped every composition
+
+- [x] **Symptom** (user report, regression after the 2026-12-02 deploy): Qt apps "ate"
+      characters — the preedit appeared then cleared immediately, candidates vanished,
+      each key started a new composition, and Space committed a raw space.
+- [x] **Reproduced end-to-end**: a minimal QLineEdit probe app on XWayland + xdotool key
+      injection + a `socat` wire relay + an application-level event spy. The wire log
+      showed the exact fault: after each `key_event` reply with `preedit` +
+      `show_candidates`, the adapter sent **`deactivate` ×2 then `activate` ×2** — the
+      daemon correctly reset the composition on Deactivate (B2/B35 rules), so the next
+      key started from an empty buffer.
+- [x] **Cause**: two facts stacked. (a) The candidate window was a `Qt::Popup`: showing
+      it takes an X keyboard grab and activates the window, so Qt called
+      `setFocusObject(nullptr)` (adapter → `deactivate`) and then restored the focus
+      object (adapter → `activate`). (b) B45 (2026-12-02) added `hideCandidates()` to the
+      `preedit` branch of `handleResponse`; every Chinese keystroke batch contains
+      `preedit` + `show_candidates`, so the window now went **hide→show per key** —
+      the focus churn fired on every keystroke. Before B45 the window stayed shown
+      between keys and only the first show churned (before composition existed), which
+      is why this survived from B33 (2026-09-01) unnoticed.
+- [x] **Fix** (`hukiime_input_context.cpp`): (1) the window type is now
+      `Qt::ToolTip | FramelessWindowHint | WindowStaysOnTopHint` +
+      `WA_ShowWithoutActivating` + `Qt::NoFocus` — it can never take focus or activate
+      (the same choice fcitx5-qt makes for its candidate window). (2) `handleResponse`
+      skips the B45 preedit hide when the same batch carries `show_candidates` (no
+      pointless hide→show cycle; B45's stale-list hide for preedit-only batches is kept).
+- [x] **Test**: 2 new Qt6 unit tests (`candidateWindowB53NoFocusSteal` — window type +
+      attributes; `preeditBatchNoHideShowCycle` — mixed batch keeps the window shown,
+      preedit-only batch still hides); Qt6 suite 25/25 (`ctest`). Live E2E after the
+      fix: `a` → preedit 人, `4` → preedit **人四** (buffer kept), Space → commit **黛**;
+      the wire log shows zero deactivate/activate churn; English and mode-toggle flows
+      re-verified clean.
+- **Deploy**: `cmake --build build` + `sudo install -m 755 build/libhukiime-qt-immodule.so
+  /usr/lib/x86_64-linux-gnu/qt6/plugins/platforminputcontexts/` + restart Qt apps.
 
 ### 2026-12-02 — Kotlin + Swift test suites (Phase 3 + Phase 4)
 

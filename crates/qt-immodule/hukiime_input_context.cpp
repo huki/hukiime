@@ -202,9 +202,17 @@ void HukiimeInputContext::showCandidates(const QStringList &candidates)
     if (candidates.isEmpty()) { hideCandidates(); return; }
 
     if (!m_candidate_window) {
+        // B53: NOT a Qt::Popup. A Popup takes an X keyboard grab and
+        // activates, which makes Qt drop the input-method focus object
+        // (setFocusObject(nullptr) -> daemon Deactivate -> the composing
+        // buffer is wiped). Shown per keystroke it broke every Chinese
+        // composition. Qt::ToolTip + WA_ShowWithoutActivating stays
+        // focus-neutral (same choice as fcitx5-qt's candidate window).
         m_candidate_window = new QWidget(nullptr,
-            Qt::Popup | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint);
+            Qt::ToolTip | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint);
+        m_candidate_window->setAttribute(Qt::WA_ShowWithoutActivating, true);
         m_candidate_window->setAttribute(Qt::WA_DeleteOnClose, false);
+        m_candidate_window->setFocusPolicy(Qt::NoFocus);
         m_candidate_window->setStyleSheet(
             "background-color: rgba(30,30,36,220); border-radius: 4px;");
         m_candidate_layout = new QVBoxLayout(m_candidate_window);
@@ -310,6 +318,10 @@ static QString json_extract_str(const QString &line, int pos, int *next = nullpt
 void HukiimeInputContext::handleResponse(const QString &json)
 {
     if (json.isEmpty()) return;
+    // B53: B45 hides the window on a preedit-only update, but a batch that
+    // ALSO has show_candidates re-shows it right after — a hide/show cycle
+    // per keystroke. Skip the hide when this same batch re-shows.
+    const bool batch_shows_candidates = json.contains("\"type\":\"show_candidates\"");
     const QStringList lines = json.split('\n', Qt::SkipEmptyParts);
     for (const QString &line : lines) {
         if (line.contains("\"type\":\"commit\"")) {
@@ -338,7 +350,8 @@ void HukiimeInputContext::handleResponse(const QString &json)
             // B45: a preedit-only update means this buffer has no candidates, so
             // a stale list must not stay on screen. A show_candidates later in
             // the same batch re-shows it (parity with Wayland/XIM/GTK3).
-            hideCandidates();
+            // B53: skip the hide entirely when the batch re-shows (see above).
+            if (!batch_shows_candidates) hideCandidates();
         } else if (line.contains("\"type\":\"reset\"")) {
             if (!m_preedit.isEmpty()) {
                 QInputMethodEvent ev;

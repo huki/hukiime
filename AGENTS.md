@@ -1472,6 +1472,44 @@ reachable with no daemon and no display. Found and fixed five real bugs.
 
 ---
 
+### 8.37 2026-12-04 — B53: the Qt6 candidate window stole focus and wiped every composition
+
+- **Problem:** regression after the 2026-12-02 deploy. In Qt apps Chinese input was reset
+  on **every keystroke**: the preedit appeared then cleared at once, the candidate window
+  died, each key started a new composition, and Space committed a raw space.
+- **Reproduced end-to-end:** a minimal QLineEdit probe app on XWayland + xdotool key
+  injection + a `socat` wire relay + an application-level event spy. The wire log showed
+  the exact fault: after each `key_event` reply (`preedit` + `show_candidates`), the
+  adapter sent **`deactivate` ×2 then `activate` ×2**. The daemon correctly resets the
+  composition on Deactivate (the B2/B35 rules), so the next key started from an empty
+  buffer.
+- **Cause:** two facts stacked. (a) The candidate window was a `Qt::Popup`: showing it
+  takes an X keyboard grab and activates the window, so Qt called
+  `setFocusObject(nullptr)` (adapter → `deactivate`) and then restored the focus object
+  (adapter → `activate`). (b) B45 (2026-12-02) added `hideCandidates()` to the `preedit`
+  branch of `handleResponse`; every Chinese keystroke batch carries `preedit` +
+  `show_candidates`, so the window went **hide→show per key** — the focus churn fired on
+  every keystroke. Before B45 the window stayed shown between keys and only the first
+  show churned (before any composition existed), which is why the fault survived from
+  B33 (2026-09-01) unnoticed.
+- **Fix (`hukiime_input_context.cpp`):** (1) the window type is now
+  `Qt::ToolTip | FramelessWindowHint | WindowStaysOnTopHint` +
+  `WA_ShowWithoutActivating` + `Qt::NoFocus` — it can never take focus or activate (the
+  same choice fcitx5-qt makes for its candidate window). (2) `handleResponse` skips the
+  B45 preedit hide when the same batch carries `show_candidates` (no pointless
+  hide→show cycle; the stale-list hide for preedit-only batches is kept).
+- **Test:** 2 new Qt6 unit tests — `candidateWindowB53NoFocusSteal` (window type +
+  attributes) and `preeditBatchNoHideShowCycle` (a mixed batch keeps the window shown; a
+  preedit-only batch still hides). Qt6 suite 25/25 (`ctest`). Live E2E after the fix:
+  `a` → preedit 人, `4` → preedit **人四** (buffer kept), Space → commit **黛**; the wire
+  log shows zero deactivate/activate churn; the English and mode-toggle flows are clean.
+- **Deploy:** `cmake --build build` + `sudo install -m 755 build/libhukiime-qt-immodule.so
+  /usr/lib/x86_64-linux-gnu/qt6/plugins/platforminputcontexts/` + restart Qt apps.
+- **Files:** `crates/qt-immodule/hukiime_input_context.cpp` (window type + attributes,
+  batch-aware preedit hide); `crates/qt-immodule/test_qt_unit.cpp` (2 new tests).
+
+---
+
 ## 9. Fixed Bugs B1–B23 (all closed)
 
 The B numbers are the same in this file and in `docs/STATUS.md`. All items below are `[x]`.
