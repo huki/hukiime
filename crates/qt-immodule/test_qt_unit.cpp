@@ -23,9 +23,12 @@
 // Build + run:  cmake --build build && ctest --test-dir build   (make test)
 
 #include <QtTest>
+#include <QDir>
 
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <poll.h>
+#include <csignal>
 #include <thread>
 #include <chrono>
 
@@ -75,6 +78,22 @@ static void queue_replies(int peer, int k)
     for (int i = 0; i < k; i++)
         feed(peer, "{\"type\":\"reply\"}\n{\"type\":\"none\"}\n");
 }
+// B54: fake daemon as a real AF_UNIX listener at socketPath() — used only by
+// the reconnect tests, which need connectSocket() to actually connect.
+static int make_listener(const QString &path)
+{
+    ::unlink(path.toLocal8Bit().constData());
+    QDir().mkpath(path.left(path.lastIndexOf('/')));
+    int lsock = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    struct sockaddr_un a{};
+    a.sun_family = AF_UNIX;
+    strncpy(a.sun_path, path.toLocal8Bit().constData(), sizeof(a.sun_path) - 1);
+    if (::bind(lsock, (struct sockaddr*)&a, sizeof(a)) != 0) qFatal("bind");
+    if (::listen(lsock, 1) != 0) qFatal("listen");
+    return lsock;
+}
+static const QString kTestRuntime = "/tmp/qt6-test-runtime";
+static const QString kTestSock    = kTestRuntime + "/hukiime.sock";
 
 class HukiimeQtUnit : public QObject
 {
@@ -175,6 +194,128 @@ private slots:
         ::close(peer); // daemon died mid-batch
         QVERIFY(ctx.readOneBatch(nullptr).isEmpty());
         QVERIFY(!ctx.m_connected);
+    }
+
+    // ── B54: connection lifecycle must never carry stale batch bytes ─────
+    // The persistent "one key late" in long-running apps (Dolphin): a partial
+    // batch or a lost reply shifts the request/reply pairing by one FOREVER —
+    // every key shows the previous key's state. It survived daemon restarts
+    // because m_batch_carry outlives the socket: the old code never cleared
+    // it on (re)connect, never retried EINTR, and left the connection OPEN
+    // after the SO_RCVTIMEO failsafe.
+
+    void carryClearedOnNewConnection()
+    {
+        const QByteArray saved = qgetenv("XDG_RUNTIME_DIR");
+        qputenv("XDG_RUNTIME_DIR", kTestRuntime.toUtf8());
+        int lsock = make_listener(kTestSock);
+
+        HukiimeInputContext ctx;
+        ctx.m_sockfd = -1;
+        ctx.m_connected = false;
+        // A whole reply batch from the DEAD connection still sitting in carry.
+        ctx.m_batch_carry =
+            "{\"type\":\"reply\"}\n{\"type\":\"preedit\",\"text\":\"STALE\"}\n{\"type\":\"none\"}\n";
+        QVERIFY(ctx.connectSocket());
+        QVERIFY(ctx.m_batch_carry.isEmpty()); // B54: new socket = clean buffer
+        int peer = ::accept(lsock, nullptr, nullptr);
+        QVERIFY(peer >= 0);
+        ::close(peer);
+        ::close(lsock);
+        ::unlink(kTestSock.toLocal8Bit().constData());
+        qputenv("XDG_RUNTIME_DIR", saved);
+    }
+
+    void noStalePairingAfterReconnect()
+    {
+        // End-to-end pin of the user-visible symptom: after a reconnect the
+        // first key must get the NEW daemon's reply, never the stale batch.
+        const QByteArray saved = qgetenv("XDG_RUNTIME_DIR");
+        qputenv("XDG_RUNTIME_DIR", kTestRuntime.toUtf8());
+        int lsock = make_listener(kTestSock);
+
+        HukiimeInputContext ctx;
+        ctx.m_sockfd = -1;
+        ctx.m_connected = false;
+        ctx.m_batch_carry =
+            "{\"type\":\"reply\"}\n{\"type\":\"preedit\",\"text\":\"STALE\"}\n{\"type\":\"none\"}\n";
+
+        std::thread daemon_thread([&] {
+            int p = ::accept(lsock, nullptr, nullptr);
+            if (p < 0) return;
+            peer_read_line(p); // the key_event request
+            feed(p, "{\"type\":\"reply\"}\n"
+                    "{\"type\":\"preedit\",\"text\":\"NEW\"}\n"
+                    "{\"type\":\"none\"}\n");
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            ::close(p);
+        });
+
+        const QString resp =
+            ctx.sendMessage("{\"type\":\"key_event\",\"key\":\"\\u0073\"}");
+        daemon_thread.join();
+        ::close(lsock);
+        ::unlink(kTestSock.toLocal8Bit().constData());
+        qputenv("XDG_RUNTIME_DIR", saved);
+
+        QVERIFY(resp.contains("NEW"));
+        QVERIFY(!resp.contains("STALE")); // no off-by-one from stale carry
+    }
+
+    void readErrorMarksConnectionDead()
+    {
+        HukiimeInputContext ctx;
+        int peer = link_to(ctx);
+        // Half a batch in carry + peer shut down: read fails (EOF).
+        ctx.m_batch_carry = "{\"type\":\"mode_cha";
+        ::shutdown(peer, SHUT_WR); // stream toward ctx ends: read gets EOF
+        QVERIFY(ctx.readOneBatch(nullptr).isEmpty());
+        // B54: the old code kept m_connected TRUE after a failsafe read error
+        // — a later reply then became the NEXT key's reply (permanent
+        // one-key lag). Any read failure must mark the connection dead.
+        QVERIFY(!ctx.m_connected);
+        QVERIFY(ctx.m_batch_carry.isEmpty());
+        ::close(peer);
+    }
+
+    void eintrRetriesRead()
+    {
+        HukiimeInputContext ctx;
+        int peer = link_to(ctx);
+        struct sigaction old_sa{}, sa{};
+        sa.sa_handler = [](int) {};
+        sa.sa_flags = 0; // no SA_RESTART: read() must return EINTR
+        sigaction(SIGUSR2, &sa, &old_sa);
+        std::thread delayed([peer] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(120));
+            ::kill(::getpid(), SIGUSR2); // interrupt the blocking read
+            std::this_thread::sleep_for(std::chrono::milliseconds(80));
+            feed(peer, "{\"type\":\"reply\"}\n{\"type\":\"none\"}\n");
+        });
+        bool is_reply = false;
+        const QString batch = ctx.readOneBatch(&is_reply);
+        delayed.join();
+        sigaction(SIGUSR2, &old_sa, nullptr);
+        // B54: EINTR is not an error — the partial batch stays intact and the
+        // read is retried instead of dropping bytes and desyncing the stream.
+        QVERIFY(is_reply);
+        QVERIFY(ctx.m_connected);
+        QVERIFY(batch.contains("\"type\":\"none\""));
+        ::close(peer);
+    }
+
+    void guardExhaustionForcesReconnect()
+    {
+        HukiimeInputContext ctx;
+        int peer = link_to(ctx);
+        for (int i = 0; i < 9; i++) // more than the 8-batch push guard
+            feed(peer, "{\"type\":\"mode_changed\",\"chinese\":false}\n{\"type\":\"none\"}\n");
+        ctx.sendMessage("{\"type\":\"key_event\",\"key\":\"\\u0068\"}");
+        // B54: never saw our reply — it may still sit on the socket, so the
+        // connection is untrustworthy: force a fresh one on the next request.
+        QVERIFY(!ctx.m_connected);
+        QVERIFY(ctx.m_batch_carry.isEmpty());
+        ::close(peer);
     }
 
     // ── sendMessage push-then-reply loop ──────────────────────────────────

@@ -1,9 +1,10 @@
 # Development Status Tracker
 
-Last updated: 2026-12-04 (B53 fixed: the Qt6 candidate window stole keyboard focus and
-reset the composing buffer on every keystroke — the Dec 2 regression that ate characters
-in Chinese mode. Reproduced end-to-end with a live Qt app + wire-log; fix verified live;
-2 new Qt6 unit tests, suite now 25. See AGENTS.md 8.37)
+Last updated: 2026-12-15 (B54 fixed: the Qt6 module's request/reply pairing desynced
+forever after a dead or interrupted read — the "one key late" symptom in Dolphin that
+survived a daemon restart. Connection hygiene: any read failure or unreplied request
+now marks the socket dead and drops the carry buffer; 5 new unit tests, suite now 30.
+See AGENTS.md 8.38)
 
 This file tracks **progress** only. The status marks are:
 
@@ -79,6 +80,7 @@ numbers are the same in both files.
 | B51 | Qt6 module: `readOneBatch` discarded every byte a single `read()` delivered AFTER the `none` sentinel line. When the daemon coalesced a push + the reply into one chunk, the reply was applied as a push and `sendMessage` waited forever for a reply that had already arrived (hang). B46 coalescing class on the Qt side. | [x] | Fix: carry the tail bytes in `m_batch_carry` for the next `readOneBatch`; the sentinel is judged line-complete (`none` + `\n`). Pinned by `readReplyBatch` + `sendPushThenReply`. See AGENTS.md 8.35. |
 | B52 | Kotlin adapter: the `RustEngine.selkeys()` JNI-null fallback string `'[]\-\"{}_ ` ends with a **space**; with `spaceIsIndex0=false` a space press resolves as a literal selkey at index 9 and would select a candidate. | [x] | Characterized, not changed: no real table reaches it (B19 strips whitespace from `%selkey`; the daemon `abs_index` behaves identically). Pinned by `fallbackStringTrailingSpaceIsLiteralSelkey` + the macOS-side note. Found by the new Kotlin suite (25 JVM tests). See AGENTS.md 8.36. |
 | B53 | Qt6 module: after the 2026-12-02 update, Chinese input was reset on **every keystroke** — preedit appeared then cleared, candidates died, Space committed a raw space, and each key's buffer restarted. | [x] | The candidate window is a `Qt::Popup`: it takes an X keyboard grab + activation, so Qt dropped the IM focus object (`setFocusObject(nullptr)` → `deactivate` → the daemon wiped the composition) and restored it (`activate`). B45 added `hideCandidates()` to the `preedit` branch, so every keystroke re-created that hide→show cycle → focus churn per key. Fix: the window is now `Qt::ToolTip` + `WA_ShowWithoutActivating` + `NoFocus` (fcitx5-qt convention — never steals focus), and a batch that has `show_candidates` skips the preedit hide (no pointless cycle). Reproduced and verified live (Qt probe app + socat wire log); pinned by `candidateWindowB53NoFocusSteal` + `preeditBatchNoHideShowCycle`; Qt6 suite 25/25. See AGENTS.md 8.37. |
+| B54 | Qt6 module: the "one key late" symptom returned in Dolphin — every key showed the **previous** key's preedit/candidates, and it survived a daemon restart. | [x] | The client kept a dead or interrupted connection: `readOneBatch` returned `{}` on EOF/`SO_RCVTIMEO` without clearing `m_connected` (the late reply became the NEXT request's reply — permanent one-slot shift), the B51 `m_batch_carry` survived read failures and reconnects, and `EINTR` lost partial batches. Fix (connection hygiene): `connectSocket` clears the carry; `readOneBatch` retries `EINTR` and marks the socket dead + drops the carry on any read failure; `sendMessage`'s `got_reply` flag marks the socket dead when the reply was never seen. Pinned by 5 new tests (all fail pre-fix, verified by stash); Qt6 suite 30/30. See AGENTS.md 8.38. |
 
 ### Low priority
 
@@ -108,6 +110,30 @@ numbers are the same in both files.
 ## 3. Work Log
 
 Newest first. Each entry states what the code does now.
+
+### 2026-12-15 — B54: the Qt6 request/reply pairing desynced forever after a dead or interrupted read
+
+- [x] **Symptom** (user report): the "one key late" fault returned in Dolphin — every
+      key showed the previous key's preedit and candidates; it survived a daemon
+      restart. B53 was verified closed (current plugin deployed, wire relay showed
+      correct per-key replies on a clean connection).
+- [x] **Cause**: the Qt6 client kept a dead or interrupted connection alive.
+      `readOneBatch` returned `{}` on EOF or the 5 s `SO_RCVTIMEO` failsafe WITHOUT
+      clearing `m_connected` — the late reply then became the NEXT request's reply,
+      shifting every later answer by one slot. The B51 `m_batch_carry` tail buffer
+      survived read failures and reconnects, and a signal-interrupted `read()`
+      (`EINTR`) lost the partial batch. `ss -xp` on the live Dolphin showed the
+      plugin socket with no daemon-side peer — the dead-connection state in the wild.
+- [x] **Fix** (connection hygiene in `hukiime_input_context.cpp`): `connectSocket()`
+      clears `m_batch_carry`; `readOneBatch` retries `EINTR` and, on EOF or any other
+      read failure, marks `m_connected = false` and drops the carry; `sendMessage`
+      gained a `got_reply` flag — no reply seen (timeout, EOF, or the 8-push guard
+      exhausted) marks the socket dead so the next request reconnects clean.
+- [x] **Test**: 5 new Qt6 unit tests (`carryClearedOnNewConnection`,
+      `noStalePairingAfterReconnect` with a real AF_UNIX listener,
+      `readErrorMarksConnectionDead`, `eintrRetriesRead`,
+      `guardExhaustionForcesReconnect`); all 5 fail on the pre-fix code (verified by
+      `git stash`) and pass after. Qt6 suite 30/30. See AGENTS.md 8.38.
 
 ### 2026-12-04 — B53: the Qt6 candidate window stole focus and wiped every composition
 

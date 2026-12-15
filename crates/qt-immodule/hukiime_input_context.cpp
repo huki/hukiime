@@ -70,6 +70,13 @@ bool HukiimeInputContext::connectSocket()
         return false;
     }
 
+    // B54: a new socket must start with an empty carry buffer. Bytes left in
+    // m_batch_carry belong to the OLD connection; keeping them makes the next
+    // readOneBatch return that stale batch as the reply to the new request,
+    // and every later request/reply pair shifts by one forever (the persistent
+    // one-key lag that survived a daemon restart).
+    m_batch_carry.clear();
+
     /* Long failsafe only — normal termination is via None sentinel from server. */
     struct timeval tv{};
     tv.tv_sec = 5;
@@ -82,7 +89,9 @@ bool HukiimeInputContext::connectSocket()
 // Read exactly one complete batch: every line up to and including the
 // `{"type":"none"}` sentinel the server appends after each response batch.
 // Returns the batch text (sentinel included), or an empty string on
-// EOF / read error. If `is_reply` is supplied it is set to whether the
+// EOF / read error — B54: any such failure also marks the connection dead
+// (and drops m_batch_carry) so a late or partial reply can never desync the
+// request/reply pairing. If `is_reply` is supplied it is set to whether the
 // FIRST line of the batch was the `{"type":"reply"}` marker (i.e. this batch
 // is a reply to our request) — as opposed to a server-initiated push batch,
 // which has a payload first line.
@@ -124,12 +133,21 @@ QString HukiimeInputContext::readOneBatch(bool *is_reply)
         ssize_t n = ::read(m_sockfd, buf, sizeof(buf) - 1);
         if (n > 0) {
             result += QString::fromUtf8(buf, n);
-        } else if (n == 0) {
-            m_connected = false;
-            return {};
-        } else {
-            return {}; // failsafe timeout
+            continue;
         }
+        if (n < 0 && errno == EINTR)
+            continue; // B54: interrupted by a signal — the partial batch is
+                      // still intact, retry the read instead of losing bytes.
+        // B54: EOF or any other read failure (including the SO_RCVTIMEO 5 s
+        // failsafe). The partial `result` is untrustworthy, and after a
+        // timeout the daemon may still deliver the late reply afterwards —
+        // the next request would then read the PREVIOUS reply as its own,
+        // permanently shifting every answer by one key. Treat the connection
+        // as dead so the next sendMessage starts a fresh socket, and drop the
+        // carry buffer with it.
+        m_connected = false;
+        m_batch_carry.clear();
+        return {};
     }
     return result.trimmed();
 }
@@ -143,6 +161,7 @@ QString HukiimeInputContext::sendMessage(const QString &json)
     // SIGPIPE and kill the host Qt application (B40 parity, daemon restart).
     if (::send(m_sockfd, msg.constData(), msg.size(), MSG_NOSIGNAL) < 0) {
         m_connected = false;
+        m_batch_carry.clear(); // B54: dead socket — its carry bytes are gone too
         return {};
     }
 
@@ -156,15 +175,26 @@ QString HukiimeInputContext::sendMessage(const QString &json)
     // The read blocks (SO_RCVTIMEO failsafe) until the daemon sends our reply,
     // so this always terminates at our own reply or on timeout/EOF.
     QString result;
+    bool got_reply = false;
     for (int guard = 0; guard < 8; ++guard) {
         bool is_reply = false;
         const QString batch = readOneBatch(&is_reply);
         if (batch.isEmpty())
-            break; // EOF / read error: return what we have so far
+            break; // EOF / read error: readOneBatch already marked the socket dead
         if (!result.isEmpty()) result += "\n";
         result += batch;
-        if (is_reply)
+        if (is_reply) {
+            got_reply = true;
             break; // this was our reply — done
+        }
+    }
+    if (!got_reply) {
+        // B54: we never saw our reply (timeout/EOF above, or the 8-push guard
+        // ran out). The socket may still hold it — leave it for the next
+        // reader and its owner would be off by one forever. Mark the socket
+        // dead: the next sendMessage reconnects and re-syncs cleanly.
+        m_connected = false;
+        m_batch_carry.clear();
     }
     return result.trimmed();
 }

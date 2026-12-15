@@ -1510,6 +1510,52 @@ reachable with no daemon and no display. Found and fixed five real bugs.
 
 ---
 
+### 8.38 2026-12-15 — B54: the Qt6 request/reply pairing desynced forever after a dead or interrupted read
+
+- **Problem:** the "one key late" symptom came back in Dolphin (Qt Wayland,
+  `QT_IM_MODULE=hukiime`): every key showed the **previous** key's preedit and
+  candidates. Example: Shift tap, then `s` showed nothing, `e` showed `s`'s
+  candidates, `8` showed `e`'s. B53 (focus steal) was verified closed and the
+  deployed plugin was the current build, so this was a different fault.
+- **Evidence:** with a live wire relay + probe the clean-connection path was
+  correct per key (preedit 革 → 革一, commit 黃 immediately). On the user's
+  running Dolphin, `ss -xp` showed the plugin's socket fd with **no daemon-side
+  peer** — the daemon had restarted and the plugin kept the dead connection.
+- **Cause:** the Qt6 client treated a failed read as a harmless miss and kept
+  the connection alive. Three paths kept or created stale bytes:
+  (a) `readOneBatch` returned `{}` on EOF or the 5 s `SO_RCVTIMEO` failsafe
+  **without** clearing `m_connected`; a reply that arrived late stayed in the
+  socket and became the **next** request's reply — every later answer shifted
+  by one slot forever. (b) The same read failure did not clear `m_batch_carry`
+  (the B51 tail buffer), so stale tail bytes jumped the connection boundary.
+  (c) `read()` interrupted by a signal (`EINTR`) returned mid-batch and lost
+  the partial batch. The old code also never re-cleared carry in
+  `connectSocket()`, so a reconnect started with the dead connection's bytes.
+- **Fix (`hukiime_input_context.cpp`, connection hygiene):**
+  (1) `connectSocket()` clears `m_batch_carry` — a new socket never starts with
+  old bytes. (2) `readOneBatch`: retry on `EINTR`; on EOF or any other read
+  failure mark `m_connected = false` and drop the carry, so the next
+  `sendMessage` starts a fresh socket. (3) `sendMessage`: a `got_reply` flag —
+  if the loop ended without ever seeing a `reply`-led batch (timeout, EOF, or
+  the 8-push guard ran out), mark the socket dead and drop the carry. A reply
+  we never consumed can never become another request's reply.
+- **Test:** 5 new Qt6 unit tests — `carryClearedOnNewConnection`,
+  `noStalePairingAfterReconnect` (real AF_UNIX listener at the resolved socket
+  path; a new connection must not pair with the old connection's reply),
+  `readErrorMarksConnectionDead`, `eintrRetriesRead` (SIGUSR2 sigaction with
+  no `SA_RESTART`), `guardExhaustionForcesReconnect`. All 5 fail on the pre-fix
+  code (verified with `git stash`) and pass after; the Qt6 suite is now 30/30.
+- **Deploy:** `cmake --build build` + `sudo install -m 755
+  build/libhukiime-qt-immodule.so
+  /usr/lib/x86_64-linux-gnu/qt6/plugins/platforminputcontexts/` + restart Qt
+  apps. After install, a daemon restart heals itself: the next key reconnects
+  and pairing stays exact.
+- **Files:** `crates/qt-immodule/hukiime_input_context.cpp` (connectSocket,
+  readOneBatch, sendMessage); `crates/qt-immodule/test_qt_unit.cpp` (5 new
+  tests, `make_listener` helper).
+
+---
+
 ## 9. Fixed Bugs B1–B23 (all closed)
 
 The B numbers are the same in this file and in `docs/STATUS.md`. All items below are `[x]`.
