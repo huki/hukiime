@@ -106,9 +106,12 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("hukiime-win-engine-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let cin = dir.join("t.cin");
+        // Fixture uses the real .cin directive form: value on the SAME line
+        // as the %directive (like dayi3.cin); a bare %directive with the
+        // value on the next line is not what cin-parser expects.
         std::fs::write(
             &cin,
-            "%ename\nTest\n%cname\n測試\n%selkey\n'[]-\n%space_style\n1\n%keyname\na 人\n%chardef begin\naa\tX\n%chardef end\n",
+            "%ename Test\n%cname 測試\n%selkey '[]-\n%space_style 1\n%keyname begin\na 人\n%keyname end\n%chardef begin\naa\tX\n%chardef end\n",
         )
         .unwrap();
         let mut bundle = EngineBundle::from_entry(cin.clone(), None).unwrap();
@@ -125,12 +128,18 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("hukiime-win-engine-chg-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let cin = dir.join("t.cin");
-        std::fs::write(&cin, "%ename\nT\n%keyname\na 人\n%chardef begin\naa\tX\n%chardef end\n")
-            .unwrap();
+        std::fs::write(
+            &cin,
+            "%ename T\n%keyname begin\na 人\n%keyname end\n%chardef begin\naa\tX\n%chardef end\n",
+        )
+        .unwrap();
         let bundle = EngineBundle::from_entry(cin.clone(), None).unwrap();
         assert!(!bundle.changed());
-        std::fs::write(&cin, "%ename\nT\n%keyname\na 人\nb 地\n%chardef begin\naa\tX\nbb\tY\n%chardef end\n")
-            .unwrap();
+        std::fs::write(
+            &cin,
+            "%ename T\n%keyname begin\na 人\nb 地\n%keyname end\n%chardef begin\naa\tX\nbb\tY\n%chardef end\n",
+        )
+        .unwrap();
         // mtime granularity can hide a same-second rewrite, so force the
         // timestamp forward.
         filetime_set_future(&cin);
@@ -156,7 +165,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("hukiime-win-engine-bad-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let cin = dir.join("bad.cin");
-        std::fs::write(&cin, "%ename\nT\n%chardef begin\nbrokenline\n%chardef end\n").unwrap();
+        std::fs::write(&cin, "%ename T\n%chardef begin\nbrokenline\n%chardef end\n").unwrap();
         let r = EngineBundle::from_entry(cin, None);
         // Either a parse error or a table with no usable entries; must not panic.
         if let Ok(mut b) = r {
