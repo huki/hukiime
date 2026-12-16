@@ -23,10 +23,23 @@ jobs:
 
       # Dual architecture is mandatory: 64-bit apps load the x64 DLL,
       # 32-bit apps (older Office, some games) load the i686 one.
+      # crt-static embeds the MSVC runtime: the DLL loads on machines
+      # without the VC redist (regsvr32 smoke test verifies this).
       - name: Build (release, both targets)
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
         run: |
           cargo build -p win-tsf --target x86_64-pc-windows-msvc --release
           cargo build -p win-tsf --target i686-pc-windows-msvc --release
+
+      - name: Upload DLLs
+        uses: actions/upload-artifact@v4
+        with:
+          name: win_tsf-dlls
+          path: |
+            target/x86_64-pc-windows-msvc/release/win_tsf.dll
+            target/i686-pc-windows-msvc/release/win_tsf.dll
+          if-no-files-found: error
 
       # The engine crates must be green on Windows too (bypass design runs
       # ime-core inside the DLL). win-tsf's own unit tests also compile and
