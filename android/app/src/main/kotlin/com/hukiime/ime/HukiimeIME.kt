@@ -3,6 +3,7 @@ package com.hukiime.ime
 import android.content.res.Configuration
 import android.inputmethodservice.InputMethodService
 import android.os.SystemClock
+import android.util.Log
 import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import android.view.View
@@ -19,6 +20,12 @@ class HukiimeIME : InputMethodService() {
     private var imeName: String = ""
     private var preeditText: String = ""
     private var shiftAlone = false
+    // Hot reload tracking: record the loaded table files and their source mtime;
+    // on focus, use the mtime fast-check to decide whether to re-read the file
+    private var loadedCin = ""
+    private var loadedToml = ""
+    private var loadedCinMtime = 0L
+    private var loadedTomlMtime = 0L
     private val shiftedSymbols = setOf(
         '!', '@', '#', '$', '%', '^', '&', '*', '(', ')',
         '_', '+', '~', '{', '}', '|', ':', '"', '<', '>', '?'
@@ -31,30 +38,50 @@ class HukiimeIME : InputMethodService() {
 
     private fun tryLoadEngine() {
         val cinFile = File(filesDir, "input.cin")
+        if (!cinFile.exists()) {
+            // Auto-import from the app's external files dir.
+            // On Android TV (no file picker) adb-push the files here:
+            //   /sdcard/Android/data/com.hukiime.ime/files/input.cin
+            // This per-app dir needs no storage permission on any API level,
+            // so it keeps working where the legacy /sdcard auto-import died (API 33+).
+            val extDir = getExternalFilesDir(null)
+            if (extDir != null) {
+                val extCin = File(extDir, "input.cin")
+                if (extCin.exists()) {
+                    extCin.copyTo(cinFile, overwrite = true)
+                    val extToml = File(extDir, "input.toml")
+                    if (extToml.exists()) extToml.copyTo(File(filesDir, "input.toml"), overwrite = true)
+                }
+            }
+        }
         if (!cinFile.exists()) return
         val cin = cinFile.readText()
         val tomlFile = File(filesDir, "input.toml")
         val toml = if (tomlFile.exists()) tomlFile.readText() else DEFAULT_TOML
-        engine = RustEngine(cin, toml)
-        keyLabels = buildKeyLabels(engine!!)
+        val eng = rustEngineOrNull(cin, toml)
+        if (eng == null) return
+        engine = eng
+        loadedCin = cin
+        loadedToml = toml
+        loadedCinMtime = cinFile.lastModified()
+        loadedTomlMtime = tomlFile.lastModified()
+        chineseMode = eng.defaultChinese()
+        keyLabels = buildKeyLabels(eng)
         imeName = extractCinName(cin)
         keyboardView?.setImeName(imeName)
     }
 
-    private fun extractCinName(cin: String): String {
-        var cname = ""
-        var ename = ""
-        for (line in cin.lineSequence()) {
-            val t = line.trim()
-            when {
-                t.startsWith("%tcname ") -> return t.substringAfter(" ").trim()
-                t.startsWith("%cname ") && cname.isEmpty() -> cname = t.substringAfter(" ").trim()
-                t.startsWith("%ename ") && ename.isEmpty() -> ename = t.substringAfter(" ").trim()
-                t == "%chardef begin" -> break
-            }
+    /** Create the native engine; any error (.so not loaded, parse failure, ...) returns null (no crash). */
+    private fun rustEngineOrNull(cin: String, toml: String): RustEngine? =
+        try {
+            RustEngine(cin, toml)
+        } catch (t: Throwable) {
+            Log.w(TAG, "failed to init RustEngine", t)
+            null
         }
-        return cname.ifEmpty { ename }
-    }
+
+    // extractCinName / resolveSelkey / counterRotateNavKey(rotation, keyCode) are
+    // pure helpers; they live in the companion object below (internal: unit-test seam).
 
     private fun buildKeyLabels(eng: RustEngine): Map<Char, String> {
         val labels = mutableMapOf<Char, String>()
@@ -104,9 +131,39 @@ class HukiimeIME : InputMethodService() {
     override fun onStartInput(info: EditorInfo?, restarting: Boolean) {
         super.onStartInput(info, restarting)
         if (engine == null) tryLoadEngine()
+        tryDetectReload()
         engine?.reset()
         preeditText = ""
         keyboardView?.setEngineReady(engine != null)
+    }
+
+    /** Hot reload (on every focus gain): .cin/.toml updated externally takes effect without an IME restart.
+     *  mtime fast check (skip if unchanged, no file read); on rebuild failure (parse error) keep the old
+     *  engine and old table. */
+    private fun tryDetectReload() {
+        val cinFile = File(filesDir, "input.cin")
+        if (!cinFile.exists()) return
+        if (cinFile.lastModified() == loadedCinMtime &&
+            File(filesDir, "input.toml").lastModified() == loadedTomlMtime) return
+        val cin = cinFile.readText()
+        val tomlFile = File(filesDir, "input.toml")
+        val toml = if (tomlFile.exists()) tomlFile.readText() else DEFAULT_TOML
+        if (cin == loadedCin && toml == loadedToml) return
+        val eng = engine ?: return
+        if (eng.rebuild(cin, toml)) {
+            loadedCin = cin
+            loadedToml = toml
+            loadedCinMtime = cinFile.lastModified()
+            loadedTomlMtime = tomlFile.lastModified()
+            chineseMode = eng.defaultChinese()
+            keyLabels = buildKeyLabels(eng)
+            imeName = extractCinName(cin)
+            keyboardView?.setImeName(imeName)
+            keyboardView?.setKeyLabels(keyLabels)
+            keyboardView?.updateChineseMode(chineseMode)
+        } else {
+            Log.e(TAG, "hot reload failed (parse error); keeping previous table")
+        }
     }
 
     private fun launchSetup() {
@@ -185,11 +242,13 @@ class HukiimeIME : InputMethodService() {
             return
         }
 
-        // If candidates are showing, check if key is a selkey and commit page-aware
+        // B26/B27: a key that extends the buffer into a valid entry must go
+        // to the engine (extension wins over selection, parity with daemon);
+        // otherwise, with candidates showing, treat selkey as a page-aware pick.
         val allCandidates = eng.candidates()
-        if (allCandidates.isNotEmpty()) {
+        if (allCandidates.isNotEmpty() && !eng.canExtend(key)) {
             val page = keyboardView?.candidatePage() ?: 0
-            val absIdx = resolveSelkey(eng, key, page)
+            val absIdx = resolveSelkey(eng.selkeys(), eng.spaceIsIndex0(), key, page)
             if (absIdx != null) {
                 handleCandidateSelect(absIdx)
                 return
@@ -205,19 +264,6 @@ class HukiimeIME : InputMethodService() {
         val output = eng.processKey(key)
         handleOutput(output)
         updateCandidates(eng.candidates())
-    }
-
-    private fun resolveSelkey(eng: RustEngine, key: Char, page: Int): Int? {
-        val selkeys = eng.selkeys()
-        val relIdx = if (eng.spaceIsIndex0()) {
-            when (key) {
-                ' ' -> 0
-                else -> selkeys.indexOf(key).takeIf { it >= 0 }?.plus(1)
-            }
-        } else {
-            selkeys.indexOf(key).takeIf { it >= 0 }
-        }
-        return relIdx?.let { page * 10 + it }
     }
 
     private fun handleOutput(output: EngineOutput) {
@@ -260,27 +306,10 @@ class HukiimeIME : InputMethodService() {
     }
 
     @Suppress("DEPRECATION")
-    private fun counterRotateNavKey(keyCode: Int): Int {
-        val rotation = (getSystemService(WINDOW_SERVICE) as android.view.WindowManager)
-            .defaultDisplay.rotation
-        return when (rotation) {
-            android.view.Surface.ROTATION_90 -> when (keyCode) {
-                KeyEvent.KEYCODE_DPAD_LEFT  -> KeyEvent.KEYCODE_DPAD_UP
-                KeyEvent.KEYCODE_DPAD_RIGHT -> KeyEvent.KEYCODE_DPAD_DOWN
-                KeyEvent.KEYCODE_DPAD_UP    -> KeyEvent.KEYCODE_DPAD_RIGHT
-                KeyEvent.KEYCODE_DPAD_DOWN  -> KeyEvent.KEYCODE_DPAD_LEFT
-                else -> keyCode
-            }
-            android.view.Surface.ROTATION_270 -> when (keyCode) {
-                KeyEvent.KEYCODE_DPAD_LEFT  -> KeyEvent.KEYCODE_DPAD_DOWN
-                KeyEvent.KEYCODE_DPAD_RIGHT -> KeyEvent.KEYCODE_DPAD_UP
-                KeyEvent.KEYCODE_DPAD_UP    -> KeyEvent.KEYCODE_DPAD_LEFT
-                KeyEvent.KEYCODE_DPAD_DOWN  -> KeyEvent.KEYCODE_DPAD_RIGHT
-                else -> keyCode
-            }
-            else -> keyCode
-        }
-    }
+    private fun counterRotateNavKey(keyCode: Int): Int = counterRotateNavKey(
+        (getSystemService(WINDOW_SERVICE) as android.view.WindowManager).defaultDisplay.rotation,
+        keyCode,
+    )
 
     private fun hasHardwareKeyboard(): Boolean {
         val cfg = resources.configuration
@@ -354,11 +383,68 @@ class HukiimeIME : InputMethodService() {
     }
 
     override fun onDestroy() {
-        engine?.destroy()
+        engine?.close()
         super.onDestroy()
     }
 
     companion object {
+        private const val TAG = "HukiimeIME"
+
+        /** IME name from the .cin header: %tcname wins, else first %cname, else %ename;
+         *  the header scan stops at %chardef begin. (internal: unit-test seam) */
+        internal fun extractCinName(cin: String): String {
+            var cname = ""
+            var ename = ""
+            for (line in cin.lineSequence()) {
+                val t = line.trim()
+                when {
+                    t.startsWith("%tcname ") -> return t.substringAfter(" ").trim()
+                    t.startsWith("%cname ") && cname.isEmpty() -> cname = t.substringAfter(" ").trim()
+                    t.startsWith("%ename ") && ename.isEmpty() -> ename = t.substringAfter(" ").trim()
+                    t == "%chardef begin" -> break
+                }
+            }
+            return cname.ifEmpty { ename }
+        }
+
+        /** Page-aware selkey -> absolute candidate index.
+         *  Mirror of sidecar::abs_index (Kotlin cannot share the Rust helper); B11/B26/B27.
+         *  (internal: unit-test seam) */
+        internal fun resolveSelkey(selkeys: String, spaceIsIndex0: Boolean, key: Char, page: Int): Int? {
+            val relIdx = if (spaceIsIndex0) {
+                when (key) {
+                    ' ' -> 0
+                    else -> selkeys.indexOf(key).takeIf { it >= 0 }?.plus(1)
+                }
+            } else {
+                selkeys.indexOf(key).takeIf { it >= 0 }
+            }
+            return relIdx?.let { page * 10 + it }
+        }
+
+        /** DPAD counter-rotation in landscape (see 8.3): Android applies its own
+         *  rotation, so ROTATION_90/270 mappings are the inverse of what you expect.
+         *  (internal: unit-test seam) */
+        internal fun counterRotateNavKey(rotation: Int, keyCode: Int): Int {
+            return when (rotation) {
+                android.view.Surface.ROTATION_90 -> when (keyCode) {
+                    KeyEvent.KEYCODE_DPAD_LEFT  -> KeyEvent.KEYCODE_DPAD_UP
+                    KeyEvent.KEYCODE_DPAD_RIGHT -> KeyEvent.KEYCODE_DPAD_DOWN
+                    KeyEvent.KEYCODE_DPAD_UP    -> KeyEvent.KEYCODE_DPAD_RIGHT
+                    KeyEvent.KEYCODE_DPAD_DOWN  -> KeyEvent.KEYCODE_DPAD_LEFT
+                    else -> keyCode
+                }
+                android.view.Surface.ROTATION_270 -> when (keyCode) {
+                    KeyEvent.KEYCODE_DPAD_LEFT  -> KeyEvent.KEYCODE_DPAD_DOWN
+                    KeyEvent.KEYCODE_DPAD_RIGHT -> KeyEvent.KEYCODE_DPAD_UP
+                    KeyEvent.KEYCODE_DPAD_UP    -> KeyEvent.KEYCODE_DPAD_LEFT
+                    KeyEvent.KEYCODE_DPAD_DOWN  -> KeyEvent.KEYCODE_DPAD_RIGHT
+                    else -> keyCode
+                }
+                else -> keyCode
+            }
+        }
+
         private val NAV_KEYCODES = setOf(
             KeyEvent.KEYCODE_DPAD_LEFT,  KeyEvent.KEYCODE_DPAD_RIGHT,
             KeyEvent.KEYCODE_DPAD_UP,    KeyEvent.KEYCODE_DPAD_DOWN,
@@ -382,7 +468,7 @@ auto_full_up = true
 [switching]
 style = "standalone"
 toggle_key = "shift"
-default_chinese = false
+default_chinese = true
 """
     }
 }

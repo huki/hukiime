@@ -6,3 +6,6 @@ edition = "2021"
 [dependencies]
 cin-parser = { path = "../cin-parser" }
 sidecar = { path = "../sidecar" }
+
+[dev-dependencies]
+proptest = "1"

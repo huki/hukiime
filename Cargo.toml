@@ -8,6 +8,8 @@ members = [
     "crates/hukiime-socket",
     "crates/hukiime-test",
     "crates/hukiime-android",
+    "crates/hukiime-tray",
+    "crates/hukiime-macos",
     "crates/win-tsf",
 ]
 resolver = "2"

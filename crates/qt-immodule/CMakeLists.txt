@@ -25,3 +25,24 @@ target_link_libraries(hukiime-qt-immodule
 install(TARGETS hukiime-qt-immodule
     LIBRARY DESTINATION ${QT6_INSTALL_PLUGINS}/platforminputcontexts
 )
+
+# ── unit tests ─────────────────────────────────────────────────────────────
+# The test TU includes the plugin source directly (single-TU access to statics
+# and private state), so this target does not recompile hukiime_input_context.c.
+# No display and no daemon: offscreen platform + socketpair fake daemon.
+find_package(Qt6 REQUIRED COMPONENTS Test)
+enable_testing()
+
+# Header listed so AUTOMOC generates moc_hukiime_input_context.cpp for this
+# target too (the class' Q_OBJECT metaobject; it is not compiled twice).
+add_executable(test_qt_unit test_qt_unit.cpp hukiime_input_context.h)
+target_link_libraries(test_qt_unit
+    Qt6::Test
+    Qt6::Core
+    Qt6::Gui
+    Qt6::Widgets
+    Qt6::GuiPrivate
+)
+
+add_test(NAME qt_unit COMMAND test_qt_unit)
+set_tests_properties(qt_unit PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")

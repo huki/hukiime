@@ -1,0 +1,9 @@
+# hukiime — XIM server adapter (X11 / XWayland / Wine apps only).
+# This is the X11 IM path; it complements the native GTK3/Qt6/Wayland
+# adapters, which are registered separately.
+
+# Route XIM-based clients (xterm, XWayland, Wine, ...) to the hukiime XIM server.
+XMODIFIERS=@im=hukiime-xim
+
+# Start the XIM server on behalf of the (already-running) hukiime daemon.
+IM_CONFIG_LAUNCH="/usr/share/im-config/data/25_hukiime-xim.x11_launch"

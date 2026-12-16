@@ -16,8 +16,17 @@ class CandidateBarView(context: Context, private val onSelectIndex: (Int) -> Uni
     private var currentPage = 0
     private val pageSize = 10
 
-    private val totalPages get() = (allCandidates.size + pageSize - 1) / pageSize
-    private val pageCandidates get() = allCandidates.drop(currentPage * pageSize).take(pageSize)
+    private val totalPages get() = pageCount(allCandidates.size, pageSize)
+    private val pageCandidates get() = pageSlice(allCandidates, currentPage, pageSize)
+
+    internal companion object {
+        /** Candidate paging math (PAGE_SIZE = 10, parity with the daemon): page count ceil. */
+        fun pageCount(size: Int, pageSize: Int) = (size + pageSize - 1) / pageSize
+
+        /** Candidates shown on `page` (drop/take keeps an out-of-range page empty). */
+        fun pageSlice(list: List<String>, page: Int, pageSize: Int) =
+            list.drop(page * pageSize).take(pageSize)
+    }
 
     // physical keyboard mode state
     private var physicalKeyboardMode = false

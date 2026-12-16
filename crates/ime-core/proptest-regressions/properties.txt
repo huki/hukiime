@@ -1,0 +1,10 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+# Note (2026-11-30): this seed found B44. B44 was reverted by user decision
+# the same day, and `mode_key_never_swallowed` no longer covers the Composing
+# state, so this case now passes by design (Composing + `=` → Reset).
+cc 3b5e20d5dfe76fabbb79eca8debd2e20c56f0fac29ddaf98102de660071c840c # shrinks to seq = ['\\', '.', '4', '/']

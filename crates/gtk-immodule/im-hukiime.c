@@ -4,14 +4,17 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <sys/poll.h>
 #include <unistd.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <fcntl.h>
 
-/* ── global candidate window ─────────────────────────── */
+/* ── global candidate window (vertical list) ─────────── */
 static GtkWidget *g_candidate_window = NULL;
-static GtkWidget *g_candidate_label  = NULL;
+static GtkWidget *g_candidate_list   = NULL;
+
+static void candidate_window_hide (void);
 
 static void
 candidate_window_ensure (void)
@@ -29,7 +32,7 @@ candidate_window_ensure (void)
     GtkCssProvider *css = gtk_css_provider_new ();
     gtk_css_provider_load_from_data (css,
         "window { background-color: rgba(0,0,0,0.85); border-radius: 4px; padding: 4px; }"
-        "label  { color: white; font-size: 16px; }",
+        "label  { color: white; font-size: 14px; }",
         -1, NULL);
     gtk_style_context_add_provider_for_screen (
         gdk_screen_get_default (),
@@ -37,16 +40,39 @@ candidate_window_ensure (void)
         GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
     g_object_unref (css);
 
-    g_candidate_label = gtk_label_new ("");
-    gtk_container_add (GTK_CONTAINER (g_candidate_window), g_candidate_label);
+    g_candidate_list = gtk_box_new (GTK_ORIENTATION_VERTICAL, 2);
+    gtk_container_add (GTK_CONTAINER (g_candidate_window), g_candidate_list);
 }
 
 static void
-candidate_window_show (const gchar *text, gint cursor_x, gint cursor_y, gint cursor_h)
+candidate_window_clear (void)
 {
-    candidate_window_ensure ();
-    gtk_label_set_text (GTK_LABEL (g_candidate_label), text);
-    gtk_widget_show_all (g_candidate_window);
+    if (g_candidate_list == NULL) return;
+    GList *children = gtk_container_get_children (GTK_CONTAINER (g_candidate_list));
+    for (GList *l = children; l; l = l->next)
+        gtk_widget_destroy (GTK_WIDGET (l->data));
+    g_list_free (children);
+}
+
+static void
+candidate_window_add_row (const char *selkey, const char *cand)
+{
+    if (g_candidate_list == NULL) return;
+    GtkWidget *row = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 8);
+    GtkWidget *key_label  = gtk_label_new (selkey && selkey[0] ? selkey : " ");
+    GtkWidget *cand_label = gtk_label_new (cand ? cand : "");
+    gtk_label_set_xalign (GTK_LABEL (key_label), 0.0);
+    gtk_label_set_xalign (GTK_LABEL (cand_label), 0.0);
+    gtk_box_pack_start (GTK_BOX (row), key_label,  FALSE, FALSE, 0);
+    gtk_box_pack_start (GTK_BOX (row), cand_label, FALSE, FALSE, 0);
+    gtk_box_pack_start (GTK_BOX (g_candidate_list), row, FALSE, FALSE, 0);
+}
+
+static void
+candidate_window_position (gint cursor_x, gint cursor_y, gint cursor_h)
+{
+    if (g_candidate_window == NULL || !gtk_widget_is_visible (g_candidate_window))
+        return;
 
     GtkRequisition req;
     gtk_widget_get_preferred_size (g_candidate_window, NULL, &req);
@@ -76,10 +102,105 @@ candidate_window_show (const gchar *text, gint cursor_x, gint cursor_y, gint cur
 }
 
 static void
+candidate_window_show (const char *const *candidates, int n,
+                       const char *selkeys, gboolean space_is_index0,
+                       gint cursor_x, gint cursor_y, gint cursor_h)
+{
+    if (n == 0)
+    {
+        candidate_window_hide ();
+        return;
+    }
+
+    candidate_window_ensure ();
+    candidate_window_clear ();
+
+    int slen = selkeys ? (int)strlen (selkeys) : 0;
+    for (int i = 0; i < n && i < 10; i++)
+    {
+        char sk_buf[8];
+        const char *sk = " ";
+        if (space_is_index0)
+        {
+            if (i == 0)
+                sk = "\xe2\x90\xa3";       /* space selects index 0 */
+            else if (i - 1 < slen)
+            {
+                sk_buf[0] = selkeys[i - 1];
+                sk_buf[1] = '\0';
+                sk = sk_buf;
+            }
+        }
+        else
+        {
+            if (i < slen)
+            {
+                sk_buf[0] = selkeys[i];
+                sk_buf[1] = '\0';
+                sk = sk_buf;
+            }
+        }
+        candidate_window_add_row (sk, candidates[i]);
+    }
+
+    gtk_widget_show_all (g_candidate_window);
+    candidate_window_position (cursor_x, cursor_y, cursor_h);
+}
+
+static void
 candidate_window_hide (void)
 {
     if (g_candidate_window != NULL)
         gtk_widget_hide (g_candidate_window);
+}
+
+/* Append JSON string content (up to closing quote) to text with \uXXXX unescaping.
+ * Advances *pp past the closing quote on success. */
+static void
+json_append_unescaped (GString *text, const gchar **pp)
+{
+    const gchar *p = *pp;
+    while (*p && *p != '"')
+    {
+        if (p[0] == '\\' && p[1] == 'u' && strlen(p) >= 6)
+        {
+            gunichar uc = 0;
+            for (int i = 2; i < 6; i++)
+            {
+                uc <<= 4;
+                char c = p[i];
+                if (c >= '0' && c <= '9')      uc += c - '0';
+                else if (c >= 'a' && c <= 'f') uc += c - 'a' + 10;
+                else if (c >= 'A' && c <= 'F') uc += c - 'A' + 10;
+            }
+            gchar utf8[7];
+            gint len = g_unichar_to_utf8 (uc, utf8);
+            if (len > 0)
+                g_string_append_len (text, utf8, len);
+            p += 6;
+        }
+        else if (p[0] == '\\' && p[1])
+        {
+            /* B49: decode the standard JSON string escapes. serde_json
+             * escapes '"' and '\' in every text value, so without this a
+             * preedit/commit containing a backslash or quote gained a stray
+             * backslash. Parity with the XIM adapter's json_extract_str. */
+            char c = p[1];
+            if      (c == 'n') g_string_append_c (text, '\n');
+            else if (c == 't') g_string_append_c (text, '\t');
+            else if (c == 'r') g_string_append_c (text, '\r');
+            else               g_string_append_c (text, c);
+            p += 2;
+        }
+        else
+        {
+            g_string_append_c (text, *p);
+            p++;
+        }
+    }
+    if (*p == '"')
+        p++;
+    *pp = p;
 }
 
 #define HUKIIME_TYPE_IM_CONTEXT (hukiime_im_context_get_type())
@@ -96,9 +217,12 @@ struct _HukiimeIMContext {
     gchar selkeys[32];
     gboolean space_is_index0;
     gboolean shift_pending;
+    gboolean chinese_mode;      /* local mirror of daemon's mode (synced via mode_changed) */
+    gboolean composing;         /* daemon has an active buffer / candidates (synced via preedit) */
     GdkWindow   *client_window;
     GdkRectangle cursor_area;      /* screen coordinates */
     gboolean has_cursor_area;
+    guint deactivate_timer;        /* debounce: pending focus_out timer id */
 };
 
 struct _HukiimeIMContextClass
@@ -180,6 +304,78 @@ static void disconnect_from_daemon(HukiimeIMContext *ctx)
     ctx->connected = FALSE;
 }
 
+/* Read server batches until we consume this request's **reply** batch.
+
+ * Protocol (post "reply marker" fix): the daemon marks the batch that is a
+ * reply to our request with a leading `{"type":"reply"}` line; any batch that
+ * is a server-initiated **push** (tray mode flip, hot reload) has no such
+ * marker. Both kinds end with the `{"type":"none"}` sentinel. Reading one
+ * sentinel-terminated batch per batch — rather than "first sentinel = done" —
+ * is what stops a push queued ahead of our reply from being mistaken for it
+ * (the one-key lag / off-by-one desync). Push batches are applied inline and
+ * we keep waiting; we stop only after the first `reply`-led batch. */
+static void read_and_apply_reply(HukiimeIMContext *ctx)
+{
+    while (ctx->connected)
+    {
+        /* -- first line of the next batch -- */
+        GString *first = g_string_new(NULL);
+        char ch;
+        int got_first = 0;
+        while (read(ctx->sockfd, &ch, 1) == 1)
+        {
+            if (ch == '\n') { got_first = 1; break; }
+            g_string_append_c(first, ch);
+        }
+        if (!got_first)
+        {
+            if (first->len > 0)
+                handle_response(ctx, first->str);
+            g_string_free(first, TRUE);
+            return; /* EOF / error: stop reading */
+        }
+
+        int is_reply = first->len > 0 && strstr(first->str, "\"type\":\"reply\"") != NULL;
+
+        /* First line of a push batch is a payload → apply it. The reply
+         * marker line itself is not applied. */
+        if (first->len > 0 && !is_reply)
+            handle_response(ctx, first->str);
+        g_string_free(first, TRUE);
+
+        /* -- remainder of this batch, up to its `none` sentinel -- */
+        int batch_done = 0;
+        while (!batch_done)
+        {
+            GString *line = g_string_new(NULL);
+            int got = 0;
+            while (read(ctx->sockfd, &ch, 1) == 1)
+            {
+                if (ch == '\n') { got = 1; break; }
+                g_string_append_c(line, ch);
+            }
+            if (!got)
+            {
+                if (line->len > 0)
+                    handle_response(ctx, line->str);
+                g_string_free(line, TRUE);
+                return; /* EOF / error mid-batch */
+            }
+            int is_none = line->len > 0 && strstr(line->str, "\"type\":\"none\"") != NULL;
+            if (line->len > 0 && !is_none)
+                handle_response(ctx, line->str);
+            g_string_free(line, TRUE);
+            if (is_none)
+                batch_done = 1;
+        }
+
+        /* One batch consumed: stop iff it was our reply; otherwise it was a
+         * push, so keep waiting for the real reply. */
+        if (is_reply)
+            return;
+    }
+}
+
 static gchar *send_message(HukiimeIMContext *ctx, const gchar *json)
 {
     if (!ctx->connected)
@@ -188,7 +384,9 @@ static gchar *send_message(HukiimeIMContext *ctx, const gchar *json)
             return NULL;
     }
     gchar *msg = g_strdup_printf("%s\n", json);
-    ssize_t written = write(ctx->sockfd, msg, strlen(msg));
+    /* MSG_NOSIGNAL: a dead daemon socket must return EPIPE, not raise
+     * SIGPIPE and kill the host application (daemon restart safety). */
+    ssize_t written = send(ctx->sockfd, msg, strlen(msg), MSG_NOSIGNAL);
     g_free(msg);
     if (written < 0)
     {
@@ -196,44 +394,18 @@ static gchar *send_message(HukiimeIMContext *ctx, const gchar *json)
         if (!connect_to_daemon(ctx))
             return NULL;
         msg = g_strdup_printf("%s\n", json);
-        written = write(ctx->sockfd, msg, strlen(msg));
+        written = send(ctx->sockfd, msg, strlen(msg), MSG_NOSIGNAL);
         g_free(msg);
         if (written < 0)
             return NULL;
     }
 
-    /* Long failsafe only — normal termination is via None sentinel from server. */
+    /* Long failsafe only — normal termination is via the per-batch
+     * `{"type":"none"}` sentinels read in `read_and_apply_reply`. */
     struct timeval tv = {5, 0};
     setsockopt(ctx->sockfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
-    GString *line = g_string_new(NULL);
-    char ch;
-    ssize_t n;
-
-    while ((n = read(ctx->sockfd, &ch, 1)) == 1)
-    {
-        if (ch == '\n')
-        {
-            if (line->len > 0)
-            {
-                if (strstr(line->str, "\"type\":\"none\""))
-                {
-                    g_string_assign(line, "");
-                    break; /* sentinel received — no more responses for this request */
-                }
-                handle_response(ctx, line->str);
-                g_string_assign(line, "");
-            }
-        }
-        else
-        {
-            g_string_append_c(line, ch);
-        }
-    }
-    if (line->len > 0 && !strstr(line->str, "\"type\":\"none\""))
-        handle_response(ctx, line->str);
-
-    g_string_free(line, TRUE);
+    read_and_apply_reply(ctx);
     return NULL;
 }
 
@@ -249,36 +421,13 @@ static void handle_response(HukiimeIMContext *ctx, const gchar *json)
         {
             p += 8;
             GString *text = g_string_new(NULL);
-            while (*p && *p != '"')
-            {
-                if (p[0] == '\\' && p[1] == 'u' && strlen(p) >= 6)
-                {
-                    gunichar uc = 0;
-                    for (int i = 2; i < 6; i++)
-                    {
-                        uc <<= 4;
-                        char c = p[i];
-                        if (c >= '0' && c <= '9')      uc += c - '0';
-                        else if (c >= 'a' && c <= 'f') uc += c - 'a' + 10;
-                        else if (c >= 'A' && c <= 'F') uc += c - 'A' + 10;
-                    }
-                    gchar utf8[7];
-                    gint len = g_unichar_to_utf8(uc, utf8);
-                    utf8[len] = '\0';
-                    g_string_append(text, utf8);
-                    p += 6;
-                }
-                else
-                {
-                    g_string_append_c(text, *p);
-                    p++;
-                }
-            }
+            json_append_unescaped(text, &p);
             g_signal_emit_by_name(ctx, "commit", text->str);
             g_string_free(text, TRUE);
         }
         g_free(ctx->preedit);
         ctx->preedit = g_strdup("");
+        ctx->composing = FALSE;
         g_signal_emit_by_name(ctx, "preedit-changed");
         candidate_window_hide();
     }
@@ -290,31 +439,7 @@ static void handle_response(HukiimeIMContext *ctx, const gchar *json)
         {
             p += 8;
             GString *text = g_string_new(NULL);
-            while (*p && *p != '"')
-            {
-                if (p[0] == '\\' && p[1] == 'u' && strlen(p) >= 6)
-                {
-                    gunichar uc = 0;
-                    for (int i = 2; i < 6; i++)
-                    {
-                        uc <<= 4;
-                        char c = p[i];
-                        if (c >= '0' && c <= '9')      uc += c - '0';
-                        else if (c >= 'a' && c <= 'f') uc += c - 'a' + 10;
-                        else if (c >= 'A' && c <= 'F') uc += c - 'A' + 10;
-                    }
-                    gchar utf8[7];
-                    gint len = g_unichar_to_utf8(uc, utf8);
-                    utf8[len] = '\0';
-                    g_string_append(text, utf8);
-                    p += 6;
-                }
-                else
-                {
-                    g_string_append_c(text, *p);
-                    p++;
-                }
-            }
+            json_append_unescaped(text, &p);
             ctx->preedit = g_strdup(text->str);
             g_string_free(text, TRUE);
         }
@@ -322,12 +447,18 @@ static void handle_response(HukiimeIMContext *ctx, const gchar *json)
         {
             ctx->preedit = g_strdup("");
         }
+        ctx->composing = ctx->preedit && ctx->preedit[0] != '\0';
         g_signal_emit_by_name(ctx, "preedit-changed");
+        /* B45: a preedit-only update means this buffer has no candidates, so a
+         * stale list must not stay on screen. Parity with Wayland (lib.rs) and
+         * XIM: a show_candidates later in the same batch re-shows it. */
+        candidate_window_hide();
     }
     else if (strstr(json, "\"type\":\"reset\""))
     {
         g_free(ctx->preedit);
         ctx->preedit = g_strdup("");
+        ctx->composing = FALSE;
         g_signal_emit_by_name(ctx, "preedit-changed");
         candidate_window_hide();
     }
@@ -341,6 +472,10 @@ static void handle_response(HukiimeIMContext *ctx, const gchar *json)
     }
     else if (strstr(json, "\"type\":\"mode_changed\""))
     {
+        if (strstr(json, "\"chinese\":true"))
+            ctx->chinese_mode = TRUE;
+        else if (strstr(json, "\"chinese\":false"))
+            ctx->chinese_mode = FALSE;
     }
     else if (strstr(json, "\"type\":\"config\""))
     {
@@ -375,49 +510,36 @@ static void handle_response(HukiimeIMContext *ctx, const gchar *json)
     }
     else if (strstr(json, "\"type\":\"show_candidates\""))
     {
-        const gchar *selkeys = ctx->selkeys;
-        GString *text = g_string_new(NULL);
+        /* collect raw candidates (labels resolved on the view side) */
+        gchar *cands[10] = {0};
+        int n = 0;
         const gchar *p = strstr(json, "\"candidates\":[");
         if (p) {
             p += 14;
-            int idx = 0;
-            while (*p && *p != ']' && idx < 10) {
+            while (*p && *p != ']' && n < 10) {
                 if (*p == '"') {
                     p++;
-                    const gchar *end = strchr(p, '"');
-                    if (!end) break;
-                    if (idx > 0) g_string_append_c(text, ' ');
-                    /* first slot: ␣ if space_is_index0, else selkeys[0] */
-                    if (idx == 0 && ctx->space_is_index0) {
-                        g_string_append(text, "\xe2\x90\xa3"); /* ␣ */
-                    } else if (idx == 0 && !ctx->space_is_index0) {
-                        if (strlen(selkeys) > 0)
-                            g_string_append_c(text, selkeys[0]);
-                    } else {
-                        int sk_idx = ctx->space_is_index0 ? idx - 1 : idx;
-                        if (sk_idx < (int)strlen(selkeys))
-                            g_string_append_c(text, selkeys[sk_idx]);
-                    }
-                    g_string_append_len(text, p, end - p);
-                    p = end + 1;
-                    idx++;
+                    GString *text = g_string_new(NULL);
+                    json_append_unescaped(text, &p);
+                    cands[n++] = g_string_free(text, FALSE);
                 } else {
                     p++;
                 }
             }
         }
-        if (text->len > 0) {
+        if (n > 0) {
             gint cx = 0, cy = 0, ch = 20;
             if (ctx->has_cursor_area) {
                 cx = ctx->cursor_area.x;
                 cy = ctx->cursor_area.y;
                 ch = ctx->cursor_area.height;
             }
-            candidate_window_show(text->str, cx, cy, ch);
+            candidate_window_show((const char *const *)cands, n, ctx->selkeys, ctx->space_is_index0, cx, cy, ch);
         } else {
             candidate_window_hide();
         }
-        g_string_free(text, TRUE);
+        for (int i = 0; i < n; i++)
+            g_free(cands[i]);
     }
 }
 
@@ -429,14 +551,21 @@ static void hukiime_im_context_init(HukiimeIMContext *ctx)
     strncpy(ctx->selkeys, "'[]-\\\"{}_ ", sizeof(ctx->selkeys) - 1);
     ctx->space_is_index0 = TRUE;
     ctx->shift_pending = FALSE;
+    ctx->chinese_mode = FALSE;
+    ctx->composing = FALSE;
     ctx->client_window = NULL;
     memset(&ctx->cursor_area, 0, sizeof(ctx->cursor_area));
     ctx->has_cursor_area = FALSE;
+    ctx->deactivate_timer = 0;
 }
 
 static void hukiime_im_context_finalize(GObject *obj)
 {
     HukiimeIMContext *ctx = HUKIIME_IM_CONTEXT(obj);
+    if (ctx->deactivate_timer) {
+        g_source_remove(ctx->deactivate_timer);
+        ctx->deactivate_timer = 0;
+    }
     disconnect_from_daemon(ctx);
     if (ctx->client_window) { g_object_unref(ctx->client_window); ctx->client_window = NULL; }
     g_free(ctx->preedit);
@@ -471,33 +600,28 @@ static void hukiime_im_context_set_cursor_location(GtkIMContext *im_ctx, GdkRect
     ctx->has_cursor_area = TRUE;
 
     /* if candidate window is visible, reposition it immediately */
-    if (g_candidate_window && gtk_widget_is_visible(g_candidate_window)) {
-        GtkRequisition req;
-        gtk_widget_get_preferred_size(g_candidate_window, NULL, &req);
+    candidate_window_position (ctx->cursor_area.x, ctx->cursor_area.y, ctx->cursor_area.height);
+}
 
-        GdkDisplay *display = gdk_display_get_default();
-        GdkMonitor *monitor = gdk_display_get_monitor_at_point(display, ctx->cursor_area.x, ctx->cursor_area.y);
-        if (!monitor) monitor = gdk_display_get_primary_monitor(display);
-        GdkRectangle monitor_geo = {0, 0, 1920, 1080};
-        if (monitor) gdk_monitor_get_geometry(monitor, &monitor_geo);
-        gint sw = monitor_geo.x + monitor_geo.width;
-        gint sh = monitor_geo.y + monitor_geo.height;
-
-        gint wx = ctx->cursor_area.x;
-        gint wy = ctx->cursor_area.y + ctx->cursor_area.height + 4;
-
-        if (wx + req.width > sw) wx = sw - req.width - 4;
-        if (wx < 0) wx = 0;
-        if (wy + req.height > sh) wy = ctx->cursor_area.y - req.height - 4;
-        if (wy < 0) wy = 0;
-
-        gtk_window_move(GTK_WINDOW(g_candidate_window), wx, wy);
-    }
+static gboolean deactivate_timeout(gpointer user_data)
+{
+    HukiimeIMContext *ctx = HUKIIME_IM_CONTEXT(user_data);
+    ctx->deactivate_timer = 0;
+    send_message(ctx, "{\"type\":\"deactivate\"}");
+    candidate_window_hide();
+    disconnect_from_daemon(ctx);
+    return G_SOURCE_REMOVE;
 }
 
 static void hukiime_im_context_focus_in(GtkIMContext *im_ctx)
 {
     HukiimeIMContext *ctx = HUKIIME_IM_CONTEXT(im_ctx);
+    if (ctx->deactivate_timer) {
+        /* focus came back before deactivate fired — cancel it */
+        g_source_remove(ctx->deactivate_timer);
+        ctx->deactivate_timer = 0;
+        return;
+    }
     connect_to_daemon(ctx);
     send_message(ctx, "{\"type\":\"activate\"}");
 }
@@ -505,9 +629,10 @@ static void hukiime_im_context_focus_in(GtkIMContext *im_ctx)
 static void hukiime_im_context_focus_out(GtkIMContext *im_ctx)
 {
     HukiimeIMContext *ctx = HUKIIME_IM_CONTEXT(im_ctx);
-    send_message(ctx, "{\"type\":\"deactivate\"}");
-    candidate_window_hide();
-    disconnect_from_daemon(ctx);
+    if (ctx->deactivate_timer)
+        g_source_remove(ctx->deactivate_timer);
+    /* debounce: send deactivate only if focus doesn't return within 80ms */
+    ctx->deactivate_timer = g_timeout_add(80, deactivate_timeout, ctx);
 }
 
 static void hukiime_im_context_reset(GtkIMContext *im_ctx)
@@ -575,14 +700,26 @@ static gboolean hukiime_im_context_filter_keypress(
 
     /* Ctrl+Space → toggle Chinese mode */
     if (ctrl && keyval == GDK_KEY_space) {
-        send_message(ctx,
-            "{\"type\":\"key_event\",\"key\":\"\\u0000\","
-            "\"modifiers\":{\"ctrl\":false,\"shift\":true,\"alt\":false}}");
+        gchar *json = g_strdup_printf(
+            "{\"type\":\"set_chinese_mode\",\"chinese\":%s}",
+            ctx->chinese_mode ? "false" : "true");
+        send_message(ctx, json);
+        g_free(json);
         return TRUE;
     }
 
     /* Ctrl/Alt combos pass through */
     if (ctrl || alt) return FALSE;
+
+    /* Enter/ESC/Delete while idle go straight to the app (avoids daemon
+     * swallowing the event; matches Wayland adapter routing). */
+    if (keyval == GDK_KEY_Return || keyval == GDK_KEY_KP_Enter ||
+        keyval == GDK_KEY_Escape || keyval == GDK_KEY_Delete ||
+        keyval == GDK_KEY_BackSpace)
+    {
+        if (!(ctx->chinese_mode && ctx->composing))
+            return FALSE;
+    }
 
     if      (keyval == GDK_KEY_space)                          key_char = ' ';
     else if (keyval == GDK_KEY_BackSpace)                      key_char = '\x08';
