@@ -49,7 +49,7 @@ jobs:
 
       # Registration smoke test (docs/windows-arch-plan.md §7): every push
       # validates regsvr32 + the COM/TSF registration path automatically.
-      # The diagnostic text is echoed as an ::error check annotation (the
+      # The diagnostic text is echoed as a check annotation (the
       # public annotations API works without repo-admin auth) and also
       # uploaded as an artifact.
       - name: regsvr32 + reg query smoke test (x64 + i686)
@@ -120,9 +120,12 @@ jobs:
             sudo $env:SystemRoot\SysWOW64\regsvr32.exe /u /s C:\win32\win_tsf.dll | Out-File -Append -Encoding utf8 $diag
           }
           # Annotations are readable through the public API (max ~4000 chars).
+          # Emit at notice level: an always-on ::error made every GREEN run
+          # show "1 error" in the UI and confused the download step. A real
+          # failure still surfaces as an error from the throw below.
           $raw = (Get-Content $diag -Raw) -replace "`r", '' -replace "`n", '%0A'
           if ($raw.Length -gt 3800) { $raw = $raw.Substring(0, 3800) + '...[truncated]' }
-          Write-Output "::error title=smoke-diag::$raw"
+          Write-Output "::notice title=smoke-diag::$raw"
           if (-not ($reged -and $x64exit -eq 0 -and $i686exit -eq 0)) {
             throw 'registration smoke test failed: key/x64exit/i686exit = true/0/0 required, see smoke-diag annotation'
           }
