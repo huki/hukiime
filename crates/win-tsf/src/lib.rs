@@ -1,6 +1,9 @@
 // hukiime Windows TSF adapter
 // Implements ITfTextInputProcessor + ITfKeyEventSink as a COM in-process server (DLL).
 //
+// Bypass design (docs/windows-arch-plan.md): the engine runs inside this DLL.
+// No daemon, no socket. text_service.rs mirrors the daemon process_message rules.
+//
 // Build: cargo build --target x86_64-pc-windows-msvc --release -p win-tsf
 // Install: regsvr32 win_tsf.dll
 // Uninstall: regsvr32 /u win_tsf.dll
@@ -10,8 +13,8 @@
 
 mod candidate_window;
 mod class_factory;
+mod engine;
 mod registration;
-mod socket;
 mod text_service;
 
 use windows::{
@@ -106,21 +109,11 @@ pub extern "system" fn DllCanUnloadNow() -> HRESULT {
 }
 
 #[no_mangle]
-pub unsafe extern "system" fn DllRegisterServer() -> HRESULT {
-    msgbox("step 1: before register");
-    let _ = registration::register();
-    msgbox("step 2: after register");
-    S_OK
-}
-
-unsafe fn msgbox(msg: &str) {
-    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_OK};
-    let text: Vec<u16> = msg.encode_utf16().chain(Some(0)).collect();
-    let cap: Vec<u16> = "hukiime\0".encode_utf16().collect();
-    let _ = MessageBoxW(None,
-        windows::core::PCWSTR(text.as_ptr()),
-        windows::core::PCWSTR(cap.as_ptr()),
-        MB_OK);
+pub extern "system" fn DllRegisterServer() -> HRESULT {
+    match registration::register() {
+        Ok(()) => S_OK,
+        Err(e) => e.code(),
+    }
 }
 
 #[no_mangle]

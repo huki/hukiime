@@ -168,10 +168,22 @@ pub struct EnginesConfig {
 }
 
 pub fn config_dir() -> anyhow::Result<PathBuf> {
-    let home = std::env::var("HOME").map_err(|_| {
-        anyhow::anyhow!("HOME is not set; cannot locate ~/.config/hukiime (refusing to fall back to /tmp)")
-    })?;
-    Ok(PathBuf::from(home).join(".config").join("hukiime"))
+    #[cfg(windows)]
+    {
+        // Windows has no $HOME; %APPDATA% (Roaming AppData) is the standard
+        // per-user config location (same role as ~/.config on Unix).
+        let appdata = std::env::var("APPDATA").map_err(|_| {
+            anyhow::anyhow!("APPDATA is not set; cannot locate %APPDATA%\\hukiime")
+        })?;
+        Ok(PathBuf::from(appdata).join("hukiime"))
+    }
+    #[cfg(not(windows))]
+    {
+        let home = std::env::var("HOME").map_err(|_| {
+            anyhow::anyhow!("HOME is not set; cannot locate ~/.config/hukiime (refusing to fall back to /tmp)")
+        })?;
+        Ok(PathBuf::from(home).join(".config").join("hukiime"))
+    }
 }
 
 pub fn tables_dir() -> anyhow::Result<PathBuf> {
@@ -181,8 +193,8 @@ pub fn tables_dir() -> anyhow::Result<PathBuf> {
 /// Directory where icon PNG files should be installed.
 pub fn icons_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    if let Ok(home) = std::env::var("HOME") {
-        dirs.push(PathBuf::from(home).join(".config").join("hukiime").join("icons"));
+    if let Ok(dir) = config_dir() {
+        dirs.push(dir.join("icons"));
     }
     dirs
 }

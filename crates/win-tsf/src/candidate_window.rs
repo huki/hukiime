@@ -33,7 +33,7 @@ std::thread_local! {
 #[derive(Default)]
 struct PaintData {
     candidates: Vec<String>,
-    selkeys: Vec<char>,
+    labels: Vec<String>,
 }
 
 pub fn create_candidate_window() -> usize {
@@ -69,7 +69,7 @@ pub fn create_candidate_window() -> usize {
     }
 }
 
-pub fn show_candidates(raw_hwnd: usize, candidates: &[String], selkeys: &[char]) {
+pub fn show_candidates(raw_hwnd: usize, candidates: &[String], labels: &[String]) {
     if raw_hwnd == 0 || candidates.is_empty() {
         return;
     }
@@ -78,7 +78,7 @@ pub fn show_candidates(raw_hwnd: usize, candidates: &[String], selkeys: &[char])
     PAINT_DATA.with(|cell| {
         let mut data = cell.borrow_mut();
         data.candidates = candidates.to_vec();
-        data.selkeys = selkeys.to_vec();
+        data.labels = labels.to_vec();
     });
 
     let count = candidates.len() as i32;
@@ -122,7 +122,7 @@ unsafe extern "system" fn wnd_proc(
 
             let hfont = CreateFontW(
                 18, 0, 0, 0, 400, 0, 0, 0,
-                FONT_CHARSET(136),
+                FONT_CHARSET(137), // CHINESEBIG5_CHARSET
                 FONT_OUTPUT_PRECISION(0),
                 FONT_CLIP_PRECISION(0),
                 FONT_QUALITY(0),
@@ -140,8 +140,8 @@ unsafe extern "system" fn wnd_proc(
             PAINT_DATA.with(|cell| {
                 let data = cell.borrow();
                 for (i, text) in data.candidates.iter().enumerate() {
-                    let prefix = if i < data.selkeys.len() {
-                        format!("{}. ", data.selkeys[i])
+                    let prefix = if i < data.labels.len() {
+                        format!("{}. ", data.labels[i])
                     } else {
                         format!("{}. ", i + 1)
                     };
@@ -157,7 +157,7 @@ unsafe extern "system" fn wnd_proc(
                 let _ = DeleteObject(HGDIOBJ(font.0));
             }
 
-            EndPaint(hwnd, &ps);
+            let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
         WM_DESTROY => LRESULT(0),

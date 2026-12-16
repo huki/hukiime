@@ -32,6 +32,12 @@ const DISPLAY_NAME: &str = "hukiime";
 const DESCRIPTION: &str = "hukiime Traditional Chinese IME";
 
 pub fn register() -> Result<()> {
+    let path = get_dll_path()?;
+    crate::tsf_log(&format!("register: dll path = {path}"));
+    register_com_server(&path)?;
+    crate::tsf_log("register: com server ok");
+    register_language_profile()?;
+    crate::tsf_log("register: language profile ok");
     Ok(())
 }
 

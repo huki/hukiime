@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  windows-tsf:
+    name: win-tsf build + smoke test (x64 + i686)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc,i686-pc-windows-msvc
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo
+          key: tsf-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+
+      # Dual architecture is mandatory: 64-bit apps load the x64 DLL,
+      # 32-bit apps (older Office, some games) load the i686 one.
+      - name: Build (release, both targets)
+        run: |
+          cargo build -p win-tsf --target x86_64-pc-windows-msvc --release
+          cargo build -p win-tsf --target i686-pc-windows-msvc --release
+
+      # The engine crates must be green on Windows too (bypass design runs
+      # ime-core inside the DLL). win-tsf's own unit tests also compile and
+      # run only on Windows.
+      - name: Test engine crates
+        run: cargo test -p ime-core -p cin-parser -p sidecar -p win-tsf
+
+      # Registration smoke test (docs/windows-arch-plan.md §7): every push
+      # validates regsvr32 + the COM/TSF registration path automatically.
+      # The runner account is an administrator; -Verb RunAs elevates the
+      # regsvr32 child so HKCR writes succeed.
+      - name: regsvr32 + reg query smoke test (x64)
+        run: |
+          Copy-Item target/x86_64-pc-windows-msvc/release/win_tsf.dll C:\win_tsf.dll -Force
+          Start-Process regsvr32 -ArgumentList '/s','C:\win_tsf.dll' -Verb RunAs -Wait
+          reg query "HKCR\CLSID\{3E7E6A5F-C8B2-4D3A-9F01-A2B345678901}\InProcServer32" /v ThreadingModel
+          Start-Process regsvr32 -ArgumentList '/u','/s','C:\win_tsf.dll' -Verb RunAs -Wait
+
+      - name: regsvr32 + reg query smoke test (i686)
+        run: |
+          Copy-Item target/i686-pc-windows-msvc/release/win_tsf.dll C:\win_tsf32.dll -Force
+          Start-Process $env:SystemRoot\SysWOW64\regsvr32.exe -ArgumentList '/s','C:\win_tsf32.dll' -Verb RunAs -Wait
+          reg query "HKCR\CLSID\{3E7E6A5F-C8B2-4D3A-9F01-A2B345678901}\InProcServer32" /v ThreadingModel
+          Start-Process $env:SystemRoot\SysWOW64\regsvr32.exe -ArgumentList '/u','/s','C:\win_tsf32.dll' -Verb RunAs -Wait

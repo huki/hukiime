@@ -1,0 +1,9 @@
+; Strips the x86 decorated export names (_DllGetClassObject@12, ...) so both
+; the 64-bit and the 32-bit DLL expose the plain names regsvr32/TSF expects.
+; Same trick as the official MS IME sample (SampleIME.def).
+; Passed to the MSVC linker via build.rs: /DEF:win_tsf.def
+EXPORTS
+    DllGetClassObject
+    DllCanUnloadNow
+    DllRegisterServer
+    DllUnregisterServer
