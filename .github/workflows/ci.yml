@@ -57,23 +57,36 @@ jobs:
         run: |
           $diag = 'smoke-diag.txt'
           $clsid = 'HKCR\CLSID\{3E7E6A5F-C8B2-4D3A-9F01-A2B345678901}\InProcServer32'
-          function log($m) { $m | Out-File -Append -Encoding utf8 $diag }
           Remove-Item $diag -ErrorAction SilentlyContinue
           "whoami: $(whoami)" | Out-File -Encoding utf8 $diag
           whoami /groups 2>&1 | Out-File -Append -Encoding utf8 $diag
 
+          function key-exists {
+            reg query $clsid /v ThreadingModel 2>&1 | Out-Null
+            return ($LASTEXITCODE -eq 0)
+          }
+
           Copy-Item target/x86_64-pc-windows-msvc/release/win_tsf.dll C:\win_tsf.dll -Force
           try {
             $p = Start-Process regsvr32 -ArgumentList '/s','C:\win_tsf.dll' -Verb RunAs -Wait -PassThru
-            "x64 regsvr32 register exit: $($p.ExitCode) (0x{0:X8})" -f [uint32]$p.ExitCode | Out-File -Append -Encoding utf8 $diag
-          } catch { "x64 regsvr32 start failed: $_" | Out-File -Append -Encoding utf8 $diag }
+            "x64 RunAs regsvr32 exit: $($p.ExitCode) (0x{0:X8})" -f [uint32]$p.ExitCode | Out-File -Append -Encoding utf8 $diag
+          } catch { "x64 RunAs regsvr32 start failed: $_" | Out-File -Append -Encoding utf8 $diag }
+          if (-not (key-exists)) {
+            # Fallback: the runner image ships sudo, which runs elevated.
+            $out = sudo regsvr32 /s C:\win_tsf.dll 2>&1
+            "x64 sudo regsvr32 exit: $LASTEXITCODE : $out" | Out-File -Append -Encoding utf8 $diag
+          }
           reg query $clsid /s 2>&1 | Out-File -Append -Encoding utf8 $diag
 
           Copy-Item target/i686-pc-windows-msvc/release/win_tsf.dll C:\win_tsf32.dll -Force
           try {
             $p = Start-Process $env:SystemRoot\SysWOW64\regsvr32.exe -ArgumentList '/s','C:\win_tsf32.dll' -Verb RunAs -Wait -PassThru
-            "i686 regsvr32 register exit: $($p.ExitCode) (0x{0:X8})" -f [uint32]$p.ExitCode | Out-File -Append -Encoding utf8 $diag
-          } catch { "i686 regsvr32 start failed: $_" | Out-File -Append -Encoding utf8 $diag }
+            "i686 RunAs regsvr32 exit: $($p.ExitCode) (0x{0:X8})" -f [uint32]$p.ExitCode | Out-File -Append -Encoding utf8 $diag
+          } catch { "i686 RunAs regsvr32 start failed: $_" | Out-File -Append -Encoding utf8 $diag }
+          if (-not (key-exists)) {
+            $out = sudo $env:SystemRoot\SysWOW64\regsvr32.exe /s C:\win_tsf32.dll 2>&1
+            "i686 sudo regsvr32 exit: $LASTEXITCODE : $out" | Out-File -Append -Encoding utf8 $diag
+          }
           reg query $clsid /s 2>&1 | Out-File -Append -Encoding utf8 $diag
 
           if (Test-Path C:\Users\Public\hukiime-tsf.log) {
@@ -82,12 +95,15 @@ jobs:
           } else { 'no hukiime-tsf.log' | Out-File -Append -Encoding utf8 $diag }
 
           # Clean up if the x64 registration succeeded.
-          $reged = (reg query $clsid /v ThreadingModel) -ne $null
+          $reged = key-exists
           if ($reged) {
-            $p = Start-Process regsvr32 -ArgumentList '/u','/s','C:\win_tsf.dll' -Verb RunAs -Wait -PassThru
-            "x64 regsvr32 unregister exit: $($p.ExitCode)" | Out-File -Append -Encoding utf8 $diag
+            sudo regsvr32 /u /s C:\win_tsf.dll 2>&1 | Out-File -Append -Encoding utf8 $diag
           }
-          if (-not $reged) { throw 'registration smoke test failed: CLSID key missing, see smoke-diag artifact' }
+          # Surface the whole diagnostic as a check annotation: annotations
+          # are readable through the public API, job logs and artifacts are not.
+          $raw = (Get-Content $diag -Raw) -replace "`r?`n", '%0A'
+          "::error title=smoke-diag::$raw"
+          if (-not $reged) { throw 'registration smoke test failed: CLSID key missing, see smoke-diag annotation' }
 
       - name: Upload smoke diagnostics
         if: always()
