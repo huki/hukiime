@@ -49,60 +49,74 @@ jobs:
 
       # Registration smoke test (docs/windows-arch-plan.md §7): every push
       # validates regsvr32 + the COM/TSF registration path automatically.
-      # All diagnostics go to C:\smoke-diag.txt and are uploaded as an
-      # artifact: the raw job log needs repo-admin rights to read, the
-      # artifact does not.
+      # The diagnostic text is echoed as an ::error check annotation (the
+      # public annotations API works without repo-admin auth) and also
+      # uploaded as an artifact.
       - name: regsvr32 + reg query smoke test (x64 + i686)
         shell: pwsh
         run: |
+          # pwsh on Actions defaults to ErrorActionPreference=Stop: a native
+          # command writing to stderr through 2>&1 becomes a TERMINATING error.
+          # reg query on a missing key does exactly that, which killed this
+          # step before any output was produced. Keep going instead.
+          $ErrorActionPreference = 'Continue'
           $diag = 'smoke-diag.txt'
           $clsid = 'HKCR\CLSID\{3E7E6A5F-C8B2-4D3A-9F01-A2B345678901}\InProcServer32'
           Remove-Item $diag -ErrorAction SilentlyContinue
           "whoami: $(whoami)" | Out-File -Encoding utf8 $diag
-          whoami /groups 2>&1 | Out-File -Append -Encoding utf8 $diag
+          whoami /groups | Out-File -Append -Encoding utf8 $diag
 
           function key-exists {
-            reg query $clsid /v ThreadingModel 2>&1 | Out-Null
+            cmd /c "reg query ""$clsid"" /v ThreadingModel >NUL 2>&1"
             return ($LASTEXITCODE -eq 0)
           }
+          function log($m) { $m | Out-File -Append -Encoding utf8 $diag }
+          function try-reg($exe, $dll, $tag, $verb) {
+            if ($verb) {
+              $p = Start-Process -FilePath $exe -ArgumentList @('/s', $dll) -Verb $verb -Wait -PassThru
+            } else {
+              $p = Start-Process -FilePath $exe -ArgumentList @('/s', $dll) -Wait -PassThru
+            }
+            $hex = '0x{0:X8}' -f [uint32]$p.ExitCode
+            log "$tag exit: $($p.ExitCode) ($hex)"
+          }
 
+          # Both bitness copies MUST keep the file name win_tsf.dll:
+          # get_dll_path() finds the module by name, so a renamed copy
+          # (win_tsf32.dll) would make DllRegisterServer fail. Separate
+          # folders instead.
+          New-Item -ItemType Directory -Force C:\win32 | Out-Null
           Copy-Item target/x86_64-pc-windows-msvc/release/win_tsf.dll C:\win_tsf.dll -Force
-          try {
-            $p = Start-Process regsvr32 -ArgumentList '/s','C:\win_tsf.dll' -Verb RunAs -Wait -PassThru
-            "x64 RunAs regsvr32 exit: $($p.ExitCode) (0x{0:X8})" -f [uint32]$p.ExitCode | Out-File -Append -Encoding utf8 $diag
-          } catch { "x64 RunAs regsvr32 start failed: $_" | Out-File -Append -Encoding utf8 $diag }
-          if (-not (key-exists)) {
-            # Fallback: the runner image ships sudo, which runs elevated.
-            $out = sudo regsvr32 /s C:\win_tsf.dll 2>&1
-            "x64 sudo regsvr32 exit: $LASTEXITCODE : $out" | Out-File -Append -Encoding utf8 $diag
-          }
-          reg query $clsid /s 2>&1 | Out-File -Append -Encoding utf8 $diag
+          Copy-Item target/i686-pc-windows-msvc/release/win_tsf.dll C:\win32\win_tsf.dll -Force
 
-          Copy-Item target/i686-pc-windows-msvc/release/win_tsf.dll C:\win_tsf32.dll -Force
-          try {
-            $p = Start-Process $env:SystemRoot\SysWOW64\regsvr32.exe -ArgumentList '/s','C:\win_tsf32.dll' -Verb RunAs -Wait -PassThru
-            "i686 RunAs regsvr32 exit: $($p.ExitCode) (0x{0:X8})" -f [uint32]$p.ExitCode | Out-File -Append -Encoding utf8 $diag
-          } catch { "i686 RunAs regsvr32 start failed: $_" | Out-File -Append -Encoding utf8 $diag }
-          if (-not (key-exists)) {
-            $out = sudo $env:SystemRoot\SysWOW64\regsvr32.exe /s C:\win_tsf32.dll 2>&1
-            "i686 sudo regsvr32 exit: $LASTEXITCODE : $out" | Out-File -Append -Encoding utf8 $diag
-          }
-          reg query $clsid /s 2>&1 | Out-File -Append -Encoding utf8 $diag
+          # The Actions runner account is already elevated: plain regsvr32
+          # first, -Verb RunAs and sudo as fallbacks.
+          try-reg regsvr32 C:\win_tsf.dll 'x64 plain' $null
+          if (-not (key-exists)) { try-reg regsvr32 C:\win_tsf.dll 'x64 RunAs' 'RunAs' }
+          if (-not (key-exists)) { log "x64 sudo: $(sudo regsvr32 /s C:\win_tsf.dll)" }
+          cmd /c "reg query ""$clsid"" /s 2>&1" | Out-File -Append -Encoding utf8 $diag
 
+          try-reg $env:SystemRoot\SysWOW64\regsvr32.exe C:\win32\win_tsf.dll 'i686 plain' $null
+          if (-not (key-exists)) { try-reg $env:SystemRoot\SysWOW64\regsvr32.exe C:\win32\win_tsf.dll 'i686 RunAs' 'RunAs' }
+          if (-not (key-exists)) { log "i686 sudo: $(sudo $env:SystemRoot\SysWOW64\regsvr32.exe /s C:\win32\win_tsf.dll)" }
+          cmd /c "reg query ""$clsid"" /s 2>&1" | Out-File -Append -Encoding utf8 $diag
+
+          # DllRegisterServer writes this log at its first line: no log means
+          # the DLL never loaded (missing export / bad binary).
           if (Test-Path C:\Users\Public\hukiime-tsf.log) {
-            '--- hukiime-tsf.log ---' | Out-File -Append -Encoding utf8 $diag
+            log '--- hukiime-tsf.log ---'
             Get-Content C:\Users\Public\hukiime-tsf.log | Out-File -Append -Encoding utf8 $diag
-          } else { 'no hukiime-tsf.log' | Out-File -Append -Encoding utf8 $diag }
+          } else { log 'no hukiime-tsf.log' }
 
-          # Clean up if the x64 registration succeeded.
           $reged = key-exists
           if ($reged) {
-            sudo regsvr32 /u /s C:\win_tsf.dll 2>&1 | Out-File -Append -Encoding utf8 $diag
+            sudo regsvr32 /u /s C:\win_tsf.dll | Out-File -Append -Encoding utf8 $diag
+            sudo $env:SystemRoot\SysWOW64\regsvr32.exe /u /s C:\win32\win_tsf.dll | Out-File -Append -Encoding utf8 $diag
           }
-          # Surface the whole diagnostic as a check annotation: annotations
-          # are readable through the public API, job logs and artifacts are not.
-          $raw = (Get-Content $diag -Raw) -replace "`r?`n", '%0A'
-          "::error title=smoke-diag::$raw"
+          # Annotations are readable through the public API (max ~4000 chars).
+          $raw = (Get-Content $diag -Raw) -replace "`r", '' -replace "`n", '%0A'
+          if ($raw.Length -gt 3800) { $raw = $raw.Substring(0, 3800) + '...[truncated]' }
+          Write-Output "::error title=smoke-diag::$raw"
           if (-not $reged) { throw 'registration smoke test failed: CLSID key missing, see smoke-diag annotation' }
 
       - name: Upload smoke diagnostics
