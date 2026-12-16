@@ -108,35 +108,90 @@ fn unregister_com_server() -> Result<()> {
 
 /// Register with ITfInputProcessorProfiles so it appears in language settings.
 fn register_language_profile() -> Result<()> {
+    // DllRegisterServer must not assume the host (regsvr32) initialized COM
+    // on this thread. coinit.is_ok() is true only when WE initialized it,
+    // so only then we CoUninitialize (the profiles object is already
+    // dropped inside register_profile_com, before this call).
     unsafe {
-        use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
-        let profiles: ITfInputProcessorProfiles = CoCreateInstance(
-            &CLSID_TF_InputProcessorProfiles, None, CLSCTX_INPROC_SERVER,
-        )?;
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+        let coinit = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let result = register_profile_com();
+        if coinit.is_ok() {
+            CoUninitialize();
+        }
+        result
+    }
+}
 
-        let desc: Vec<u16> = DESCRIPTION.encode_utf16().collect();
-        profiles.Register(&CLSID_HUKIIME)?;
-        profiles.AddLanguageProfile(
+fn register_profile_com() -> Result<()> {
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+    crate::tsf_log("register: profiles: CoCreateInstance begin");
+    let profiles: ITfInputProcessorProfiles = unsafe {
+        CoCreateInstance(&CLSID_TF_InputProcessorProfiles, None, CLSCTX_INPROC_SERVER)
+    }?;
+    crate::tsf_log("register: profiles: CoCreateInstance ok");
+
+    unsafe {
+        if let Err(e) = profiles.Register(&CLSID_HUKIIME) {
+            crate::tsf_log(&format!("register: profiles: Register failed {e:?}"));
+            return Err(e);
+        }
+    }
+    crate::tsf_log("register: profiles: Register ok");
+
+    // NUL-terminate the buffer, but pass the length WITHOUT the NUL: some
+    // msctf paths use SysAllocStringLen(p, cch), others use wcslen. This
+    // buffer is correct for both.
+    let mut desc: Vec<u16> = DESCRIPTION.encode_utf16().collect();
+    let cch_desc = desc.len() as u32;
+    desc.push(0);
+    // Direct vtable call: msctf.h takes (pchDesc, cchDesc, pchIconFile,
+    // cchFile, uIconIndex) and documents pchIconFile as NULL when unused.
+    // The convenience wrapper takes &[u16] slices, and an empty slice's
+    // as_ptr() is NOT NULL: regsvr32 died with 0xC0000005 on CI when the
+    // old code passed &[] there. A real NULL pointer follows the header.
+    unsafe {
+        let v = windows::core::Interface::vtable(&profiles);
+        let hr = (v.AddLanguageProfile)(
+            windows::core::Interface::as_raw(&profiles),
             &CLSID_HUKIIME,
             LANG_ZH_TW,
             &GUID_PROFILE,
-            &desc,
-            &[],
+            windows::core::PCWSTR::from_raw(desc.as_ptr()),
+            cch_desc,
+            windows::core::PCWSTR::null(),
             0,
-        )?;
+            0,
+        );
+        if let Err(e) = hr.ok() {
+            crate::tsf_log(&format!("register: profiles: AddLanguageProfile failed {e:?}"));
+            return Err(e);
+        }
     }
+    crate::tsf_log("register: profiles: AddLanguageProfile ok");
     Ok(())
 }
 
 fn unregister_language_profile() -> Result<()> {
     unsafe {
-        use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+        let coinit = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let result = unregister_profile_com();
+        if coinit.is_ok() {
+            CoUninitialize();
+        }
+        result
+    }
+}
+
+fn unregister_profile_com() -> Result<()> {
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+    unsafe {
         let profiles: ITfInputProcessorProfiles = CoCreateInstance(
             &CLSID_TF_InputProcessorProfiles, None, CLSCTX_INPROC_SERVER,
         )?;
-        profiles.Unregister(&CLSID_HUKIIME)?;
+        profiles.Unregister(&CLSID_HUKIIME)
     }
-    Ok(())
 }
 
 // ── helpers ───────────────────────────────────────────────────────────────────
