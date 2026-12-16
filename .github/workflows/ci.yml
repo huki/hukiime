@@ -50,17 +50,22 @@ jobs:
       # Registration smoke test (docs/windows-arch-plan.md §7): every push
       # validates regsvr32 + the COM/TSF registration path automatically.
       # The runner account is an administrator; -Verb RunAs elevates the
-      # regsvr32 child so HKCR writes succeed.
+      # regsvr32 child so HKCR writes succeed. -PassThru captures the exit
+      # code: without it a failed regsvr32 would still leave the step green.
       - name: regsvr32 + reg query smoke test (x64)
         run: |
           Copy-Item target/x86_64-pc-windows-msvc/release/win_tsf.dll C:\win_tsf.dll -Force
-          Start-Process regsvr32 -ArgumentList '/s','C:\win_tsf.dll' -Verb RunAs -Wait
+          $p = Start-Process regsvr32 -ArgumentList '/s','C:\win_tsf.dll' -Verb RunAs -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "regsvr32 register failed: exit $($p.ExitCode)" }
           reg query "HKCR\CLSID\{3E7E6A5F-C8B2-4D3A-9F01-A2B345678901}\InProcServer32" /v ThreadingModel
-          Start-Process regsvr32 -ArgumentList '/u','/s','C:\win_tsf.dll' -Verb RunAs -Wait
+          $p = Start-Process regsvr32 -ArgumentList '/u','/s','C:\win_tsf.dll' -Verb RunAs -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "regsvr32 unregister failed: exit $($p.ExitCode)" }
 
       - name: regsvr32 + reg query smoke test (i686)
         run: |
           Copy-Item target/i686-pc-windows-msvc/release/win_tsf.dll C:\win_tsf32.dll -Force
-          Start-Process $env:SystemRoot\SysWOW64\regsvr32.exe -ArgumentList '/s','C:\win_tsf32.dll' -Verb RunAs -Wait
+          $p = Start-Process $env:SystemRoot\SysWOW64\regsvr32.exe -ArgumentList '/s','C:\win_tsf32.dll' -Verb RunAs -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "regsvr32 register failed: exit $($p.ExitCode)" }
           reg query "HKCR\CLSID\{3E7E6A5F-C8B2-4D3A-9F01-A2B345678901}\InProcServer32" /v ThreadingModel
-          Start-Process $env:SystemRoot\SysWOW64\regsvr32.exe -ArgumentList '/u','/s','C:\win_tsf32.dll' -Verb RunAs -Wait
+          $p = Start-Process $env:SystemRoot\SysWOW64\regsvr32.exe -ArgumentList '/u','/s','C:\win_tsf32.dll' -Verb RunAs -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "regsvr32 unregister failed: exit $($p.ExitCode)" }

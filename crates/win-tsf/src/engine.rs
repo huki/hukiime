@@ -96,6 +96,10 @@ fn file_sig(path: &std::path::Path) -> Option<(SystemTime, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Trait methods (process_key / selkeys / space_is_index0) need the trait in
+    // scope. These tests only compile on the Windows target (the whole crate is
+    // cfg(windows)), so they must also pass `cargo check --all-targets`.
+    use ime_core::ImeEngine;
 
     #[test]
     fn from_entry_builds_engine_and_applies_cin_overrides() {
