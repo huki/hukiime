@@ -28,9 +28,10 @@ use windows::{
 
 const PAGE_SIZE: usize = 10;
 
-/// TF_IAS_QUERY (insert at the active selection) is 0 and not exported
-/// by the windows crate; define it locally.
-const TF_IAS_QUERY: INSERT_TEXT_AT_SELECTION_FLAGS = INSERT_TEXT_AT_SELECTION_FLAGS(0);
+/// Default insert flags (value 0): the text IS written. The windows crate
+/// exports no name for 0. Do NOT use TF_IAS_QUERYONLY (2) here — that flag
+/// only queries and writes nothing.
+const TF_IAS_INSERT: INSERT_TEXT_AT_SELECTION_FLAGS = INSERT_TEXT_AT_SELECTION_FLAGS(0);
 
 /// What the UI layer must do after a key — the in-process twin of
 /// `ServerMessage` without the wire protocol.
@@ -593,7 +594,7 @@ impl HukiimeTextService_Impl {
         unsafe {
             if let Ok(insert) = pic.cast::<ITfInsertAtSelection>() {
                 let wide: Vec<u16> = text.encode_utf16().collect();
-                let _ = insert.InsertTextAtSelection(ec, TF_IAS_QUERY, &wide);
+                let _ = insert.InsertTextAtSelection(ec, TF_IAS_INSERT, &wide);
             }
         }
     }
@@ -617,12 +618,13 @@ impl HukiimeTextService_Impl {
             }
         }
 
-        // Insert the text, then start a composition over the new range.
+        // Insert the text (flags 0: written), then start a composition over
+        // the range of the inserted text.
         unsafe {
             let Ok(insert) = pic.cast::<ITfInsertAtSelection>() else {
                 return;
             };
-            let Ok(range) = insert.InsertTextAtSelection(ec, TF_IAS_QUERY, &wide) else {
+            let Ok(range) = insert.InsertTextAtSelection(ec, TF_IAS_INSERT, &wide) else {
                 return;
             };
             let Ok(ctx_comp) = pic.cast::<ITfContextComposition>() else {
@@ -639,6 +641,11 @@ impl HukiimeTextService_Impl {
     fn end_composition_doc(&self, _pic: &ITfContext, ec: u32) {
         if let Some(comp) = self.composition.lock().unwrap().take() {
             unsafe {
+                // Clear the composition text first: EndComposition alone LEAVES
+                // the preedit (key names) in the document.
+                if let Ok(range) = comp.GetRange() {
+                    let _ = range.SetText(ec, 0, &[]);
+                }
                 let _ = comp.EndComposition(ec);
             }
         }
