@@ -599,8 +599,44 @@ impl HukiimeTextService_Impl {
         unsafe {
             if let Ok(insert) = pic.cast::<ITfInsertAtSelection>() {
                 let wide: Vec<u16> = text.encode_utf16().collect();
-                let _ = insert.InsertTextAtSelection(ec, TF_IAS_INSERT, &wide);
+                if let Ok(range) = insert.InsertTextAtSelection(ec, TF_IAS_INSERT, &wide) {
+                    // B56: InsertTextAtSelection does NOT move the caret. With the
+                    // caret still at the insert position, the NEXT insert lands
+                    // before the text just written, so a typed sentence came out in
+                    // reverse order (VM: 往前加不是往後加). Publish an empty caret at
+                    // the end of the inserted range instead.
+                    self.set_caret_after(pic, ec, &range, wide.len() as i32);
+                }
             }
+        }
+    }
+
+    /// Collapse `range` to an empty range just after its text and make it the
+    /// document selection (weasel's caret-move pattern: ShiftStart to the end,
+    /// then ITfContext::SetSelection with TF_AE_NONE).
+    fn set_caret_after(&self, pic: &ITfContext, ec: u32, range: &ITfRange, cch: i32) {
+        unsafe {
+            if range
+                .ShiftStart(ec, cch, std::ptr::null_mut(), std::ptr::null())
+                .is_err()
+            {
+                crate::tsf_log("set_caret_after: ShiftStart failed");
+                return;
+            }
+            let Ok(dup) = range.Clone() else { return };
+            let sel = TF_SELECTION {
+                range: std::mem::ManuallyDrop::new(Some(dup)),
+                style: TF_SELECTIONSTYLE {
+                    ase: TF_AE_NONE,
+                    fInterimChar: false.into(),
+                },
+            };
+            if pic.SetSelection(ec, std::slice::from_ref(&sel)).is_err() {
+                crate::tsf_log("set_caret_after: SetSelection failed");
+            }
+            // The field is ManuallyDrop (windows-rs suppresses the drop glue),
+            // so release our Clone() reference by hand once the call is done.
+            drop(std::mem::ManuallyDrop::into_inner(sel.range));
         }
     }
 
