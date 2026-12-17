@@ -60,13 +60,15 @@ Create `%APPDATA%\hukiime\engines.toml`:
 
 ```toml
 [[engine]]
-cin = 'C:\Users\YOU\AppData\Roaming\hukiime\tables\dayi3.cin'
-toml = 'C:\Users\YOU\AppData\Roaming\hukiime\tables\dayi3.toml'
+cin = '%APPDATA%\hukiime\tables\dayi3.cin'
+toml = '%APPDATA%\hukiime\tables\dayi3.toml'
 icon = 'dayi3'
 ```
 
 Use single-quoted TOML strings so the backslashes need no escaping.
-Paths must be absolute. `toml` and `icon` are optional.
+`%APPDATA%` and other `%VAR%` tokens (`%USERPROFILE%`, `%LOCALAPPDATA%`) are
+expanded by the IME at load time, so the sample above works for any user
+without editing. Paths must be absolute. `toml` and `icon` are optional.
 
 ## 4. Register the COM server
 

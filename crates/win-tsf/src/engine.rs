@@ -25,14 +25,19 @@ impl EngineBundle {
     /// Load the first engine from engines.toml.
     /// Phase 1 runs a single engine; the engine cycle is a phase-2 feature.
     pub fn load() -> anyhow::Result<Self> {
-        let cfg = sidecar::load_engines()?
-            .context("no engines.toml; create %APPDATA%\\hukiime\\engines.toml with one [[engine]] entry")?;
+        let cfg = sidecar::load_engines()?.context(
+            "no engines.toml; create %APPDATA%\\hukiime\\engines.toml with one [[engine]] entry",
+        )?;
         let entry = cfg
             .engine
             .first()
             .context("engines.toml has no [[engine]] entries")?;
 
-        let bundle = Self::from_entry(entry.cin.clone(), entry.toml.clone())?;
+        // Expand %APPDATA%-style tokens so the documented sample config works
+        // with no manual username edit.
+        let cin = expand_env(&entry.cin);
+        let toml = entry.toml.as_ref().map(|p| expand_env(p));
+        let bundle = Self::from_entry(cin, toml)?;
         Ok(bundle)
     }
 
@@ -76,7 +81,10 @@ impl EngineBundle {
 
     /// True when any watched file changed since this bundle was built.
     pub fn changed(&self) -> bool {
-        self.watched.iter().map(|p| file_sig(p)).ne(self.sigs.iter().cloned())
+        self.watched
+            .iter()
+            .map(|p| file_sig(p))
+            .ne(self.sigs.iter().cloned())
     }
 }
 
@@ -84,6 +92,38 @@ fn engines_toml_path() -> PathBuf {
     sidecar::config_dir()
         .map(|d| d.join("engines.toml"))
         .unwrap_or_default()
+}
+
+/// Expand `%NAME%` environment tokens in a configured path (Windows style,
+/// the same expansion regsvr32 and the shell do). An unknown name is left
+/// as-is so the error log still shows what the user wrote. This lets the
+/// documented sample (`%APPDATA%\hukiime\tables\dayi3.cin`) work for every
+/// user without editing the username.
+fn expand_env(path: &std::path::Path) -> PathBuf {
+    let s = path.to_string_lossy().into_owned();
+    if !s.contains('%') {
+        return path.to_path_buf();
+    }
+    let mut out = String::new();
+    let mut rest = s.as_str();
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        match rest[start + 1..].find('%') {
+            Some(end) => {
+                let name = &rest[start + 1..start + 1 + end];
+                match std::env::var(name) {
+                    Ok(v) => out.push_str(&v),
+                    Err(_) => out.push_str(&rest[start..start + end + 2]),
+                }
+                rest = &rest[start + end + 2..];
+            }
+            None => {
+                out.push_str(&rest[start..]);
+                rest = "";
+            }
+        }
+    }
+    PathBuf::from(out)
 }
 
 /// (mtime, len) fingerprint; None when the file cannot be read.
@@ -125,7 +165,8 @@ mod tests {
 
     #[test]
     fn changed_detects_cin_edit() {
-        let dir = std::env::temp_dir().join(format!("hukiime-win-engine-chg-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("hukiime-win-engine-chg-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let cin = dir.join("t.cin");
         std::fs::write(
@@ -161,8 +202,28 @@ mod tests {
     }
 
     #[test]
+    fn expand_env_expands_known_and_keeps_unknown() {
+        // A unique name avoids racing with other tests in this binary.
+        std::env::set_var("HUKIIME_TEST_VAR", r"C:\Base");
+        let out = expand_env(std::path::Path::new(r"%HUKIIME_TEST_VAR%\tables\dayi3.cin"));
+        assert_eq!(out, PathBuf::from(r"C:\Base\tables\dayi3.cin"));
+
+        // Unknown names stay verbatim so the log shows what the user wrote.
+        let out = expand_env(std::path::Path::new(r"%HUKIIME_NO_SUCH_VAR%\x.cin"));
+        assert_eq!(out, PathBuf::from(r"%HUKIIME_NO_SUCH_VAR%\x.cin"));
+
+        // No percent sign: unchanged; a trailing lone percent is kept.
+        let out = expand_env(std::path::Path::new(r"C:\a\b.cin"));
+        assert_eq!(out, PathBuf::from(r"C:\a\b.cin"));
+        let out = expand_env(std::path::Path::new(r"C:\a%"));
+        assert_eq!(out, PathBuf::from(r"C:\a%"));
+        std::env::remove_var("HUKIIME_TEST_VAR");
+    }
+
+    #[test]
     fn malformed_cin_is_rejected() {
-        let dir = std::env::temp_dir().join(format!("hukiime-win-engine-bad-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("hukiime-win-engine-bad-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let cin = dir.join("bad.cin");
         std::fs::write(&cin, "%ename T\n%chardef begin\nbrokenline\n%chardef end\n").unwrap();
