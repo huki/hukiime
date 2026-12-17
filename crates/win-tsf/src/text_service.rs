@@ -75,7 +75,9 @@ impl AdapterState {
 pub struct HukiimeTextService {
     thread_mgr: Mutex<Option<ITfThreadMgr>>,
     client_id: Mutex<u32>,
-    key_sink_cookie: Mutex<u32>,
+    /// True between a successful `AdviseKeyEventSink` and its unadvise.
+    /// The keystroke manager keys the sink by client id, not by a cookie.
+    key_sink_advised: Mutex<bool>,
     state: Mutex<AdapterState>,
     composition: Mutex<Option<ITfComposition>>,
     candidate_hwnd: Mutex<usize>,
@@ -96,7 +98,7 @@ impl HukiimeTextService {
         ComObject::new(Self {
             thread_mgr: Mutex::new(None),
             client_id: Mutex::new(0),
-            key_sink_cookie: Mutex::new(TF_INVALID_COOKIE),
+            key_sink_advised: Mutex::new(false),
             state: Mutex::new(AdapterState {
                 engine: None,
                 all_candidates: Vec::new(),
@@ -132,20 +134,31 @@ impl ITfTextInputProcessorEx_Impl for HukiimeTextService_Impl {
         *self.thread_mgr.lock().unwrap() = Some(mgr.clone());
         *self.client_id.lock().unwrap() = tid;
 
-        // Advise the key event sink (the bypass twin of "socket connect").
+        // Install the key event sink (the bypass twin of "socket connect").
+        // The sink belongs on the KEYSTROKE MANAGER, not on the thread
+        // manager's ITfSource: the thread manager does not accept an
+        // ITfKeyEventSink and returns 0x80040202 (TSF_E_NOCONNECTION).
+        // The thread-manager object also implements ITfKeystrokeMgr, so we
+        // QueryInterface (cast) for it — this is the Microsoft sample and
+        // weasel pattern: kbmgr.AdviseKeyEventSink(tid, sink, TRUE).
+        // fForeground=true: our sink must receive ordinary keys, not only
+        // preserved keys. The sink is keyed by tid (no cookie), so Deactivate
+        // unadvises with the same tid.
         unsafe {
-            match mgr.cast::<ITfSource>() {
-                Ok(source) => {
+            match mgr.cast::<ITfKeystrokeMgr>() {
+                Ok(kbmgr) => {
                     let sink = ComObjectInterface::<ITfKeyEventSink>::as_interface_ref(self);
-                    match source.AdviseSink(&ITfKeyEventSink::IID, &*sink) {
-                        Ok(cookie) => {
-                            *self.key_sink_cookie.lock().unwrap() = cookie;
+                    match kbmgr.AdviseKeyEventSink(tid, sink, true) {
+                        Ok(()) => {
+                            *self.key_sink_advised.lock().unwrap() = true;
                             crate::tsf_log("ActivateEx: key sink advised");
                         }
-                        Err(e) => crate::tsf_log(&format!("ActivateEx: AdviseSink failed {e}")),
+                        Err(e) => {
+                            crate::tsf_log(&format!("ActivateEx: AdviseKeyEventSink failed {e}"))
+                        }
                     }
                 }
-                Err(e) => crate::tsf_log(&format!("ActivateEx: cast to ITfSource failed {e}")),
+                Err(e) => crate::tsf_log(&format!("ActivateEx: cast to ITfKeystrokeMgr failed {e}")),
             }
         }
 
@@ -162,16 +175,17 @@ impl ITfTextInputProcessor_Impl for HukiimeTextService_Impl {
 
     fn Deactivate(&self) -> Result<()> {
         crate::tsf_log("Deactivate: called");
-        let cookie = *self.key_sink_cookie.lock().unwrap();
-        if cookie != TF_INVALID_COOKIE {
+        let advised = *self.key_sink_advised.lock().unwrap();
+        if advised {
+            *self.key_sink_advised.lock().unwrap() = false;
+            let tid = *self.client_id.lock().unwrap();
             if let Some(mgr) = self.thread_mgr.lock().unwrap().as_ref() {
                 unsafe {
-                    if let Ok(source) = mgr.cast::<ITfSource>() {
-                        let _ = source.UnadviseSink(cookie);
+                    if let Ok(kbmgr) = mgr.cast::<ITfKeystrokeMgr>() {
+                        let _ = kbmgr.UnadviseKeyEventSink(tid);
                     }
                 }
             }
-            *self.key_sink_cookie.lock().unwrap() = TF_INVALID_COOKIE;
         }
 
         // The daemon resets the composition on Deactivate (B2/B35 rules).
@@ -345,7 +359,7 @@ impl HukiimeTextService_Impl {
                         }
                         st.engine = Some(b);
                     }
-                    Err(e) => crate::tsf_log(&format!("engine load failed: {e}")),
+                    Err(e) => crate::tsf_log(&format!("engine load failed: {e:#}")),
                 }
             }
             st.reset_composition();

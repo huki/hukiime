@@ -59,7 +59,9 @@ pub(crate) fn tsf_log(msg: &str) {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        let _ = writeln!(f, "[{ts}] {msg}");
+        // PID separates ctfmon's probe host from real application hosts:
+        // several processes load the DLL at once.
+        let _ = writeln!(f, "[{ts} pid:{} ] {msg}", std::process::id());
     }
 }
 
