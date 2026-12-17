@@ -123,6 +123,10 @@ fn expand_env(path: &std::path::Path) -> PathBuf {
             }
         }
     }
+    // The tail after the last closed token (`\tables\dayi3.cin` in
+    // `%APPDATA%\hukiime\tables\dayi3.cin`) must be appended too: without
+    // this the path was truncated at the expansion (CI-found bug).
+    out.push_str(rest);
     PathBuf::from(out)
 }
 
