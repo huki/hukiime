@@ -127,7 +127,7 @@ impl Drop for HukiimeTextService {
 
 impl ITfTextInputProcessorEx_Impl for HukiimeTextService_Impl {
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {
-        crate::tsf_log("ActivateEx: called");
+        crate::tsf_log(&format!("ActivateEx: called host={} tid={tid}", crate::host_exe_name()));
         let Some(mgr) = ptim.cloned() else {
             crate::tsf_log("ActivateEx: ptim was null");
             return Ok(());
@@ -551,9 +551,14 @@ impl HukiimeTextService_Impl {
             return;
         }
         let tid = *self.client_id.lock().unwrap();
-        // Try a synchronous session first; if the app rejects it, retry
-        // read-write (some apps, Office especially, refuse TF_ES_SYNC).
-        for flags in [TF_ES_SYNC, TF_ES_READWRITE] {
+        // weasel's two known-good flag combos: the sync mode bit MUST be
+        // paired with an access bit. TF_ES_SYNC alone (no READ/READWRITE)
+        // is invalid and msctf answers E_INVALIDARG — the old attempt list
+        // wasted the first call on exactly that.
+        for flags in [
+            TF_ES_SYNC | TF_ES_READWRITE,
+            TF_ES_ASYNCDONTCARE | TF_ES_READWRITE,
+        ] {
             *self.pending_actions.lock().unwrap() = actions.clone();
             *self.pending_ctx.lock().unwrap() = Some(pic.clone());
             let outcome = unsafe {
@@ -562,8 +567,8 @@ impl HukiimeTextService_Impl {
             };
             match outcome {
                 Ok(hr) if hr.is_ok() => return,
-                Ok(hr) => crate::tsf_log(&format!("edit session failed: {hr:?}")),
-                Err(e) => crate::tsf_log(&format!("RequestEditSession failed: {e}")),
+                Ok(hr) => crate::tsf_log(&format!("edit session failed: {hr:?} (flags={:08x}, tid={tid})", flags.0)),
+                Err(e) => crate::tsf_log(&format!("RequestEditSession failed: {e} (flags={:08x}, tid={tid})", flags.0)),
             }
         }
         *self.pending_actions.lock().unwrap() = Vec::new();

@@ -44,8 +44,30 @@ jobs:
       # The engine crates must be green on Windows too (bypass design runs
       # ime-core inside the DLL). win-tsf's own unit tests also compile and
       # run only on Windows.
+      # Step logs need repo-admin auth to read; annotations and artifacts do
+      # not. Capture the whole cargo test output, surface its tail as a
+      # notice annotation on failure, and upload the full log as an artifact.
       - name: Test engine crates
-        run: cargo test -p ime-core -p cin-parser -p sidecar -p win-tsf
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test -p ime-core -p cin-parser -p sidecar -p win-tsf *>&1 |
+            Tee-Object -FilePath ci-test.log | Out-Null
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            $raw = Get-Content ci-test.log -Raw
+            if ($raw.Length -gt 3800) { $raw = $raw.Substring($raw.Length - 3800) }
+            $raw = $raw -replace '%', '%25' -replace "`r", '' -replace "`n", '%0A'
+            Write-Output "::notice title=cargo-test-tail::$raw"
+          }
+          exit $code
+
+      - name: Upload test log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-test-log
+          path: ci-test.log
 
       # Registration smoke test (docs/windows-arch-plan.md §7): every push
       # validates regsvr32 + the COM/TSF registration path automatically.

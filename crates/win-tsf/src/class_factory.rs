@@ -43,7 +43,7 @@ impl IClassFactory_Impl for HukiimeClassFactory_Impl {
                     unk.query(riid, ppvobject).ok()
                 }
                 Err(e) => {
-                    crate::tsf_log(&format!("CreateInstance: err {:?}", e));
+                    crate::tsf_log(&format!("CreateInstance: err {e:?}"));
                     Err(e)
                 }
             }

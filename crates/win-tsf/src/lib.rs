@@ -65,6 +65,27 @@ pub(crate) fn tsf_log(msg: &str) {
     }
 }
 
+/// Name of the exe that loaded this DLL (which app misbehaves).
+pub(crate) fn host_exe_name() -> String {
+    use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
+    let mut buf = vec![0u16; 32768];
+    let n = unsafe { GetModuleFileNameW(None, &mut buf) } as usize;
+    if n == 0 {
+        return "?".to_owned();
+    }
+    use std::os::windows::ffi::OsStringExt; // from_wide is a Windows-ext trait
+    let name = std::ffi::OsString::from_wide(&buf[..n]);
+    std::path::Path::new(&name)
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "?".to_owned())
+}
+
+/// Logged once per process at the first DllGetClassObject: which build
+/// answers. Old builds never print this line, so the log alone proves
+/// whether the installed DLL file is current.
+static BUILD_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 // ── DLL reference count ───────────────────────────────────────────────────────
 
 static DLL_REFS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
@@ -93,11 +114,19 @@ pub unsafe extern "system" fn DllGetClassObject(
         return CLASS_E_CLASSNOTAVAILABLE;
     }
 
+    if !BUILD_LOGGED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        tsf_log(&format!(
+            "dll build {} host={}",
+            env!("HUKIIME_BUILD_TAG"),
+            crate::host_exe_name()
+        ));
+    }
+
     tsf_log("DllGetClassObject: creating factory");
     let factory = class_factory::HukiimeClassFactory::new();
     match factory.cast::<IUnknown>() {
         Ok(unk) => { tsf_log("DllGetClassObject: ok"); unk.query(riid, ppv) }
-        Err(e) => { tsf_log(&format!("DllGetClassObject: err {:?}", e)); e.code() }
+        Err(e) => { tsf_log(&format!("DllGetClassObject: err {e:?}")); e.code() }
     }
 }
 
